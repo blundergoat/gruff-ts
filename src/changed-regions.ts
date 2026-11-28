@@ -467,10 +467,22 @@ function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot:
  * @param staged - `git diff --cached` scope, which decides the changed files and whole files a staged review covers
  * @param sinceHead - `git diff HEAD` scope: lines new since HEAD, numbered in the working tree
  * @param unstaged - `git diff` scope: lines the unstaged edit added, numbered in the working tree
- * @returns The staged scope with each file's hunk ranges replaced by working-tree ranges; files without surviving lines get no ranges.
+ * @returns The staged scope with each file's hunk ranges (and newly staged files that also carry unstaged edits) expressed in working-tree lines; files without surviving lines get no ranges.
  */
 function stagedInWorkingTreeLines(staged: ChangedRegionScope, sinceHead: ChangedRegionScope, unstaged: ChangedRegionScope): ChangedRegionScope {
   const rangesByFile = new Map<string, ChangedRange[]>();
+  const wholeFiles = new Set<string>();
+  for (const file of staged.wholeFiles) {
+    const unstagedRanges = unstaged.rangesByFile.get(file);
+    if (!unstagedRanges || unstagedRanges.length === 0) {
+      wholeFiles.add(file);
+      continue;
+    }
+    const ranges = subtractRanges([{ start: 1, end: Number.MAX_SAFE_INTEGER }], unstagedRanges);
+    if (ranges.length > 0) {
+      rangesByFile.set(file, ranges);
+    }
+  }
   for (const file of staged.rangesByFile.keys()) {
     // A staged rename that unstaged edits pushed past Git's rename threshold reads as a new file since HEAD, so every line is new.
     const newSinceHead = sinceHead.wholeFiles.has(file) ? [{ start: 1, end: Number.MAX_SAFE_INTEGER }] : sinceHead.rangesByFile.get(file) ?? [];
@@ -480,7 +492,7 @@ function stagedInWorkingTreeLines(staged: ChangedRegionScope, sinceHead: Changed
       rangesByFile.set(file, ranges);
     }
   }
-  return { ...staged, rangesByFile };
+  return { ...staged, wholeFiles, rangesByFile };
 }
 
 /**

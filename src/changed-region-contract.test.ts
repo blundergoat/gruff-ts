@@ -429,6 +429,33 @@ test("every diff mode reports staged and unstaged edits at working-tree line num
       const evalFinding = report.findings.find((finding) => finding.ruleId === "security.eval-call");
       assert.equal(evalFinding?.line, expectedLine, diff);
     }
+
+    // A newly staged file with unstaged edits must report shifted staged lines and ignore unstaged lines under `--diff staged`.
+    writeFixtureFiles(dir, {
+      "fresh.ts": "// File overview: newly staged fixture.\nexport function early(input: string): void { eval(input); }\n",
+    });
+    execFileSync("git", ["add", "fresh.ts"], { cwd: dir, env, stdio: "ignore" });
+    writeFixtureFiles(dir, {
+      "fresh.ts": [
+        "// File overview: newly staged fixture.",
+        "export const unstagedShift = 1;",
+        "export function early(input: string): void { eval(input); }",
+        "export function late(input: string): void { eval(input); }",
+        "",
+      ].join("\n"),
+    });
+    const stagedFresh = analyse({
+      paths: [join(dir, "fresh.ts")],
+      shouldSkipConfig: true,
+      shouldSkipBaseline: true,
+      format: "json",
+      failOn: "none",
+      shouldIncludeIgnored: false,
+      changedScope: "hunk",
+      diff: "staged",
+    });
+    const freshEvalLines = stagedFresh.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.line);
+    assert.deepEqual(freshEvalLines, [3]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.6.0 - 2026-11-27
+## v0.6.0 - 2026-11-29
 
 A coordinated family release on Node 22.12+ that unifies JSON, SARIF, baseline, hook, and scoring contracts across all five gruff ports, trims the catalogue from 120 to 81 rules across 11 pillars, enforces `/** ... */` JSDoc contracts on non-test callables, and scales to 10,000+ file TypeScript monorepos. Upgrading from `0.5.x` changes every machine-readable contract at once; see [UPGRADING.md](UPGRADING.md) for the step-by-step migration and rollback path.
 
