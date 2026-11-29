@@ -81,8 +81,15 @@ import runtime files from the development checkout.
 ## Publish And Verify
 
 `bash scripts/npm-publish.sh` is the publish wrapper. It reads the name and version from
-`package.json`, verifies npm authentication, checks version lockstep, runs the release preflight
-gate, prints a dry-run summary, and requires manual confirmation before it calls `npm publish`.
+`package.json` and stops at once if npm already has that version. It then asks whether to log in
+through npm's browser flow with a passkey (the default) or use a token with Bypass 2FA enabled,
+checks version lockstep, runs the release preflight gate, prints a dry-run summary, and requires
+manual confirmation before it calls `npm publish`. Before that prompt it warns about packaged
+files with uncommitted changes, which would ship as they are on disk, and it refuses to publish if
+the package contents changed after the dry run. npm prints its login and verification links
+instead of opening a browser, so the flow works from WSL; open each link in any browser. If you
+cancel the browser verification at publish time, the script offers a retry without rerunning the
+checks.
 The tag and the public release remain maintainer-owned actions performed through the approved
 release process after every gate above is green.
 

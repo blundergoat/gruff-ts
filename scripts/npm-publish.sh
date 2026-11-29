@@ -8,42 +8,35 @@
 #   bash scripts/npm-publish.sh
 #
 # Behavior:
-#   1) reads package.json name/version
-#   2) verifies npm authentication
+#   1) reads package.json name/version and stops if npm already has that version
+#   2) asks how to satisfy npm's 2FA requirement: log in through npm's browser
+#      flow with a passkey/security key (default), or use a Bypass 2FA token
 #   3) checks version lockstep and runs the release preflight gate
-#   4) prints a dry-run publish summary
-#   5) asks for manual confirmation before `npm publish`
+#   4) prints a dry-run publish summary, records the tarball shasum, and warns
+#      when packaged files have uncommitted changes
+#   5) asks for manual confirmation, then rechecks the shasum before each
+#      publish attempt so only the previewed bytes ship; after a cancelled
+#      browser verification the publish can be retried without rerunning checks
 #
 # Exit:
-#   0 if published or explicitly aborted, non-zero on failed auth/preflight/publish.
+#   0 if published or explicitly aborted, non-zero on failed auth/preflight/publish
+#   or package contents that changed after the dry run.
 #
 # Requirements:
-#   - node, npm
-#   - npm publish authentication:
-#       npm package publishing requires either account 2FA for the publish
-#       prompt or a granular access token with Bypass 2FA enabled.
-#
-#     Preferred token setup for this script:
-#       1. In npmjs.com, open Account -> Access Tokens.
-#       2. Generate a Granular Access Token.
-#       3. Grant read/write access to gruff-ts, or to all packages for the
-#          publishing account.
-#       4. Enable Bypass 2FA for write actions.
-#       5. Either store it in your npm user config:
-#            npm config set //registry.npmjs.org/:_authToken=npm_...
-#            bash scripts/npm-publish.sh
-#
-#          Or keep it out of ~/.npmrc and pass it for this shell only:
-#            export NPM_TOKEN="npm_..."
-#            bash scripts/npm-publish.sh
-#
-#     NODE_AUTH_TOKEN is also accepted for the temporary-token path. The
-#     script writes env tokens to a temporary npm config file and removes it
-#     on exit. Do not commit an .npmrc containing a real token.
+#   - node, npm, git
+#   - A browser on any machine for npm's login and passkey links. npm prints
+#     them (--browser=false) and never launches a browser: its opener rejects
+#     WSL outright unless BROWSER is set.
+#   - For token-only publishing, use a granular token with package publish
+#     permission and Bypass 2FA enabled, from npm user config, NPM_TOKEN, or
+#     NODE_AUTH_TOKEN. This script treats the latter two as token aliases;
+#     NPM_TOKEN wins if both are set. In token mode, environment tokens use
+#     a temporary npm config that is removed on exit. Never commit tokens.
 set -euo pipefail
 
 REGISTRY_URL="https://registry.npmjs.org/"
 AUTH_SOURCE=""
+AUTH_MODE=""
 TEMP_NPMRC=""
 PACKAGE_NAME=""
 
@@ -54,7 +47,8 @@ Usage:
   bash scripts/npm-publish.sh --help
 
 Publishes the current package version to npm after:
-  - npm auth/token validation
+  - npm authentication: browser login with a passkey/security key (default)
+    or a token with Bypass 2FA enabled
   - scripts/bump-version.sh --check
   - scripts/preflight-checks.sh
   - npm publish --dry-run
@@ -89,36 +83,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-print_token_instructions() {
+print_auth_instructions() {
   local reason="$1"
 
   printf 'Error: %s\n' "$reason" >&2
   cat >&2 <<EOF
 
-Publish token setup:
-  1. Go to npmjs.com -> Account -> Access Tokens.
-  2. Generate a Granular Access Token.
-  3. Grant read/write access to ${PACKAGE_NAME}, or to all packages for the
-     publishing account.
-  4. Enable Bypass 2FA for write actions.
-  5. Store the token in your npm user config:
+Browser login (default): rerun the script and choose option 1. Open the link
+  npm prints in any browser and use your passkey/security key. Do not use
+  account recovery codes to publish. npm may print another verification link
+  when publishing.
 
-       npm config set //registry.npmjs.org/:_authToken=npm_...
-       bash scripts/npm-publish.sh
+If npm reports an account suspension or security hold, stop and follow npm's
+  account instructions. Retrying authentication cannot clear that hold.
 
-     This is simple, but it persists the token in ~/.npmrc.
-
-     To avoid storing the token, pass it for this shell only:
-
-       export NPM_TOKEN="npm_..."
-       bash scripts/npm-publish.sh
-
-     NODE_AUTH_TOKEN works too:
-
-       export NODE_AUTH_TOKEN="npm_..."
-       bash scripts/npm-publish.sh
-
-Do not commit an .npmrc containing a real token.
+Token-only publishing: create a granular token with "Read and write (publish
+  and stage)" for ${PACKAGE_NAME} and "Bypass 2FA" enabled. Set it as
+  NPM_TOKEN, or store it in your npm user config. NODE_AUTH_TOKEN is an alias;
+  this script accepts either name, and you only need one. Do not commit a
+  token-bearing .npmrc.
 EOF
 }
 
@@ -133,7 +116,7 @@ configure_token_from_env() {
     token_source="NODE_AUTH_TOKEN"
     token_value="$NODE_AUTH_TOKEN"
   else
-    return 1
+    return 0
   fi
 
   TEMP_NPMRC=$(mktemp)
@@ -147,62 +130,89 @@ configure_token_from_env() {
   AUTH_SOURCE="$token_source"
 }
 
-has_configured_registry_token() {
-  npm config list 2>/dev/null | grep -Eq '^//registry\.npmjs\.org/:_authToken = \(protected\)$'
+# Shasum of the tarball npm would publish from the current tree. npm tarballs
+# are content-derived, so an equal shasum proves a publish ships exactly the
+# bytes the dry run showed. Callers run this inside $(...), where Bash turns
+# `set -e` off, so a failed probe returns explicitly and npm's error stays on stderr.
+pack_shasum() {
+  local pack_json
+  pack_json=$(npm pack --dry-run --json --ignore-scripts) || return 1
+  node -e "const raw = process.argv[1]; const records = raw ? JSON.parse(raw) : []; const shasum = records[0]?.shasum ?? ''; if (!shasum) { console.error('npm pack reported no shasum'); process.exit(1); } console.log(shasum);" "$pack_json"
 }
 
-trim_output() {
-  tr -d '\r' | awk '{$1=$1; print}'
+# Packaged files that differ from HEAD or are untracked. They ship as they are
+# on disk, so the published tarball would not match any commit.
+uncommitted_packaged_files() {
+  local pack_json changed
+  pack_json=$(npm pack --dry-run --json --ignore-scripts) || return 1
+  # quotePath=false keeps non-ASCII paths literal so they match npm's file list.
+  changed=$(git -c core.quotePath=false diff --name-only HEAD &&
+    git -c core.quotePath=false ls-files --others --exclude-standard) || return 1
+  node -e "const raw = process.argv[1]; const files = new Set((raw ? JSON.parse(raw) : [])[0]?.files?.map((file) => file.path) ?? []); for (const path of process.argv[2].split('\n')) { if (files.has(path)) console.log(path); }" "$pack_json" "$changed"
+}
+
+# npm never accepts a second publish of the same version, so catch it before
+# the login and release check rather than at the final publish. Lookup failures
+# other than a match (404, offline) continue; the publish itself still enforces it.
+fail_if_already_published() {
+  local version="$1" published
+  if published=$(npm view "${PACKAGE_NAME}@${version}" version --registry="$REGISTRY_URL" 2>/dev/null) &&
+    [[ "$published" == "$version" ]]; then
+    die "${PACKAGE_NAME}@${version} is already on npm. Bump the version before publishing."
+  fi
 }
 
 verify_publish_auth() {
-  local npm_user
-  local tfa_mode
+  local npm_user auth_choice
 
   echo "--- Auth check ---"
-  if configure_token_from_env; then
-    echo "Using ${AUTH_SOURCE} via temporary npm config."
+  echo "Choose how this publish will satisfy npm's 2FA requirement:"
+  echo "  1) Log in through the browser with your passkey/security key (default)"
+  echo "  2) Use a token with Bypass 2FA enabled"
+  read -rp "Authentication method [1/2, default 1]: " auth_choice ||
+    die "no answer read; run this script from an interactive terminal."
+  case "$auth_choice" in
+    "" | 1) AUTH_MODE="web" ;;
+    2) AUTH_MODE="token" ;;
+    *) die "choose 1 or 2." ;;
+  esac
+
+  if [[ "$AUTH_MODE" == "web" ]]; then
+    echo "Open the login link npm prints in any browser and use your passkey/security key."
+    echo "Do not use account recovery codes to publish."
+    # An inherited OTP forces npm into legacy auth, even with auth-type=web, so
+    # clear it explicitly. --browser=false makes npm print the link and poll for
+    # completion instead of launching a browser: npm's opener rejects WSL unless
+    # BROWSER is set, and a printed link works from any terminal.
+    if ! npm login --auth-type=web --otp= --browser=false --registry="$REGISTRY_URL"; then
+      print_auth_instructions "npm browser login failed. See npm's error above."
+      exit 1
+    fi
+    AUTH_SOURCE="npm web login"
+  else
+    echo "NPM_TOKEN and NODE_AUTH_TOKEN are aliases for the same npm token; NPM_TOKEN takes priority."
+    # Called outside an `if` so errexit stays on: inside one, a failed temp-file
+    # creation or write would fall through to publishing.
+    configure_token_from_env
+    if [[ -n "$AUTH_SOURCE" ]]; then
+      echo "Using ${AUTH_SOURCE} via temporary npm config."
+    fi
+    echo "The token must have publish permission for ${PACKAGE_NAME} and Bypass 2FA enabled."
   fi
 
-  if ! npm_user=$(npm whoami --registry="$REGISTRY_URL" 2>/dev/null); then
-    print_token_instructions "npm is not authenticated for ${REGISTRY_URL}."
+  if ! npm_user=$(npm whoami --registry="$REGISTRY_URL"); then
+    print_auth_instructions "unable to verify npm login for ${REGISTRY_URL}. See npm's error above."
     exit 1
   fi
 
   echo "Logged in as: ${npm_user}"
-
-  if [[ -n "$AUTH_SOURCE" ]]; then
-    echo "Publish token source: ${AUTH_SOURCE}"
-    echo "Token must be granular, read/write for ${PACKAGE_NAME}, and Bypass 2FA enabled."
-    echo ""
-    return 0
+  echo "Credential source: ${AUTH_SOURCE:-npm config or npm login}"
+  # Profile reads are a separate capability from package publishing. A failed
+  # profile lookup cannot establish whether this credential can publish.
+  echo "npm will verify publishing permission and 2FA when publishing."
+  if [[ "$AUTH_MODE" == "web" ]]; then
+    echo "npm may print another verification link after the release check; open it the same way."
   fi
-
-  if has_configured_registry_token; then
-    AUTH_SOURCE="npm user config"
-    echo "Publish token source: ${AUTH_SOURCE}"
-    echo "Token must be granular, read/write for ${PACKAGE_NAME}, and Bypass 2FA enabled."
-    echo ""
-    return 0
-  fi
-
-  if ! tfa_mode=$(npm profile get "two-factor auth" --registry="$REGISTRY_URL" 2>/dev/null | trim_output); then
-    print_token_instructions "unable to verify npm 2FA state and no publish token was supplied."
-    exit 1
-  fi
-
-  if [[ -z "$tfa_mode" ]]; then
-    print_token_instructions "npm did not report an account 2FA mode and no publish token was supplied."
-    exit 1
-  fi
-
-  echo "Account 2FA mode: ${tfa_mode}"
-  if [[ "$tfa_mode" == "disabled" ]]; then
-    print_token_instructions "npm account 2FA is disabled and no publish token was supplied."
-    exit 1
-  fi
-
-  echo "No explicit publish token supplied; npm must complete the publish with an interactive OTP."
   echo ""
 }
 
@@ -232,6 +242,7 @@ main() {
   fi
 
   echo "Publishing ${PACKAGE_NAME}@${version}"
+  fail_if_already_published "$version"
   verify_publish_auth
 
   echo "--- Preflight ---"
@@ -243,14 +254,49 @@ main() {
   npm publish --dry-run "${publish_args[@]}"
   echo ""
 
-  local confirm
+  local approved_shasum current_shasum packaged_changes confirm retry
+  approved_shasum=$(pack_shasum)
+  echo "Tarball shasum locked for confirmation: ${approved_shasum}"
+
+  # A warning only: a failed check (for example, outside a Git checkout) skips it.
+  if packaged_changes=$(uncommitted_packaged_files) && [[ -n "$packaged_changes" ]]; then
+    echo "Warning: these packaged files have uncommitted changes and ship as they are on disk:"
+    printf '%s\n' "$packaged_changes" | sed 's/^/  /'
+  fi
+
   read -rp "Publish ${PACKAGE_NAME}@${version} to npm? (y/N) " confirm
   if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
     echo "Aborted."
     exit 0
   fi
 
-  npm publish "${publish_args[@]}"
+  # Each attempt rechecks the approved tarball, because a retry can come minutes
+  # later and another session may have changed packaged files in the meantime.
+  while true; do
+    current_shasum=$(pack_shasum)
+    if [[ "$current_shasum" != "$approved_shasum" ]]; then
+      die "package contents changed since the dry run (shasum ${approved_shasum} -> ${current_shasum}). Re-run the script."
+    fi
+
+    # npm owns the 2FA challenge; --browser=false makes it print the link rather
+    # than launch a browser (see the login call). --dry-run=false stops an
+    # inherited dry-run setting from turning this into a silent no-op. Do not
+    # capture or pipe this command: npm needs an interactive terminal to start
+    # its authentication flow.
+    if npm publish --otp= --browser=false --dry-run=false "${publish_args[@]}"; then
+      break
+    fi
+
+    # Only a cancelled browser verification is worth retrying, so token mode exits.
+    echo "Publish failed. If npm reports a suspension or security hold, stop; retries cannot clear it." >&2
+    if [[ "$AUTH_MODE" != "web" ]]; then
+      exit 1
+    fi
+    read -rp "If you cancelled browser authentication, retry publishing? (y/N) " retry
+    if [[ "$retry" != "y" && "$retry" != "Y" ]]; then
+      exit 1
+    fi
+  done
   echo ""
   echo "Published: https://www.npmjs.com/package/${PACKAGE_NAME}/v/${version}"
 }
