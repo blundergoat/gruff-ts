@@ -13,14 +13,10 @@ Reference guides for the `gruff-ts` CLI, configuration, rules, and reports.
 - [Dashboard](dashboard.md) - local browser dashboard options and loopback safety model.
 - [Upgrading](../UPGRADING.md) - `0.6.0` breaking changes, migration commands, and rollback steps.
 
-## Extra Docs
-
-- [Reports And CI](reports-and-ci.md) - combined reporting and CI page retained for older links; the core pages above own each topic.
-
 ## Maintainer Docs
 
 - [Releasing](releasing.md) - maintainer release checklist (excluded from the npm package; also readable on [GitHub](https://github.com/blundergoat/gruff-ts/blob/main/docs/releasing.md)).
 
 ## Shared Contract
 
-`gruff-ts` shares rule naming, JSON schemas, and CLI conventions with the sibling gruff ports (`gruff-go`, `gruff-php`, `gruff-py`, `gruff-rs`). It keeps `summary`'s analysis flags as documented extensions alongside the shared `--format` and `--top` surface.
+`gruff-ts` shares rule naming, JSON schemas, and CLI conventions with the sibling gruff ports (`gruff-go`, `gruff-php`, `gruff-py`, `gruff-rs`). Its `summary` also accepts the analysis flags, such as `--diff` and `--baseline`, as a gruff-ts extension to the shared `--format` and `--top` options.

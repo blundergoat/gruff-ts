@@ -16,6 +16,12 @@ npx gruff-ts dashboard --host 127.0.0.1 --port 8767 --project-root .
 | `--port` | `8767` | Bind port. |
 | `--project-root` | current directory | Initial project root. |
 
+## Routes
+
+- `/` - iframe shell and controls panel.
+- `/health` - plain `ok`.
+- `/scan?projectRoot=<path>&path=<path>` - report HTML for the selected scan.
+
 ## Safety
 
 The dashboard has no authentication. Keep it bound to `127.0.0.1` unless you trust every machine on the network: its `/scan` endpoint reads filesystem paths from request parameters, so loopback binding is the main safety boundary.

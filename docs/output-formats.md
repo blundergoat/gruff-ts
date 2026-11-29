@@ -1,8 +1,7 @@
 # Output Formats
 
 `gruff-ts analyse --format <format>` renders the same scan results for different
-consumers. The combined legacy page remains at
-[Reports And CI](reports-and-ci.md).
+consumers.
 
 ## Text
 
@@ -74,6 +73,25 @@ suppressed) and groups audit rows in three ordered sections:
 `source` (`config`, `gitignore`, or `default`). Only `config` entries include the
 matching `pattern`. `paths.ignoredPaths` is the ordered path projection of those
 detail rows.
+
+### Notes and the deep-scan budget
+
+Notes explain scan-surface limits without changing the exit code. They sit at
+`extensions.ts.topLevel.notes`, print in a `Notes:` block in text output, and are
+left out of JSON when there are none:
+
+- `no-analysable-files` - a requested path existed but contributed no supported
+  files, usually because ignore rules excluded everything under it.
+- `non-text-file` - a file contained invalid UTF-8 or NUL bytes, so it was
+  skipped before parsing.
+
+`bounded-deep-scan` is a non-fatal diagnostic rather than a note: a script file
+went over the deep-scan budget of 20,000 lines or 2,000,000 UTF-8 bytes,
+whichever comes first. The file still counts as analysed and text-level rules
+still run, but deep TypeScript passes, parse diagnostics, and project-graph
+retention are skipped for it. `--deep-scan-budget <lines:bytes|off>` changes or
+turns off the budget. A non-fatal diagnostic like this leaves the exit code
+alone; a fatal one exits `2`.
 
 Score math clusters correlated `complexity.cyclomatic` and `size.function-length`
 findings once per function symbol. The `findings` array still lists each finding;

@@ -1,6 +1,6 @@
 # Releasing
 
-This checklist prepares the public `@blundergoat/gruff-ts@0.6.0` release.
+This checklist prepares a public `@blundergoat/gruff-ts` release.
 Publishing, git tags, and public release creation are maintainer-owned actions.
 
 ## Bump The Version
@@ -31,8 +31,9 @@ must already match the requested version.
 - [ ] `bash scripts/pack-smoke.sh` passes. This installed-tarball gate is
       mandatory and deliberately separate from the fast unit-test path.
 - [ ] Repository CI passes on Node.js 22, 24, and 26. Node 22.12 is the package
-      minimum; 24 is Active LTS and 26 is Current in the dated 2026-07-12
-      [Node.js release table](https://nodejs.org/en/about/previous-releases).
+      minimum; check the
+      [Node.js release table](https://nodejs.org/en/about/previous-releases)
+      before dropping or adding a line.
 
 ## Package Review
 
@@ -91,6 +92,6 @@ After publication:
 - [ ] Run `gruff-ts --help`.
 - [ ] Run `gruff-ts analyse . --fail-on=none`.
 - [ ] Run `gruff-ts summary . --fail-on=none`.
-- [ ] Run `gruff-ts list-rules` and confirm 81 descriptors.
+- [ ] Run `gruff-ts list-rules` and confirm the rule count matches the README.
 - [ ] Verify the public README installation flow.
 - [ ] Confirm the public release notes match the dated changelog.

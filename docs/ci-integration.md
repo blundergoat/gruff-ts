@@ -12,6 +12,10 @@ on: [push, pull_request]
 jobs:
   analyse:
     runs-on: ubuntu-latest
+    permissions:
+      security-events: write # required by upload-sarif
+      actions: read # private repositories only
+      contents: read # private repositories only
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,7 +23,7 @@ jobs:
           node-version: "22"
       - run: npm ci
       - run: npx gruff-ts analyse src --format=sarif --fail-on=none > gruff-ts.sarif
-      - uses: github/codeql-action/upload-sarif@v3
+      - uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: gruff-ts.sarif
 ```
@@ -44,6 +48,8 @@ npx gruff-ts analyse src --generate-baseline gruff-baseline.json --fail-on=none
 
 Future scans pick up `gruff-baseline.json` automatically. Pass `--no-baseline` when you want a full unsuppressed audit.
 
+Review a baseline diff before committing it: every row it adds hides findings.
+
 ## Diff Scans
 
 `gruff-ts` supports working-tree, staged, unstaged, and base-ref diff scans:
@@ -52,6 +58,21 @@ Future scans pick up `gruff-baseline.json` automatically. Pass `--no-baseline` w
 npx gruff-ts analyse src --diff=working-tree --format=github --fail-on=warning
 npx gruff-ts analyse src --diff=origin/main --format=json --fail-on=none
 ```
+
+## Score History
+
+Append each run's scores to a JSON file to track the trend:
+
+```sh
+npx gruff-ts analyse . --history-file .gruff-history.json --fail-on=none
+```
+
+History needs a valid full scan. `--diff`, `--diff-base`, `--since`,
+`--changed-ranges`, `--include-rule`, `--exclude-rule`, `--include-pillar`, or
+`--exclude-pillar` makes the run exit `2` before anything is written, and so
+does an invalid baseline or another run-invalidating diagnostic. Display-only
+flags such as `--show-rule` and `--min-severity` are fine. History files are local
+artifacts; commit them only if your project wants trend data in version control.
 
 ## Ignored Paths
 

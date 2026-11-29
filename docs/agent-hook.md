@@ -31,7 +31,7 @@ Hook mode is advisory by default (`--fail-on none`): it reports findings and exi
 
 Pair `--fail-on-new` with `--baseline <path>`. A missing baseline, or an input file that is missing or unreadable, exits `2` with a fatal diagnostic.
 
-Parse diagnostics appear in-band in `diagnostics` (`{ type, message, file, line }`). Full scans include diagnostics from every analysed file, `--diff`/`--since` runs include only changed files, and `--changed-ranges` includes every diagnostic for each requested file (a syntax error breaks parsing for the whole file, so line ranges never hide it). By default `hook` still exits `0` when parse diagnostics are present; pass `--fail-on-diagnostics` to exit `1` instead. The capabilities payload advertises this through `supports.diagnostics` and `flags.failOnDiagnostics` (advertisement only - it never changes behavior on its own). A run that could not happen exits `2`: a missing or unreadable input, an unusable baseline, an invalid changed range, or a config error.
+Parse diagnostics appear in-band in `diagnostics` (`{ type, message, file, line }`). Full scans include diagnostics from every analysed file, `--diff`/`--since` runs include only changed files, and `--changed-ranges` includes every diagnostic for each requested file (a syntax error breaks parsing for the whole file, so line ranges never hide it). By default `hook` still exits `0` when parse diagnostics are present; pass `--fail-on-diagnostics` to exit `1` instead. The capabilities payload advertises this through `supports.diagnostics` and `flags.failOnDiagnostics` (advertisement only - it never changes behavior on its own).
 
 ## Scan the change, not the repo
 
@@ -93,9 +93,9 @@ Baselines exist for legacy adoption, not agent governance. Baselining an agent's
 npx gruff-ts analyse . --since origin/main --format=github --fail-on=warning
 
 # Security and secret gate that ignores any adoption baseline
-npx gruff-ts analyse . --no-baseline --fail-on=warning
+npx gruff-ts analyse . --no-baseline --include-pillar security,sensitive-data --fail-on=warning
 ```
 
 ## Why the doc-comment pressure is deliberate
 
-The documentation rules are strict on purpose - even on a private one-liner. When an agent has to state intent, parameters, return behavior, and error conditions in prose, you get a second, independent description to check against the code. A mismatch between the comment and the implementation is a strong signal that the change needs a closer look. Treat doc findings as part of the verifiability gate, not optional polish.
+Treat doc findings as part of the verifiability gate, not optional polish: a doc comment gives the reviewer a second statement of intent to check against the code. [Philosophy](philosophy.md) explains why that applies even to a private one-liner.

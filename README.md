@@ -133,7 +133,7 @@ Global console options match the broader gruff CLI surface: `--silent`, `--quiet
 | `1` | At least one finding met `--fail-on`. |
 | `2` | Fatal diagnostic such as missing input, parse error, config error, diff failure, baseline failure, or invalid input. |
 
-`analyse` defaults to `--fail-on advisory`, while `summary`, `report`, and `hook` default to `--fail-on none` so an initial `summary` prints findings and exits `0`. The table above covers `analyse`, `summary`, and `report`; `hook` gates only when the caller asks and has its own exit table under Baselines And Changed-Code Scans. You can override defaults per project with `failOn:` in `.gruff-ts.yaml` (precedence: CLI flag > config > binary default; see ADR-004 and [Configuration](docs/configuration.md)).
+`analyse` defaults to `--fail-on advisory`, while `summary`, `report`, and `hook` default to `--fail-on none` so an initial `summary` prints findings and exits `0`. The table above covers `analyse`, `summary`, and `report`; `hook` gates only when the caller asks and has [its own exit codes](docs/agent-hook.md#the-model). You can override defaults per project with `failOn:` in `.gruff-ts.yaml` (precedence: CLI flag > config > binary default; see ADR-004 and [Configuration](docs/configuration.md)).
 
 ## CI Usage
 
@@ -149,17 +149,15 @@ SARIF jobs can write an artifact for code scanning:
 npx gruff-ts analyse . --format=sarif --fail-on=none > gruff-ts.sarif
 ```
 
-Security-focused gates can bypass adoption baselines:
+A security gate can skip the adoption baseline and run only the security and sensitive-data pillars. Secret findings report at `warning`, so gate at `warning`:
 
 ```bash
-npx gruff-ts analyse . --no-baseline --fail-on=error
+npx gruff-ts analyse . --no-baseline --include-pillar security,sensitive-data --fail-on=warning
 ```
-
-That gate does not fail on a sensitive-data finding, which reports at warning; use `--fail-on=warning` to gate on one.
 
 ## Configuration
 
-`analyse` auto-loads the first supported config file it finds in the project root:
+`analyse`, `summary`, `report`, and `hook` auto-load the first supported config file in the project root:
 
 1. `.gruff-ts.yaml`
 2. `.gruff.json`
@@ -182,6 +180,7 @@ allowlists:
 
 rules:
   complexity.cyclomatic:
+    enabled: true # off by default; a threshold alone does not turn it on
     threshold: 10
     severity: warning
   size.file-length:
@@ -214,6 +213,7 @@ profile:
   extends: gruff.recommended      # a built-in name OR a relative path like ./team-profile.yaml
   rules:
     complexity.cyclomatic:
+      enabled: true
       threshold: 12
     docs.missing-public-doc:
       enabled: false
@@ -252,26 +252,12 @@ Use `npx gruff-ts list-rules --format=json` for exact rule IDs, severities, conf
 
 ## Baselines And Changed-Code Scans
 
-For editor and coding-agent feedback, prefer the analyser-owned hook contract. Wiring it into an
-agent, gate levels, and CI use are covered in [Using gruff-ts As A Coding-Agent Hook](docs/agent-hook.md):
+For editor and coding-agent feedback, use `hook`. It emits `gruff.hook.v2` JSON and is advisory by default (`--fail-on none`): it publishes findings and exits `0`. It exits `1` only when a gate you asked for trips (`--fail-on`, `--fail-on-new`, or `--fail-on-diagnostics`), and `2` when the run could not happen. [Using gruff-ts As A Coding-Agent Hook](docs/agent-hook.md) covers the envelope, wiring, gate levels, and CI use:
 
 ```bash
 npx gruff-ts hook --format=json --changed-ranges "3-3,8-10" src/foo.ts
 npx gruff-ts hook --capabilities --format=json
 ```
-
-`hook` emits `gruff.hook.v2` JSON: a nine-key envelope of `contractVersion`, `analyzer`, `run`,
-`findings`, `diagnostics`, `suppressed`, `suppressions`, `ignored`, and `config`, carrying
-normalized `file` and `scope` per finding, non-null `remediation`, stable identities, and
-threshold metadata. Hook mode is advisory at its default `--fail-on none`: findings are published
-and the run exits `0`. Only an explicit consumer request blocks the edit, so `hook` has its own
-exit codes rather than the `analyse` ones above:
-
-| Code | Meaning |
-| --- | --- |
-| `0` | Nothing reached a gate the caller asked for. The default `--fail-on none` lands here however severe the findings are. |
-| `1` | Something did: a published finding met `--fail-on`, `--fail-on-new` saw a finding the applied baseline calls new, or `--fail-on-diagnostics` saw a diagnostic that touches the analysed change. |
-| `2` | The run could not happen. An invalid config also fills `config.error`; an unusable baseline or changed range is a fatal entry in `diagnostics`. |
 
 Baselines suppress reviewed findings by a line-free identity and the count each row accepts, so an
 unrelated edit that shifts line numbers does not re-open reviewed debt:
@@ -357,7 +343,6 @@ Source lives under `src/`: `src/cli.ts` is the bootstrap, `src/cli-program.ts` o
 - [Rules catalogue](docs/rules.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
-- [Reports and CI](docs/reports-and-ci.md) - retained legacy page; the pages above own their topics.
 
 ## Author
 

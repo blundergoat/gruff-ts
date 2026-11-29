@@ -6,7 +6,7 @@ thresholds that need tuning.
 
 ## Discovery Order
 
-`analyse` auto-loads the first supported config file it finds in the project root:
+`analyse`, `summary`, `report`, and `hook` auto-load the first supported config file in the project root:
 
 1. `.gruff-ts.yaml`
 2. `.gruff.json`
@@ -46,13 +46,11 @@ failOn:
   report: none
 ```
 
-Valid values: `advisory | warning | error | none`. The validator rejects any
-other value (including `never`, which was an early cross-port draft for the
-off-switch before the family converged on `none`).
+Valid values: `advisory | warning | error | none`; anything else, `never`
+included, is rejected.
 
-`dashboard` is intentionally **not** a valid key in this block. The dashboard
-subcommand has no `--fail-on` flag today; setting `failOn.dashboard:` would be
-a silent no-op CI footgun, so the validator rejects it with a clear error.
+`dashboard` is not a valid key. It has no `--fail-on` flag, so
+`failOn.dashboard:` fails validation instead of being silently ignored.
 
 Binary defaults are `analyse: advisory`, `summary: none`, `report: none`.
 
@@ -240,11 +238,14 @@ rules:
     enabled: false
 ```
 
-Set one threshold and one emitted severity for a metric rule:
+Set one threshold and one emitted severity for a metric rule. A rule that is
+off by default, such as `complexity.cyclomatic`, also needs `enabled: true`; a
+threshold alone does not turn it on:
 
 ```yaml
 rules:
   complexity.cyclomatic:
+    enabled: true
     threshold: 10
     severity: warning
   size.file-length:
@@ -295,7 +296,6 @@ finding text.
 sensitiveExclusions:
   - rule: sensitive-data.aws-access-key
     path: tests/fixtures/aws-sample.env
-    symbol: Fixtures::awsSample
     reason: Synthetic key used by the loader fixture; not a live credential.
 ```
 
@@ -365,6 +365,7 @@ allowlists:
 
 rules:
   complexity.cyclomatic:
+    enabled: true
     threshold: 10
     severity: warning
   size.function-length:
