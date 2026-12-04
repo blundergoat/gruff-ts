@@ -75,7 +75,14 @@ export function parseScript(file: ParsedScriptInput, source: string): ParsedScri
     return undefined;
   }
   parseCount += 1;
-  const parsedSourceFile = typescriptSyntax.createSourceFile(file.displayPath, source, typescriptSyntax.ScriptTarget.Latest, true, scriptKindFor(file.displayPath)) as ParsedSourceFileWithDiagnostics;
+  // A `.mts` file is marked as an ES module and a `.cts` file as CommonJS, matching how Node loads them; other extensions leave the format unset.
+  const path = file.displayPath.toLowerCase();
+  const options: import("typescript").CreateSourceFileOptions = {
+    languageVersion: typescriptSyntax.ScriptTarget.Latest,
+    ...(path.endsWith(".mts") ? { impliedNodeFormat: typescriptSyntax.ModuleKind.ESNext }
+      : path.endsWith(".cts") ? { impliedNodeFormat: typescriptSyntax.ModuleKind.CommonJS } : {}),
+  };
+  const parsedSourceFile = typescriptSyntax.createSourceFile(file.displayPath, source, options, true, scriptKindFor(file.displayPath)) as ParsedSourceFileWithDiagnostics;
   const firstParseError = parsedSourceFile.parseDiagnostics[0];
   return {
     sourceFile: parsedSourceFile,
@@ -1203,4 +1210,50 @@ export function isCallableReturningValue(callableNode: TsNode): boolean {
     !typescriptSyntax.isConstructorDeclaration(callableNode) &&
     !typescriptSyntax.isSetAccessorDeclaration(callableNode)
   );
+}
+
+/**
+ * Finds where the leading string directives of a script, such as `"use strict"`, end.
+ * Runs when a script is checked for a file overview comment.
+ *
+ * @param parsed - Shared parse of the source being checked for a file overview.
+ * @returns End offset of the last directive, or zero when there is no prologue.
+ */
+export function directivePrologueEnd(parsed: ParsedScript): number {
+  let end = 0;
+  for (const statement of parsed.sourceFile.statements) {
+    if (!typescriptSyntax.isExpressionStatement(statement) || !typescriptSyntax.isStringLiteral(statement.expression)) {
+      break;
+    }
+    end = statement.end;
+  }
+  return end;
+}
+
+/**
+ * Reports whether a callable throws in its own body; a throw inside a nested function or method does not count.
+ * Without a syntax node it falls back to a `throw` keyword search of the masked body, which also matches nested throws.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @param codeBody - Masked fallback used without the shared parse.
+ * @returns True when a throw is present in the callable's own scope.
+ */
+export function callableHasOwnThrow(callableNode: TsNode | undefined, codeBody: string): boolean {
+  if (!callableNode) {
+    return /\bthrow\b/.test(codeBody);
+  }
+
+  /**
+   * Visits one child node and returns at the first `throw`; nested functions and methods are not entered.
+   *
+   * @param node - Child syntax to inspect or traverse.
+   * @returns True at the first throw, or undefined to continue the walk.
+   */
+  const findThrow = (node: TsNode): true | undefined => {
+    if (typescriptSyntax.isThrowStatement(node)) {
+      return true;
+    }
+    return typescriptSyntax.isFunctionLike(node) ? undefined : node.forEachChild(findThrow);
+  };
+  return callableNode.forEachChild(findThrow) === true;
 }

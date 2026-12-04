@@ -1,8 +1,20 @@
-// Focused false-positive regressions for private-method reference counting. Split from the broad
-// false-positive suite to keep each test file scannable.
+// Focused false-positive regressions for how `dead-code.unused-private-method` counts private-method references.
+//
+// Each test analyses a small class fixture and checks which private methods the rule reports as unused.
+// Split from the broad false-positive suite to keep each test file scannable.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { analyseFixture } from "./test-fixtures.ts";
+
+test("a private constructor is excluded while an unused private method is reported", () => {
+  // Purpose: a `private constructor()` is never called by name, so it stays quiet while its unused sibling still reports.
+  const report = analyseFixture("class Registry {\n  private constructor() {}\n  private unused(): number { return 42; }\n}\n");
+  const symbols = report.findings
+    .filter((finding) => finding.ruleId === "dead-code.unused-private-method")
+    .map((finding) => finding.symbol);
+
+  assert.deepEqual(symbols, ["unused"]);
+});
 
 test("FP-#48 dead-code.unused-private-method counts method references as usage", () => {
   // Purpose: the audit shape - a private method passed as a bare method reference

@@ -1,11 +1,14 @@
 // Changed-region parsing tests cover the public option-to-scope boundary near the implementation.
+//
+// They pass `changedRegionScope` the options that `--diff`, `--since` and `--diff-base` set, including a patch piped on stdin with `--diff -`.
+// Tests that spawn git and the CLI work in a temporary directory and return early when git is not available.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { changedRegionScope } from "./changed-regions.ts";
+import { ChangedRegionError, changedRegionScope } from "./changed-regions.ts";
 import { gitAvailable, REPO_ROOT } from "./test-fixtures.ts";
 import type { AnalysisOptions } from "./types.ts";
 
@@ -71,6 +74,26 @@ test("changedRegionScope skips deletion-only hunks", () => {
 
 test("changedRegionScope rejects direct stdin diff calls without a patch body", () => {
   assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diff: "-" }), /requires diffPatch input/);
+});
+
+// Reached when an upstream command fails and its error text, not a patch, is piped into `gruff-ts analyse --diff -`.
+test("changedRegionScope refuses stdin text that is not a patch", () => {
+  assert.throws(
+    () => changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: "upstream patch unavailable\n" }),
+    (error: unknown) => error instanceof ChangedRegionError && /did not contain a unified diff/.test(error.message),
+  );
+});
+
+test("changedRegionScope accepts an empty stdin patch as no change", () => {
+  const scope = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: "" });
+
+  assert.equal(scope?.changedFiles.size, 0);
+});
+
+test("changedRegionScope accepts a rename-only stdin patch", () => {
+  const renameOnly = "diff --git a/src/old.ts b/src/app.ts\nsimilarity index 100%\nrename from src/old.ts\nrename to src/app.ts\n";
+
+  assert.notEqual(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: renameOnly }), undefined);
 });
 
 // Fixture purpose: proves --diff-base - reads a unified diff from stdin, and both --diff-base staged and

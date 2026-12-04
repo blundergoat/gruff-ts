@@ -21,6 +21,10 @@ import type { Finding } from "./types.ts";
 export function analyseDeadCode(file: SourceFile, source: string, findings: Finding[]): void {
   for (const match of source.matchAll(/\bprivate\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
     const name = match[1] ?? "";
+    // A `private constructor()` is invoked through `new`, never by name, so it would always look unused; it is never reported.
+    if (name === "constructor") {
+      continue;
+    }
     const escaped = escapeRegex(name);
     if (countMatches(source, new RegExp(`${escaped}\\s*\\(`, "g")) <= 1 && countMatches(source, new RegExp(`\\bthis\\??\\.${escaped}\\b`, "g")) === 0) {
       findings.push(

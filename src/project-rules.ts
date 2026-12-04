@@ -4,7 +4,7 @@
 import { dirname as dirnamePath, extname, join } from "node:path";
 import { isString } from "./config-parse.ts";
 import { optionNumber, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
-import { type SourceFile } from "./discovery.ts";
+import { SCRIPT_FILE_EXTENSIONS, type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
 import { fileBaseName } from "./findings-helpers.ts";
 import type { Config, Finding, Severity } from "./types.ts";
@@ -413,18 +413,26 @@ function resolveRelativeImport(importerPath: string, specifier: string, sourcePa
 }
 
 /**
- * Expands `basePath` into deduplicated resolution candidates: explicit extensions try the original path and script substitutions,
- * while extensionless paths try script extensions and directory index files before normalization.
+ * Expands `basePath` into the ordered, deduplicated file paths a relative import could name.
+ *
+ * - An explicit extension tries the path as written, then `.mts` for `.mjs` or `.cts` for `.cjs`, then each script extension in its place.
+ * - An extensionless path tries, for each script extension, the file and then a directory `index` file with that extension.
  *
  * @param basePath - joined and normalized relative target path before extension resolution
  * @returns Ordered list of normalized candidate display paths without duplicates.
  */
 function importPathCandidates(basePath: string): string[] {
-  const extensions = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+  const extensions = SCRIPT_FILE_EXTENSIONS.map((extension) => "." + extension);
   const candidates = new Set<string>();
-  if (extname(basePath)) {
+  const explicitExtension = extname(basePath);
+  if (explicitExtension) {
     candidates.add(basePath);
-    const withoutExtension = basePath.slice(0, -extname(basePath).length);
+    const withoutExtension = basePath.slice(0, -explicitExtension.length);
+    // TypeScript ESM and CommonJS sources import each other by their emitted `.mjs` or `.cjs` names.
+    // Trying the `.mts` or `.cts` source before other extensions keeps `./shared.cjs` from resolving to an unrelated `shared.ts`.
+    if (explicitExtension === ".mjs" || explicitExtension === ".cjs") {
+      candidates.add(withoutExtension + (explicitExtension === ".mjs" ? ".mts" : ".cts"));
+    }
     for (const extension of extensions) {
       candidates.add(`${withoutExtension}${extension}`);
     }

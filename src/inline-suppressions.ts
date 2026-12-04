@@ -4,8 +4,9 @@
 // The report records each accepted suppression and combines duplicate findings about one call.
 import { commentRecords } from "./comment-scanner.ts";
 import { stripYamlComment } from "./config-parse.ts";
+import { catalogueConfidence } from "./rules.ts";
 import type { SourceFile } from "./discovery.ts";
-import type { Finding, SuppressedFinding, SuppressionSummary } from "./types.ts";
+import type { Finding, RunDiagnostic, SuppressedFinding, SuppressionSummary } from "./types.ts";
 
 // Reason on each inline audit row; every port publishes these exact words (FAMILY-CONTRACT.md section 13c).
 export const INLINE_SUPPRESSION_REASON = "Another tool's suppression comment names this check, so the finding is suppressed where it was written.";
@@ -39,6 +40,42 @@ const BIOME_DIRECTIVE = /^\s*(?:\/\/|\/\*)?\s*biome-ignore\s+([\w/]+)/;
 
 // Captures zizmor's audit list in `# zizmor: ignore[unpinned-uses]`.
 const ZIZMOR_DIRECTIVE = /#\s*zizmor:\s*ignore\[([^\]]*)\]/g;
+
+// Captures the rule list after `=` in `gruff: disable=`, `gruff: disable-next=` or `gruff: disable-file=`, in any letter case.
+const GRUFF_DIRECTIVE = /\bgruff\s*:\s*disable(?:-next|-file)?\s*=([^\r\n]*)/iu;
+// A well-formed rule ID: lowercase segments joined by `.` or `-`, such as `security.eval-call`.
+const GRUFF_RULE_ID = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/u;
+
+/**
+ * Reports each well-formed rule ID that a script's real comments name in `gruff: disable` but the rule catalogue does not know.
+ * It runs whether or not any finding exists; IDs that are not well formed, such as `Security.Eval`, are left alone.
+ *
+ * @param file - Scanned script and its displayed path
+ * @param source - The exact text used during analysis
+ * @returns One nonfatal diagnostic per well-formed unregistered rule ID
+ */
+export function unknownGruffSuppressions(file: SourceFile, source: string): RunDiagnostic[] {
+  // Config and text files never get this diagnostic; a script with no directive skips the comment scan.
+  if (!file.isScript || !GRUFF_DIRECTIVE.test(source)) {
+    return [];
+  }
+  return commentRecords(source).flatMap((comment) => {
+    const written = GRUFF_DIRECTIVE.exec(comment.text)?.[1];
+    // Anything after whitespace plus `--`, `-` or `#` is rationale, not part of the rule list.
+    const ids = written?.replace(/\s+(?:--?|#).*$/u, "").split(",").map((id) => id.trim()) ?? [];
+    // An empty entry, as in `gruff: disable=` or `disable=a,,b`, skips the whole comment, so it reports no unknown IDs.
+    if (ids.includes("")) {
+      return [];
+    }
+    return ids.filter((id) => GRUFF_RULE_ID.test(id) && catalogueConfidence(id) === undefined).map((id) => ({
+      diagnosticType: "suppression-unknown-rule",
+      message: `Unknown gruff rule ID "${id}" in suppression comment.`,
+      filePath: file.displayPath,
+      line: comment.line,
+      invalidatesRun: false as const,
+    }));
+  });
+}
 
 // Matches an `eval(` call, the call on which security.unsafe-deserialization repeats security.eval-call's claim.
 const EVAL_CALL = /\beval\s*\(/;

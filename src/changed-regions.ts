@@ -79,8 +79,9 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
   if (options.changedRanges !== undefined) {
     return { mode: options.changedScope, rangesByFile: new Map(), wholeFiles: new Set(), changedFiles: new Set(), explicitRanges: parseChangedRanges(options.changedRanges) };
   }
-  // An empty supplied patch means nothing changed and still takes priority over Git selectors.
+  // An empty supplied patch means nothing changed and still takes priority over Git selectors; text that is not a patch is refused.
   if (options.diffPatch !== undefined) {
+    assertStdinPatch(options.diffPatch);
     return parseUnifiedDiff(options.diffPatch, options.changedScope);
   }
   // A commit range lets a user see findings introduced since a known revision; `--since` always names a Git ref, never a diff mode keyword.
@@ -98,10 +99,11 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
   return undefined;
 }
 
-// Diagnostic types that describe one analysed file's content or readability. Only these are
-// file-scoped under diff filtering; operational diagnostics (missing paths, history errors) always
-// stay, because they describe the request rather than an unchanged context file.
-const FILE_CONTENT_DIAGNOSTIC_TYPES = new Set(["bounded-deep-scan", "parse-error", "read-error"]);
+// Diagnostic types about one analysed file's content or readability, including a suppression comment that names an unknown rule.
+//
+// Under diff filtering these are kept only for changed target files.
+// Operational diagnostics such as missing paths or history errors always stay, because they describe the request rather than an unchanged file.
+const FILE_CONTENT_DIAGNOSTIC_TYPES = new Set(["bounded-deep-scan", "parse-error", "read-error", "suppression-unknown-rule"]);
 
 /**
  * Filters run diagnostics to changed target files when a diff scope is active.
@@ -435,7 +437,8 @@ function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot:
   );
   // Mode keywords apply only to --diff; --since and --diff-base treat the value as a Git ref, even a branch named staged.
   if (allowDiffModes) {
-    // Staged mode reviews the contents selected for the next commit. Without HEAD every staged file is new, so whole-file coverage needs no renumbering.
+    // Staged mode reviews the contents selected for the next commit.
+    // Without HEAD every staged file is new, so whole-file coverage needs no renumbering.
     if (mode === "staged") {
       const staged = readDiff(["--cached"]);
       return hasGitHead(projectRoot) ? stagedInWorkingTreeLines(staged, readDiff(["HEAD", "--"]), readDiff([])) : staged;
@@ -467,7 +470,7 @@ function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot:
  * @param staged - `git diff --cached` scope, which decides the changed files and whole files a staged review covers
  * @param sinceHead - `git diff HEAD` scope: lines new since HEAD, numbered in the working tree
  * @param unstaged - `git diff` scope: lines the unstaged edit added, numbered in the working tree
- * @returns The staged scope with each file's hunk ranges (and newly staged files that also carry unstaged edits) expressed in working-tree lines; files without surviving lines get no ranges.
+ * @returns The staged scope in working-tree lines, newly staged files with unstaged edits included; a file with no surviving line gets no ranges.
  */
 function stagedInWorkingTreeLines(staged: ChangedRegionScope, sinceHead: ChangedRegionScope, unstaged: ChangedRegionScope): ChangedRegionScope {
   const rangesByFile = new Map<string, ChangedRange[]>();
@@ -537,6 +540,48 @@ function hasGitHead(projectRoot: string): boolean {
     // For example, a brand-new repository after `git init` has staged files but no initial commit yet, so `HEAD` does not exist.
     return false;
   }
+}
+
+// Git header lines that record a change without a text hunk: a new, deleted or mode-changed file, a rename or copy, or a binary file.
+const GIT_METADATA_PREFIXES = ["new file mode ", "deleted file mode ", "new mode ", "rename to ", "copy to ", "Binary files "];
+
+/**
+ * Refuses non-empty stdin text that records no change, so an upstream error message piped into `--diff -` cannot pass as a clean patch.
+ *
+ * A hunk header after a `---`/`+++` file pair counts as a change.
+ * So does a Git metadata line such as `rename to` after a `diff --git` header, so a rename-only patch stays valid.
+ *
+ * @param diffText - Patch text read from stdin; empty or whitespace-only text is a valid empty patch.
+ * @returns Nothing when the text is empty or records at least one change.
+ * @throws {ChangedRegionError} When non-empty text records no change.
+ */
+function assertStdinPatch(diffText: string): void {
+  // A clean `git diff` prints nothing, so an empty pipe means there is no change to check.
+  if (diffText.trim() === "") {
+    return;
+  }
+  let hasGitHeader = false;
+  let hasFilePair = false;
+  let previousLine = "";
+  for (const line of diffText.split(/\r?\n/)) {
+    // The regex matches a hunk header such as `@@ -3,2 +3,4 @@` at the start of the line.
+    const isHunkHeader = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line);
+    const isMetadataChange = line === "GIT binary patch" || GIT_METADATA_PREFIXES.some((prefix) => line.startsWith(prefix));
+    // A rename, mode change or binary file changes the file without any text hunk.
+    if ((hasFilePair && isHunkHeader) || (hasGitHeader && isMetadataChange)) {
+      return;
+    }
+    // A `diff --git` header starts a file whose ---/+++ pair or metadata lines follow.
+    if (line.startsWith("diff --git ")) {
+      hasGitHeader = true;
+      hasFilePair = false;
+    } else if (line.startsWith("+++ ") && previousLine.startsWith("--- ")) {
+      // A hunk only counts once both sides of the file pair name a path.
+      hasFilePair = line.slice(4).trim() !== "" && previousLine.slice(4).trim() !== "";
+    }
+    previousLine = line;
+  }
+  throw new ChangedRegionError("stdin did not contain a unified diff; pipe the output of git diff, or nothing when there is no change.");
 }
 
 /**
