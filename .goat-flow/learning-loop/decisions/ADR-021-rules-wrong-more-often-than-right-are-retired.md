@@ -69,6 +69,6 @@ A retired id behaves as the first eight do: a `rules:` block or `--include-rule`
 
 ## Reversibility
 
-A retired rule can return as a new, measured rule; `.goat-flow/plans/0.7.0-roadmap/rules-to-rebuild.md` in the workspace
+A retired rule can return as a new, measured rule; the rules-to-rebuild list in the workspace's 0.9.0 roadmap plan
 keeps its wrong shapes and what a rebuilt rule needs. A rule turned off comes back on by removing
 `isEnabledByDefault: false` once a measurement on more findings puts it at half or better.

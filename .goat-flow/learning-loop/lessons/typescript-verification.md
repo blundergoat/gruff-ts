@@ -1,6 +1,6 @@
 ---
 category: typescript-verification
-last_reviewed: 2026-10-18
+last_reviewed: 2026-12-04
 ---
 
 # TypeScript verification lessons
@@ -46,3 +46,13 @@ last_reviewed: 2026-10-18
 **Evidence:** `src/cli.test.ts` + `(search: "function thresholdUsages")`; the failing run reported missing implementation thresholds for `size.function-length`, `size.parameter-count`, `complexity.cyclomatic`, `complexity.cognitive`, and `complexity.npath`.
 
 **Prevention:** When a contract test scans source text instead of calling a structured API, update its extractor in the same refactor that changes call shape. Prefer matching the semantic argument form, such as optional context prefixes, over one local variable spelling.
+
+## Lesson: reach POSIX-only process members through the global, not a named import
+
+**Created:** 2026-12-04
+
+**What happened:** The first version of the 0.7.0 M04 read-error test imported `getuid` from `node:process` to skip itself under root. Node defines `process.getuid` only on POSIX, and a missing named export from a built-in ES module fails when the module loads. On Windows, `npm test` would therefore have stopped every test in the file, and the test's own `platform === "win32"` skip could never run. CI runs on ubuntu only, so it passed there; a review caught it.
+
+**Evidence:** `src/scan-surface.test.ts` (search: `process.getuid?.() === 0`) now reaches it through the global `process`.
+
+**Prevention:** Reach a platform-specific `process` member (`getuid`, `getgid`, `geteuid`) through the global `process` with optional chaining. Keep named imports from `node:process` to members every platform defines, such as `chdir`, `cwd` and `platform`.

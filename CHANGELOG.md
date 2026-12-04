@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Discovery scans `.mts` and `.cts` files and resolves imports to them.
+- Gruff suppression comments that name an unknown or retired rule ID now give a `suppression-unknown-rule` warning. The run still passes; `hook --fail-on-diagnostics` exits `1` on it.
+
+### Changed
+
+- `docs.missing-public-doc` now reports undocumented named default and abstract class exports.
+
+### Fixed
+
+- Script source containing a NUL byte exits 2 with a `read-error` diagnostic naming the file. Invalid UTF-8 without a NUL still produces a skip note.
+- `Analysed files` and `analysedFiles` in JSON, summary and hook output no longer count non-text files, files with a NUL byte, or files that could not be read. The text report lists non-text files under `Skipped files`.
+- Fewer wrong findings: `dead-code.unused-private-method` skips private constructors, `docs.missing-file-overview` accepts an overview after a directive such as `"use strict"`, `docs.missing-error-behavior-doc` ignores throws inside nested functions, and `docs.suppression-without-rationale` accepts a reason of three or more words after `--`.
+- Config errors for a legacy `minimumSeverity` map, `allowlists.secretPreviews` or a retired rule ID under `rules:` now print `migrate-config` commands for YAML and JSON in text, JSON and SARIF reports and in hook remediation.
+- **A partial scan no longer reports unscanned baseline entries as resolved** - A scan of one file or folder used to count every reviewed finding in the files it did not read as resolved, so pruning the baseline after that scan dropped reviews that still applied. Only a whole-project scan, with no path or a path that resolves to the project root, now counts resolved findings; a scan such as `analyse src` reports 0 resolved.
+- **Text piped to `--diff -` that is not a patch now fails the run** - An upstream command that failed and printed an error instead of a diff used to exit `0` with nothing checked. `analyse` and `hook` now exit `2` with a `changed-region` diagnostic. An empty patch and a rename-only patch are still accepted.
+- **Deeply nested files now report `parse-error` instead of `read-error`** - A file nested about a thousand brackets deep used to claim it could not be read; it now says `Source nests too deeply to analyse`.
+  - `analyse` still exits `2`; `hook` now exits `0` instead of `2`, or `1` under `--fail-on-diagnostics`, as for any other parse error.
+
 ## v0.6.0 - 2026-11-29
 
 A coordinated family release on Node 22.12+: all five gruff ports share JSON, SARIF, baseline, hook, and scoring contracts, the catalogue drops from 120 to 81 rules across 11 pillars, and 10,000+ file monorepos scan within the default heap. Every machine-readable contract changes; [UPGRADING.md](UPGRADING.md) has the migration and rollback steps.

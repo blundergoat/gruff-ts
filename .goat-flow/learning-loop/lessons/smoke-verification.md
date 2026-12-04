@@ -49,7 +49,7 @@ last_reviewed: 2026-11-23
 
 **Created:** 2026-05-16
 
-**What happened:** During the related-projects intake work, the clone inventory command originally listed every directory under `.goat-flow/scratchpad/related-projects`, but the task itself created `.goat-flow/scratchpad/related-projects/study`, so the command no longer proved "exactly the ten cloned projects" after the first artifact write.
+**What happened:** During the related-projects intake work, the clone inventory command originally listed every directory under the scratchpad's related-projects folder. The task itself created a `study` folder there, so after the first artifact write the command no longer proved "exactly the ten cloned projects".
 
 **Evidence:** The verified command now excludes `study`; commands that grep ignored `.goat-flow` artifacts use `rg -uuu`.
 

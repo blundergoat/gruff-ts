@@ -47,6 +47,8 @@ Twelve command surfaces are registered in `src/cli-program.ts`:`buildProgram`:
 
 State is filesystem-only - there is no database, queue, or external API.
 
+TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
+
 - **Inputs:** source files matched by `src/discovery.ts`:`discoverSources` with `.gitignore`-aware exclusion in `src/discovery.ts`:`classifyIgnore` (always-on VCS directories plus a hardcoded fallback list); optional `.gruff-ts.yaml` config; optional baseline JSON; optional history JSON.
 - **Outputs:** stdout (`text`/`json`/`html`/`markdown`/`github`/`hotspot`/`sarif`), self-contained dark HTML reports (also stdout unless `report --output`), compact summary text, shell completion scripts, the local dashboard shell/scan HTML, `list-rules` text or unversioned JSON catalogue output, `gruff-baseline.json` when `--generate-baseline` is set, `.gruff-history.json` when `--history-file` is passed.
 - **Schemas (public contract):** `gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v3`, `gruff.hotspot.v1`, `gruff.hook.v2`, and the input schema `gruff-ts.config.v0.1`. Bumping any of these is a breaking change for downstream consumers; `src/release-truth.test.ts` holds the documented output versions to what the renderers emit.

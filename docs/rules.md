@@ -1,5 +1,7 @@
 # Rules
 
+TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
+
 `gruff-ts` exposes 81 rules across 11 pillars. This list is maintained by hand
 against the public rule catalogue used by `gruff-ts list-rules`; severity,
 confidence, thresholds, and option names are the defaults before project config
@@ -112,7 +114,7 @@ a different bound (see [Configuration](configuration.md)).
 
 ## Dead Code
 
-- `dead-code.unused-private-method` (advisory; low confidence): Flags private methods without an apparent same-file call site. Bare method references (`items.map(this.double)`, `onClick={this.handler}`) count as usage. Low confidence by design - tests, decorators, framework hooks, and reflection can still reach a method invisibly. Pre-existing scope boundary: `private async`/`private static` declarations and `#name` ECMAScript-private members are not matched by the declaration scan.
+- `dead-code.unused-private-method` (advisory; low confidence): Flags private methods without an apparent same-file call site. Private constructors are excluded. Bare method references (`items.map(this.double)`, `onClick={this.handler}`) count as usage. Low confidence by design - tests, decorators, framework hooks, and reflection can still reach a method invisibly. Pre-existing scope boundary: `private async`/`private static` declarations and `#name` ECMAScript-private members are not matched by the declaration scan.
 
 ## Design
 
@@ -124,19 +126,19 @@ a different bound (see [Configuration](configuration.md)).
 ## Documentation
 
 - `docs.fixture-purpose-missing` (advisory; medium confidence): Flags large or scanner-relevant fixtures without a nearby purpose comment. A comment on or directly above the fixture (or above the test declaration for setup findings) clears it when it uses the purpose vocabulary or is a substantive explanation of eight or more words; stacked `//` headers count as one comment.
-- `docs.missing-error-behavior-doc` (advisory; medium confidence): Flags commented functions whose body contains `throw` and whose comment has no `@throws` tag. Describing the error in other words does not stand in for the tag.
+- `docs.missing-error-behavior-doc` (advisory; medium confidence): Flags commented functions that contain a `throw` in their own callable scope and whose comment has no `@throws` tag. Describing the error in other words does not stand in for the tag.
 - `docs.missing-exported-function-doc` (warning; medium confidence): Flags exported functions without a leading maintainer comment; with `everyCallable` on either JSDoc tag rule, also public methods of exported classes.
-- `docs.missing-file-overview` (advisory; medium confidence): Flags source files without a top-of-file purpose comment.
+- `docs.missing-file-overview` (advisory; medium confidence): Flags source files without a top-of-file purpose comment. A leading directive prologue may precede the overview.
 - `docs.missing-interface-doc` (advisory; medium confidence): Flags interfaces without a leading maintainer comment.
 - `docs.missing-internal-function-doc` (advisory; medium confidence): Flags internal helper functions without a leading maintainer comment.
 - `docs.missing-invariant-doc` (advisory; medium confidence): Flags commented declarations that own schema, fingerprint, baseline, or determinism contracts without saying so. Off by default, because its keyword list cannot accept an accurate comment written in other words: enable it with `rules.docs.missing-invariant-doc.enabled: true`.
 - `docs.missing-param-tag` (advisory; medium confidence; options: everyCallable): Flags non-test documented exports with parameters missing `@param` tags; with `everyCallable`, requires `/** ... */` JSDoc blocks with described `@param` tags across all non-test callables (private and nested functions, class and object methods, default and later exports, single `const` function values, and slash- or block-commented helpers), skipping test files while keeping fixture directories checked.
-- `docs.missing-public-doc` (advisory; medium confidence): Flags exported class, type, and enum APIs without a nearby doc comment.
+- `docs.missing-public-doc` (advisory; medium confidence): Flags exported class, type, and enum APIs without a nearby doc comment. Named default and abstract class exports are included.
 - `docs.missing-return-tag` (advisory; medium confidence; options: everyCallable): Flags non-test documented callables without a described `@returns` tag, including `void`, `Promise<void>`, `asserts`, `never`, and `undefined` (excluding constructors and setters); with `everyCallable`, requires `/** ... */` JSDoc blocks across all non-test callables including slash- and block-commented helpers, skipping test files while keeping fixture directories checked.
 - `docs.missing-side-effect-doc` (advisory; medium confidence): Flags commented functions that perform observable side effects without naming them. Off by default, because its keyword list cannot accept an accurate comment written in other words: enable it with `rules.docs.missing-side-effect-doc.enabled: true`.
 - `docs.missing-why-for-complex-code` (advisory; low confidence): Flags comments on complex non-test functions that do not explain why the shape exists (`it`/`test` callbacks are skipped). Accepted rationale vocabulary includes `because`, `why`, `intentional`, `tradeoff`/`trade-off`, `compat`/`compatible`/`compatibility`, `avoid`, and `preserve`, plus the phrases `due to`, `so that`, `in order to`, and `required by`. A contiguous run of leading `//` lines is evaluated as one comment; block comments are already evaluated as one body.
 - `docs.stale-param-tag` (advisory; medium confidence): Flags `@param` tags for parameters or destructured property keys no longer in the signature (accepting JSDoc object and matching dotted property tags for destructured parameters); with `everyCallable` on `docs.missing-param-tag`, covers all non-test documented callables.
-- `docs.suppression-without-rationale` (advisory; low confidence): Flags lint, formatter, coverage, or tool suppressions without a maintainer rationale; the rationale may sit on the directive or in the comment lines directly above it.
+- `docs.suppression-without-rationale` (advisory; low confidence): Flags lint, formatter, coverage, or tool suppressions without a maintainer rationale; the rationale may sit on the directive or in the comment lines directly above it. Three or more words after a standalone `--` count as rationale on the directive.
 - `docs.todo-without-tracking` (advisory; medium confidence): Flags comments introduced by a TODO, FIXME, HACK, or XXX marker without tracking context. The marker must start a comment body line (followed by `:`, `(`, `-`, whitespace, or end of line); quoted, backticked, mid-sentence, and fenced-example mentions are prose and stay quiet. A project's own tracking references count when they match a regular expression listed under `allowlists.trackingTokens`; gruff-ts ships no project-specific token.
 
 ## Maintainability
