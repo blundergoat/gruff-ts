@@ -35,6 +35,23 @@ export function sibling(): void {
 `,
 };
 
+test("a double cast spans both assertion lines in a changed hunk", () => {
+  for (const suffix of ["", "  ", " /* target follows */"]) {
+    const project = { "casts.ts": `const result = input as unknown as${suffix}\n  Result;\nexport { result };\n` };
+    const rows = ["1-1", "2-2", "3-3"].map((changedRanges) =>
+      analyseProject(project, { paths: ["casts.ts"], changedRanges, changedScope: "hunk" })
+        .findings.filter((entry) => entry.ruleId === "modernisation.double-cast"));
+    assert.deepEqual(rows.map(matches => matches.length), [1, 1, 0]);
+    assert.equal(rows[1]?.[0]?.metadata.targetType, "Result");
+  }
+  for (const target of ["Array<\n  Result\n>", "{\n  value: Result\n}"]) {
+    const project = { "casts.ts": `const result = input as unknown as ${target};\nexport { result };\n` };
+    const rows = analyseProject(project, { paths: ["casts.ts"], changedRanges: "2-2", changedScope: "hunk" })
+      .findings.filter(entry => entry.ruleId === "modernisation.double-cast");
+    assert.deepEqual(rows.map(row => [row.line, row.endLine, row.metadata.targetType]), [[1, 3, target]]);
+  }
+});
+
 test("symbol scope keeps eval findings inside generic multi-line callables", () => {
   const plain = analyseProject(PLAIN_SYMBOL_PROJECT, { paths: ["src/plain.ts"], changedRanges: "4-4" });
   const generic = analyseProject(GENERIC_SYMBOL_PROJECT, { paths: ["src/generic.ts"], changedRanges: "6-6" });

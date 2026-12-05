@@ -7,14 +7,15 @@ import test from "node:test";
 import { analyseFixture } from "./test-fixtures.ts";
 
 test("M36 only JSDoc link targets keep a named import in use", () => {
-  const report = analyseFixture(`import type { Policy as Retry, See, Plain, Prefix, Label, Text } from "./retry";
-/** Use {@link Retry.attempts | Label} or {@link PrefixLong}.
+  const report = analyseFixture(`import type { Policy as Retry, See, Café, Caf, Δ, Plain, Prefix, Label, Text } from "./retry";
+/** Use {@link Retry.attempts | Label}, {@link Café} or {@link PrefixLong}.
  * @see See
+ * @see Δ
  * Plain is also mentioned here.
  */
 export const hint = "{@link Text}";`);
   const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import").map((row) => row.symbol).sort();
-  assert.deepEqual(unused, ["Label", "Plain", "Prefix", "Text"]);
+  assert.deepEqual(unused, ["Caf", "Label", "Plain", "Prefix", "Text"]);
 });
 
 test("M36 decorators protect only their own private methods", () => {

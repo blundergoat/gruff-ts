@@ -10,7 +10,7 @@ import { recordHistory, sortedUniqueFindings } from "./baseline.ts";
 import { declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
 import { applyBaselineOptions, type BaselineApplication } from "./baseline-options.ts";
 import { CHANGED_REGION_DIAGNOSTIC_TYPE, ChangedRegionError, changedRegionScope, filterChangedFindings, filterScopedDiagnostics, type ChangedRegionScope } from "./changed-regions.ts";
-import { loadConfig, optionBoolean, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
+import { defaultConfigPath, loadConfig, optionBoolean, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
 import { applyInlineSuppressions, isInlineSuppressionRelevantRule, unknownGruffSuppressions } from "./inline-suppressions.ts";
 import { applyBuiltInTestPathSkip, partitionSensitiveExclusions } from "./sensitive-exclusions.ts";
 import { VERSION } from "./constants.ts";
@@ -155,23 +155,18 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
 
 /**
  * Choose the directory that owns the user's scan configuration, Git diff, and report paths.
- * Use the launch directory for local targets and the common parent for targets outside it.
+ * Project markers keep the same files relative to the same directory across launches.
  *
- * @param paths - Scan targets resolved from the launch directory; an empty list selects the launch directory.
- * @returns The launch directory or a common ancestor. A lone missing external target uses its parent so JSON can name the missing file.
+ * @param paths - Scan targets resolved from the launch directory. An empty list scans that directory.
+ * @returns The nearest marked project or, for unmarked trees, the launch directory for local targets and the common directory for external ones.
  * @throws When targets cannot share a filesystem root.
  */
 export function projectRootFromTargets(paths: string[]): string {
   const launchDirectory = cwd();
 
-  // No target was named, so the directory the command ran from is the project.
-  if (paths.length === 0) {
-    return launchDirectory;
-  }
-
   let common: string | null = null;
   // A later usable target can widen the common directory because the root must contain every usable target.
-  for (const path of paths) {
+  for (const path of paths.length === 0 ? ["."] : paths) {
     const absolute = resolve(launchDirectory, path);
     let directory = absolute;
     try {
@@ -203,11 +198,34 @@ export function projectRootFromTargets(paths: string[]): string {
     }
   }
 
-  // Keep the launch directory when no target was usable or their shared root is inside it, preserving config and baseline anchoring.
-  if (common === null || isSameOrDescendant(common, launchDirectory)) {
+  if (common === null) {
     return launchDirectory;
   }
-  return common;
+  for (let directory = common; ; directory = dirname(directory)) {
+    if (hasProjectMarker(directory)) return directory;
+    if (directory === dirname(directory)) break;
+  }
+  return isSameOrDescendant(common, launchDirectory) ? launchDirectory : common;
+}
+
+/**
+ * Check a directory for Gruff configuration, package metadata, a TypeScript project or a Git worktree.
+ *
+ * @param directory - Candidate directory on the way from the scan targets to the filesystem root.
+ * @returns True when a regular marker file identifies the project, including a linked worktree's .git file.
+ */
+function hasProjectMarker(directory: string): boolean {
+  const markers = ["package.json", "tsconfig.json", ".git", ".git/HEAD"];
+  const config = defaultConfigPath(directory);
+  if (config !== undefined) markers.push(config);
+  return markers.some((marker) => {
+    try {
+      return statSync(resolve(directory, marker), { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      // An inaccessible ancestor cannot supply a usable marker.
+      return false;
+    }
+  });
 }
 
 /**
@@ -220,7 +238,7 @@ export function projectRootFromTargets(paths: string[]): string {
 function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOptions {
   const launchDirectory = cwd();
   const projectRoot = projectRootFromTargets(options.paths);
-  // Inside the launch directory the root and the operands already agree, so they are passed on exactly as typed.
+  // At the project root, relative options and operands already name the intended files.
   if (projectRoot === launchDirectory) {
     return options;
   }
@@ -237,7 +255,7 @@ function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOptions {
     : options.profile;
   return {
     ...options,
-    paths: options.paths.map((path) => resolve(launchDirectory, path)),
+    paths: options.paths.length === 0 ? [launchDirectory] : options.paths.map((path) => resolve(launchDirectory, path)),
     ...(anchoredProfile !== undefined ? { profile: anchoredProfile } : {}),
     ...(options.baseline ? { baseline: fromRoot(options.baseline) } : {}),
     ...(options.generateBaseline ? { generateBaseline: fromRoot(options.generateBaseline) } : {}),

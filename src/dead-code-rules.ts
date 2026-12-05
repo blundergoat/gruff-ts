@@ -227,7 +227,7 @@ function jsDocLinkTargets(source: string, comments?: CommentRecord[]): Set<strin
   for (const record of comments ?? commentRecords(source)) {
     if (record.kind !== "block" || !source.startsWith("/**", record.startIndex)) continue;
     const body = source.slice(record.startIndex + 3, record.endIndex - 1);
-    for (const match of body.matchAll(/(?:\{@link\s+|^\s*\*?\s*@see\s+)([\w$]+)(?=[.#|}\s]|$)/gm)) {
+    for (const match of body.matchAll(/(?:\{@link\s+|^\s*\*?\s*@see\s+)([$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)(?=[.#|}\s]|$)/gmu)) {
       names.add(match[1]!);
     }
   }
@@ -282,8 +282,8 @@ function hasNamedImportBraces(openBrace: number, closeBrace: number): boolean {
 
 /**
  * Checks whether a local import binding appears only at its declaration site across masked code and raw template interpolations.
- * Uses JavaScript identifier boundaries (`[A-Za-z0-9_$]`) rather than `\b` so `$`-bearing bindings such as Bun's `$`, `$state`,
- * and RxJS `events$` are recognised without letting `${...}` template interpolations count as uses of `$`.
+ * Uses JavaScript identifier boundaries for Unicode names and `$`-bearing imports. A template’s opening `${`
+ * counts only when its expression references the binding.
  *
  * @param source - comment- and literal-masked script source for identifier reference counts
  * @param rawSource - unmasked script source inspected for `${...}` template interpolations
@@ -292,12 +292,13 @@ function hasNamedImportBraces(openBrace: number, closeBrace: number): boolean {
  */
 function isUnusedImportBinding(source: string, rawSource: string, bindingName: string): boolean {
   const escaped = escapeRegex(bindingName);
-  const trailingGuard = bindingName.endsWith("$") ? "(?![A-Za-z0-9_$]|\\{)" : "(?![A-Za-z0-9_$])";
-  const boundaryPattern = `(?<![A-Za-z0-9_$])${escaped}${trailingGuard}`;
-  if (countMatches(source, new RegExp(boundaryPattern, "g")) > 1) {
+  const identifierPart = /[$\u200c\u200d\p{ID_Continue}]/u.source;
+  const templateBrace = bindingName.endsWith("$") ? "|\\{" : "";
+  const boundaryPattern = `(?<!${identifierPart})${escaped}(?!${identifierPart}${templateBrace})`;
+  if (countMatches(source, new RegExp(boundaryPattern, "gu")) > 1) {
     return false;
   }
-  if (new RegExp(`\\$\\{[^}]*${boundaryPattern}[^}]*\\}`).test(rawSource)) {
+  if (new RegExp(`\\$\\{[^}]*${boundaryPattern}[^}]*\\}`, "u").test(rawSource)) {
     return false;
   }
   return true;

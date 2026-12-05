@@ -314,9 +314,9 @@ test("diff-scoped analysis reports the same findings from repo root and a nested
     assert.equal(rootEvals.length, 1);
     assert.equal(rootEvals[0]?.filePath, "packages/app/src/index.ts");
 
-    // Parity: the nested run keeps the same finding, expressed in its own root's display path.
+    // Both directories belong to the same Git project, so the nested launch keeps the same path and line.
     assert.equal(subdirEvals.length, 1);
-    assert.equal(subdirEvals[0]?.filePath, "src/index.ts");
+    assert.equal(subdirEvals[0]?.filePath, rootEvals[0]?.filePath);
     assert.equal(subdirEvals[0]?.line, rootEvals[0]?.line);
 
     // The sibling package changed too; nothing from it may leak into the nested run's findings.
