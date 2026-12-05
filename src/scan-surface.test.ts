@@ -32,6 +32,14 @@ test("requested directory hidden by parent gitignore reports a no-analysable-fil
   assert.match(notes[0]?.message ?? "", /excluded by ignore rules/);
 });
 
+test("a nested package keeps the launch project's ignore policy", () => {
+  const report = analyseProject({
+    "nested/package.json": "{}",
+    "nested/app.ts": "export const value = 1;\n",
+  }, { paths: ["nested/app.ts"], config: { paths: { ignore: ["nested/**"] } } });
+  assert.equal(report.paths.analysedFiles, 0);
+});
+
 test("one ignored input plus one analysed input notes only the ignored input", () => {
   // Multi-input runs must attribute the note per input - an input that contributed files gets none.
   const report = analyseProject(
@@ -113,6 +121,8 @@ test("relative .cjs and .mjs imports resolve to the matching TypeScript modules"
   const report = analyseProject({
     "entry.mts": 'import { shared } from "./shared.cjs";\nexport const entry = shared + 1;\n',
     "shared.cts": 'import { entry } from "./entry.mjs";\nexport const shared = entry + 1;\n',
+    "entry.mjs": "export const generated = 1;\n",
+    "shared.cjs": "exports.generated = 1;\n",
     "shared.ts": "export const unrelated = 1;\n",
   }, { config: { rules: { "design.circular-import": { enabled: true } } } });
   const cycle = report.findings.find((finding) => finding.ruleId === "design.circular-import");
@@ -158,6 +168,18 @@ test("warns on retired and misspelled Gruff IDs in comments while ignoring strin
       ["suppression-unknown-rule", 1, false, 'Unknown gruff rule ID "docs.missing-public-dc" in suppression comment.'],
     ],
   );
+});
+
+test("unknown suppressions use each physical line of a block comment", () => {
+  const report = analyseFixture(["/*", " * gruff: disable=docs.first-typo", " * gruff: disable-next=docs.second-typo", " */", 'const example = "gruff: disable=docs.other";'].join("\r\n"));
+  assert.deepEqual(report.diagnostics.map((row) => row.line), [2, 3]);
+});
+
+test("unknown suppression warnings survive the deep scan budget", () => {
+  const report = analyseProject({ "app.ts": "// gruff: disable=docs.typo\n" }, {
+    config: { deepScanBudget: { enabled: true, maxBytes: 1, maxLines: 1 } },
+  });
+  assert.deepEqual(report.diagnostics.map(row => row.diagnosticType).sort(), ["bounded-deep-scan", "suppression-unknown-rule"]);
 });
 
 test("a piped diff keeps suppression warnings in the selected files", () => {
@@ -309,6 +331,13 @@ test("zero-evaluated-file reports render n/a instead of A 100.00 in pillar table
   assert.equal(jsonPayload.score.composite.score, null);
   assert.equal(jsonPayload.score.composite.grade, null);
   assert.equal(jsonPayload.score.pillars.every((row) => row.score === null && row.grade === null), true);
+});
+
+test("a completed parse followed by rule stack exhaustion blocks the scan", () => {
+  const report = analyseFixture("const result = value" + " + value".repeat(6_000) + ";");
+  assert.deepEqual(report.diagnostics.map(row => row.diagnosticType), ["read-error"]);
+  assert.match(report.diagnostics[0]?.message ?? "", /Unable to analyse file: RangeError/);
+  assert.equal(report.paths.analysedFiles, 0);
 });
 
 test("a file nested too deeply to analyse reports a parse-error, not a read-error", () => {

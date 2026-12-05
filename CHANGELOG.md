@@ -21,8 +21,9 @@
 - Fewer wrong findings: `dead-code.unused-private-method` skips private constructors, `docs.missing-file-overview` accepts an overview after a directive such as `"use strict"`, `docs.missing-error-behavior-doc` ignores throws inside nested functions, and `docs.suppression-without-rationale` accepts a reason of three or more words after `--`.
 - Config errors for a legacy `minimumSeverity` map, `allowlists.secretPreviews` or a retired rule ID under `rules:` now print `migrate-config` commands for YAML and JSON in text, JSON and SARIF reports and in hook remediation.
 - **A partial scan no longer reports unscanned baseline entries as resolved** - A scan of one file or folder used to count every reviewed finding in the files it did not read as resolved, so pruning the baseline after that scan dropped reviews that still applied. Only a whole-project scan, with no path or a path that resolves to the project root, now counts resolved findings; a scan such as `analyse src` reports 0 resolved.
-- **Text piped to `--diff -` that is not a patch now fails the run** - An upstream command that failed and printed an error instead of a diff used to exit `0` with nothing checked. `analyse` and `hook` now exit `2` with a `changed-region` diagnostic. An empty patch and a rename-only patch are still accepted.
+- **Text piped to `--diff -` that is not a patch now fails the run** - An upstream command that failed and printed an error instead of a diff used to exit `0` with nothing checked. `analyse` and `hook` now exit `2` with a `changed-region` diagnostic. Truncated hunks also exit `2`. Empty and rename-only patches are accepted.
 - **Deeply nested files now report `parse-error` instead of `read-error`** - A file nested about a thousand brackets deep used to claim it could not be read; it now says `Source nests too deeply to analyse`.
+  - A stack overflow during rule execution after parsing blocks the hook with exit `2`.
   - `analyse` still exits `2`; `hook` now exits `0` instead of `2`, or `1` under `--fail-on-diagnostics`, as for any other parse error.
 
 ## v0.6.0 - 2026-11-29

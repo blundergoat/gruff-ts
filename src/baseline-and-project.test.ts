@@ -513,12 +513,27 @@ test("a scan of one file leaves reviewed findings in unscanned files unresolved"
   });
 });
 
+test("incomplete root scans leave reviewed findings unresolved", () => {
+  withTwoFileBaseline((baselinePath, projectDir) => {
+    const options = { ...baselineRoundTripOptions(), shouldSkipBaseline: false, baseline: baselinePath };
+    const bounded = analyse({ ...options, deepScanBudget: { enabled: true, maxBytes: 1, maxLines: 1 } });
+    assert.ok(bounded.diagnostics.some((note) => note.diagnosticType === "bounded-deep-scan" && note.invalidatesRun === false));
+    assert.equal(bounded.baseline?.resolvedFindings, 0);
+    writeFileSync(join(projectDir, "b.ts"), "\0");
+    const unreadable = analyse(options);
+    assert.ok(unreadable.diagnostics.some((note) => note.diagnosticType === "read-error"));
+    assert.equal(unreadable.baseline?.resolvedFindings, 0);
+  });
+});
+
 // Contract: naming the project root as `./` must still count as a whole-project scan, so a deleted file's reviewed findings count as resolved.
 // The test deletes `b.ts` from its temporary project on the filesystem before that scan.
 test("a scan named by ./ still reports a deleted file's reviewed findings as resolved", () => {
   withTwoFileBaseline((baselinePath, projectDir) => {
     rmSync(join(projectDir, "b.ts"));
+    writeFileSync(join(projectDir, "notes.ts"), "// gruff: disable=docs.unknown-rule\n");
     const full = analyse({ ...baselineRoundTripOptions(), paths: ["./"], shouldSkipBaseline: false, baseline: baselinePath });
+    assert.ok(full.diagnostics.some((note) => note.diagnosticType === "suppression-unknown-rule" && note.invalidatesRun === false));
     assert.ok((full.baseline?.resolvedFindings ?? 0) > 0, "the deleted file's reviews are resolved");
   });
 });

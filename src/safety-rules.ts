@@ -288,15 +288,20 @@ function recordSyntaxDoubleCast(file: SourceFile, outer: import("typescript").As
   const prior = legacy.get(innerStart);
   const first = syntax.getLineAndCharacterOfPosition(Math.min(innerStart, assertionOperatorStart(outer, syntax)));
   const last = syntax.getLineAndCharacterOfPosition(Math.max(inner.type.end, outer.type.end) - 1);
+  const starts = syntax.getLineStarts();
+  const rationale = [first.line, last.line].some(line => hasDoubleCastTrustBoundaryRationale(syntax.text.slice(starts[line], starts[line + 1])));
   if (prior) {
     if (last.line > first.line) {
       prior.endLine = last.line + 1;
       prior.metadata.targetType = outer.type.getText(syntax);
+      // A trust-boundary comment on the first or final cast line lowers this finding to advisory.
+      if (rationale) {
+        prior.severity = "advisory";
+        prior.metadata.rationale = "trust-boundary";
+      }
     }
     return;
   }
-  const starts = syntax.getLineStarts();
-  const rationale = [first.line, last.line].some(line => hasDoubleCastTrustBoundaryRationale(syntax.text.slice(starts[line], starts[line + 1])));
   findings.push(doubleCastFinding(file, { line: first.line + 1, column: first.character + 1, endLine: last.line + 1 },
     type.getText(syntax), outer.type.getText(syntax), rationale));
 }

@@ -104,6 +104,13 @@ test("profile with an unknown rule id errors clearly", () => {
   );
 });
 
+test("a retired profile rule points to config migration", () => {
+  assert.throws(
+    () => resolveProfile({ rules: { "waste.unused-parameter": { enabled: false } } }, cwd()),
+    (error: unknown) => error instanceof Error && "suggestion" in error && String(error.suggestion).includes("migrate-config"),
+  );
+});
+
 test("profile strict makes its tighter parameter-count threshold reachable", () => {
   // Six parameters sit under the recommended limit of 7 and over the strict limit of 4.
   const source = { "wide.ts": "export function wide(a: number, b: number, c: number, d: number, e: number, f: number): number {\n  return a + b + c + d + e + f;\n}\n" };

@@ -7,8 +7,9 @@ import test from "node:test";
 import { analyseFixture } from "./test-fixtures.ts";
 
 test("M36 only JSDoc link targets keep a named import in use", () => {
-  const report = analyseFixture(`import type { Policy as Retry, See, Café, Caf, Δ, Plain, Prefix, Label, Text } from "./retry";
+  const report = analyseFixture(`import type { Policy as Retry, See, Café, Caf, Δ, CodeTarget, PlainTarget, Plain, Prefix, Label, Text } from "./retry";
 /** Use {@link Retry.attempts | Label}, {@link Café} or {@link PrefixLong}.
+ * {@linkcode CodeTarget} and {@linkplain PlainTarget}
  * @see See
  * @see Δ
  * Plain is also mentioned here.

@@ -72,7 +72,7 @@ interface DocParamTagOccurrence extends DocTagOccurrence {
  * @returns Source-ordered export declaration records, or an empty list when nothing matches.
  */
 export function exportedDeclarations(source: string, codeSource: string): ExportedDeclaration[] {
-  return [...codeSource.matchAll(/\bexport\s+(?:(?:default\s+)?(?:abstract\s+)?(class)(?!\s+extends\b)|(interface|type|enum|function))\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)].map((match) => ({
+  return [...codeSource.matchAll(/\bexport\s+(?:(?:default\s+)?(?:abstract\s+)?(class)(?!\s+(?:extends|implements)\b)|(interface|type|enum|function))\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)].map((match) => ({
     kind: match[1] ?? match[2] ?? "",
     name: match[3] ?? "",
     line: byteLine(source, match.index ?? 0),

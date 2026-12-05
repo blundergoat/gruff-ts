@@ -285,6 +285,8 @@ npx gruff-ts analyse --format=json --since HEAD src/foo.ts
 git diff | npx gruff-ts analyse --format=json --diff -
 ```
 
+Piped Git patches use paths relative to the repository root, including when the scan targets a nested package. From a nested directory, `git diff --no-relative` produces those paths.
+
 Use `--changed-scope file` when a CI workflow intentionally wants every finding from touched
 files, including file-wide metrics such as `size.file-length`. The default `symbol` scope keeps
 the coding-agent feedback focused on the changed line or enclosing declaration.

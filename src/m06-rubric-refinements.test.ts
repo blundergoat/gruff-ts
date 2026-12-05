@@ -1,4 +1,7 @@
-// Focused M06 regression coverage for rule-gradient refinements that span multiple rule modules.
+// Check how overlapping findings appear in a TypeScript report.
+//
+// The fixtures cover shared source locations and the effect of a documented trust boundary on cast severity.
+// Report assertions check which findings a developer sees when several rules apply to the same declaration.
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -114,6 +117,12 @@ const shared = [input as unknown as A, (input as unknown) as B];
   const broken = analyseFixture("const old = input as unknown as Result;\nconst added = (input as unknown) as Result;\nconst =");
   assert.equal(broken.diagnostics.length, 1);
   assert.deepEqual(broken.findings.filter((entry) => entry.ruleId === "modernisation.double-cast").map((entry) => entry.line), [1]);
+});
+
+test("overlapping mixed casts retain both spans and legacy casts credit the final rationale", () => {
+  const report = analyseFixture("const value = (<unknown>(x as any)) as\n Result;\nconst other = x as unknown as Box<\n Result>; // trust boundary: validated\n");
+  const casts = report.findings.filter(row => row.ruleId === "modernisation.double-cast");
+  assert.deepEqual(casts.map(row => [row.endLine, row.severity]).sort(), [[1, "warning"], [2, "warning"], [4, "advisory"]]);
 });
 
 test("non-LF separators keep each legacy double cast alongside new syntax findings", () => {

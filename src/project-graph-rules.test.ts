@@ -1,5 +1,7 @@
-// Regression tests for project-level architecture graph rules: deep imports, circular imports,
-// SCC grouping, root graph context, and type-only cycle suppression.
+// Check which import paths produce architecture findings across a TypeScript project.
+//
+// A scan limited to changed files still needs the surrounding project to identify cycles that include a changed module.
+// Separate fixtures cover deep imports, overlapping cycles and type-only imports.
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AnalysisReport } from "./cli.ts";
@@ -214,7 +216,7 @@ export function fromD(): string {
         "diff --git a/src/alpha/b.ts b/src/alpha/b.ts",
         "--- a/src/alpha/b.ts",
         "+++ b/src/alpha/b.ts",
-        "@@ -2 +2 @@",
+        "@@ -1,0 +2 @@",
         "+export function fromB(): string {",
         "",
       ].join("\n"),

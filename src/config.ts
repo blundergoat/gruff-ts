@@ -363,6 +363,10 @@ function assertNoProfileCycle(key: string, chain: string[]): void {
 function assertKnownProfileRule(ruleId: string): void {
   // A name outside the rule catalogue cannot produce the behavior the user requested.
   if (!isKnownRuleId(ruleId)) {
+    // A retired ID in a profile gets the config migration instructions.
+    if (isRetiredRuleId(ruleId)) {
+      throw legacyConfigError(`Unknown rule id in profile: ${JSON.stringify(ruleId)}. This rule was retired in 0.6.0.`);
+    }
     throw new ConfigLoadError(
       `Unknown rule id in profile: ${JSON.stringify(ruleId)}.`,
       "Use a rule id from `gruff-ts list-rules`; profile `rules:` keys must match the catalogue exactly.",

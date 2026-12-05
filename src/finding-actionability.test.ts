@@ -14,6 +14,7 @@ import type { Finding } from "./types.ts";
 test("public documentation includes direct named default and abstract class exports", () => {
   const report = analyseProject({
     "shape.ts": "export abstract class Shape {}\n",
+    "anonymous.ts": "interface Local {}\nexport default class implements Local {}\n",
     "circle.ts": "export default class Circle {}\n",
     "documented.ts": "// Purpose of the exported fixture.\n\n/** Defines the shared base shape. */\nexport default abstract class Documented {}\n",
   });

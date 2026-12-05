@@ -57,6 +57,14 @@ interface DiffParseState {
   currentFile: string | undefined;
   isNewFile: boolean;
   targetLine: number | undefined;
+  prefix: string;
+  oldLinesRemaining: number;
+  newLinesRemaining: number;
+  gitHeader: string | undefined;
+  filePair: boolean;
+  oldPath: boolean;
+  pending: boolean;
+  change: boolean;
 }
 
 const FILE_WIDE_RULE_IDS = new Set(["design.large-module-concentration", "docs.missing-file-overview", "size.file-length"]);
@@ -81,8 +89,7 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
   }
   // An empty supplied patch means nothing changed and still takes priority over Git selectors; text that is not a patch is refused.
   if (options.diffPatch !== undefined) {
-    assertStdinPatch(options.diffPatch);
-    return parseUnifiedDiff(options.diffPatch, options.changedScope);
+    return parseUnifiedDiff(options.diffPatch, options.changedScope, { prefix: options.diffPatch.trim() ? gitPrefix(projectRoot) : "" });
   }
   // A commit range lets a user see findings introduced since a known revision; `--since` always names a Git ref, never a diff mode keyword.
   if (options.since) {
@@ -546,137 +553,160 @@ function hasGitHead(projectRoot: string): boolean {
 const GIT_METADATA_PREFIXES = ["new file mode ", "deleted file mode ", "new mode ", "rename to ", "copy to ", "Binary files "];
 
 /**
- * Refuses non-empty stdin text that records no change, so an upstream error message piped into `--diff -` cannot pass as a clean patch.
- *
- * A hunk header after a `---`/`+++` file pair counts as a change.
- * So does a Git metadata line such as `rename to` after a `diff --git` header, so a rename-only patch stays valid.
- *
- * @param diffText - Patch text read from stdin; empty or whitespace-only text is a valid empty patch.
- * @returns Nothing when the text is empty or records at least one change.
- * @throws {ChangedRegionError} When non-empty text records no change.
+ * Spawns Git in the selected scan directory to interpret repository-relative stdin headers.
+ * @param projectRoot - Directory passed to git rev-parse.
+ * @returns The repository-relative directory prefix, or an empty string for a standalone patch.
  */
-function assertStdinPatch(diffText: string): void {
-  // A clean `git diff` prints nothing, so an empty pipe means there is no change to check.
-  if (diffText.trim() === "") {
-    return;
+function gitPrefix(projectRoot: string): string {
+  try {
+    return execFileSync("git", ["rev-parse", "--show-prefix"], { cwd: projectRoot, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).replace(/\r?\n$/, "");
+  } catch {
+    // A standalone patch can be checked outside a Git checkout. Its paths then start at the scan directory.
+    return "";
   }
-  let hasGitHeader = false;
-  let hasFilePair = false;
-  let previousLine = "";
-  for (const line of diffText.split(/\r?\n/)) {
-    // The regex matches a hunk header such as `@@ -3,2 +3,4 @@` at the start of the line.
-    const isHunkHeader = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line);
-    const isMetadataChange = line === "GIT binary patch" || GIT_METADATA_PREFIXES.some((prefix) => line.startsWith(prefix));
-    // A rename, mode change or binary file changes the file without any text hunk.
-    if ((hasFilePair && isHunkHeader) || (hasGitHeader && isMetadataChange)) {
-      return;
-    }
-    // A `diff --git` header starts a file whose ---/+++ pair or metadata lines follow.
-    if (line.startsWith("diff --git ")) {
-      hasGitHeader = true;
-      hasFilePair = false;
-    } else if (line.startsWith("+++ ") && previousLine.startsWith("--- ")) {
-      // A hunk only counts once both sides of the file pair name a path.
-      hasFilePair = line.slice(4).trim() !== "" && previousLine.slice(4).trim() !== "";
-    }
-    previousLine = line;
-  }
-  throw new ChangedRegionError("stdin did not contain a unified diff; pipe the output of git diff, or nothing when there is no change.");
 }
 
+const INVALID_PATCH = "stdin did not contain a unified diff with complete file headers and hunks; pipe the output of git diff, or nothing when there is no change.";
+
 /**
- * Parses changed target files and addition ranges from unified diff text, carrying changedScope forward for later filtering.
- * A new file with a target header gets whole-file coverage; a surviving file with only deletions can be changed without target ranges.
- *
- * @param diffText - Unified diff text to walk line by line; an empty patch yields a scope with no changed files.
- * @param changedScope - Scope attribution mode assigned to the returned scope.
- * @returns Scope containing changed files, whole-file additions, and per-file target addition ranges.
+ * Consumes the advertised line counts before recognizing another header because added source can start with +++.
+ * @param diffText - Complete patch produced by Git or supplied on stdin.
+ * @param changedScope - Requested attribution of changed lines.
+ * @param stdin - Present for supplied patches, with the scan directory's repository prefix.
+ * @returns Changed target files and added line ranges relative to the scan directory.
+ * @throws {ChangedRegionError} When a file section or hunk is incomplete.
  */
-function parseUnifiedDiff(diffText: string, changedScope: ChangedScopeMode): ChangedRegionScope {
+function parseUnifiedDiff(diffText: string, changedScope: ChangedScopeMode, stdin?: { prefix: string }): ChangedRegionScope {
   const scope: ChangedRegionScope = { mode: changedScope, rangesByFile: new Map(), wholeFiles: new Set(), changedFiles: new Set() };
-  const state: DiffParseState = { currentFile: undefined, isNewFile: false, targetLine: undefined };
-  for (const line of diffText.split(/\r?\n/)) {
-    applyDiffLine(scope, state, line);
+  const state: DiffParseState = { currentFile: undefined, isNewFile: false, targetLine: undefined, prefix: stdin?.prefix ?? "",
+    oldLinesRemaining: 0, newLinesRemaining: 0, gitHeader: undefined, filePair: false, oldPath: false, pending: false, change: false };
+  // A final newline terminates the preceding record. Only another newline represents an empty context record.
+  for (const line of diffText.replace(/\r?\n$/u, "").split(/\r?\n/)) {
+    // Git’s end-of-file marker belongs to the preceding source line and uses no hunk lines.
+    if (line === "\\ No newline at end of file") continue;
+    // While either side still has lines, a line beginning with +++ or --- can be changed source text.
+    if (state.oldLinesRemaining || state.newLinesRemaining) {
+      consumeHunkBody(scope, state, line);
+    } else {
+      readDiffHeader(scope, state, line);
+    }
+  }
+  // A piped patch with unfinished ranges or headers cannot safely select changed lines. Empty input is a clean diff.
+  if (stdin && (state.oldLinesRemaining || state.newLinesRemaining || state.pending || (!state.change && diffText.trim()))) {
+    throw new ChangedRegionError(INVALID_PATCH);
   }
   return scope;
 }
 
 /**
- * Reads one unified-diff line and updates state for the current target file and hunk.
- * Mutates scope and state, clearing state at each file header to avoid carrying over the previous file.
- *
- * @param scope - Mutates changedFiles, wholeFiles, and rangesByFile as target headers and additions are encountered.
- * @param state - Mutates per-file parser state across headers and hunk lines.
- * @param line - Single line from the unified diff stream.
- * @returns Nothing. Records changed files and additions in scope and updates state in place.
+ * Counts both sides of a hunk and records the target-side position.
+ * @param scope - Output to receive added ranges.
+ * @param state - Remaining line counts and current target location.
+ * @param line - A source line with its unified diff prefix.
+ * @returns Nothing. Updates the remaining counts and target cursor.
+ * @throws {ChangedRegionError} When a required body line is missing or either side overruns its count.
  */
-function applyDiffLine(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
-  if (line.startsWith("diff --git ")) {
-    state.currentFile = undefined;
-    state.isNewFile = false;
-    state.targetLine = undefined;
-    return;
-  }
-  if (line.startsWith("new file mode ") || line === "--- /dev/null") {
-    state.isNewFile = true;
-    return;
-  }
-  if (applyTargetFileLine(scope, state, line)) {
-    return;
-  }
-  if (applyHunkHeader(scope, state, line)) {
-    return;
-  }
-  applyHunkBodyLine(scope, state, line);
+function consumeHunkBody(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
+  const marker = line[0] ?? " ";
+  // Context and deletions consume lines from the previous revision.
+  if (marker === " " || marker === "-") state.oldLinesRemaining--;
+  // Context and additions consume lines from the version being scanned.
+  if (marker === " " || marker === "+") state.newLinesRemaining--;
+  // Refuse a malformed hunk before recording findings against the wrong lines.
+  if (![" ", "-", "+"].includes(marker) || state.oldLinesRemaining < 0 || state.newLinesRemaining < 0) throw new ChangedRegionError(INVALID_PATCH);
+  applyHunkBodyLine(scope, state, marker);
 }
 
 /**
- * Applies a unified-diff target-file header (`+++ `) by updating state's current file and clearing its hunk cursor.
- * A deleted target leaves no current file; surviving targets enter changedFiles, with whole-file coverage for new files.
- *
- * @param scope - Mutates changedFiles and wholeFiles when a surviving or new target file header is matched.
- * @param state - Mutates currentFile and resets targetLine when the line is a target-file header.
- * @param line - Candidate unified-diff line to inspect.
- * @returns True if line is a target-file header; otherwise false.
+ * Reads a file boundary, paired file headers, metadata or hunk header outside the hunk body.
+ * @param scope - Destination for files appearing in this patch.
+ * @param state - Current file section and hunk cursor.
+ * @param line - A possible header from the patch.
+ * @returns Nothing. Advances the file section or starts a new hunk.
+ * @throws {ChangedRegionError} When a header interrupts an incomplete file section.
  */
-function applyTargetFileLine(scope: ChangedRegionScope, state: DiffParseState, line: string): boolean {
-  if (line.startsWith("+++ ")) {
-    const path = diffPath(line.slice(4));
-    state.currentFile = path === "/dev/null" ? undefined : path;
-    state.targetLine = undefined;
-    if (state.currentFile) {
-      scope.changedFiles.add(state.currentFile);
-      if (state.isNewFile) {
-        scope.wholeFiles.add(state.currentFile);
+function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
+  // After an old path, Git must name the new path before metadata or another file can begin.
+  if (state.oldPath && !(line.startsWith("+++ ") && line.slice(4).trim())) throw new ChangedRegionError(INVALID_PATCH);
+  // Each Git file section must supply its own change or metadata.
+  if (line.startsWith("diff --git ")) {
+    // A new section cannot complete an unfinished one for a different file.
+    if (state.pending) throw new ChangedRegionError(INVALID_PATCH);
+    state.gitHeader = line;
+    state.filePair = state.oldPath = state.isNewFile = false;
+    state.currentFile = undefined;
+    state.pending = true;
+  } else if (line.startsWith("--- ")) {
+    // Another old-path header means the previous file lacks its new path or its hunk.
+    if (!line.slice(4).trim() || (state.filePair && state.pending)) throw new ChangedRegionError(INVALID_PATCH);
+    state.oldPath = true;
+    // Text headers end the metadata section. This file now needs a new path and a hunk.
+    state.gitHeader = undefined;
+    state.isNewFile = line === "--- /dev/null";
+    state.filePair = false;
+    state.pending = true;
+  } else if (state.oldPath) {
+    state.filePair = true;
+    state.oldPath = false;
+    selectDiffFile(scope, state, diffPath(line.slice(4)));
+  } else {
+    readDiffChange(scope, state, line);
+  }
+}
+
+/**
+ * Opens a counted hunk or records a metadata-only change because both occur in ordinary Git output.
+ * @param scope - Changed files receiving surviving rename and copy destinations.
+ * @param state - File headers and remaining line counts.
+ * @param line - Patch line after file-header detection.
+ * @returns Nothing. Records a completed change or the length of the next hunk.
+ * @throws {ChangedRegionError} When a hunk has no file pair or a file has unexpected body lines.
+ */
+function readDiffChange(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
+  // A hunk identifies changed lines within the file named by the preceding headers.
+  if (line.startsWith("@@")) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    // A missing path pair or invalid range leaves no reliable location for a finding.
+    if (!state.filePair || !hunk) throw new ChangedRegionError(INVALID_PATCH);
+    state.oldLinesRemaining = Number(hunk[1] ?? 1);
+    state.newLinesRemaining = Number(hunk[3] ?? 1);
+    state.targetLine = Number(hunk[2]);
+  } else if (state.gitHeader && (line === "GIT binary patch" || GIT_METADATA_PREFIXES.some(prefix => line.startsWith(prefix)))) {
+    // Git omits the target header for mode-only changes and empty additions. A rename or copy supplies its own destination below.
+    if (line.startsWith("new mode ") || line.startsWith("new file mode ")) {
+      const target = /^diff --git ("?)a\/(.+)\1 (\1b\/\2\1)$/u.exec(state.gitHeader)?.[3];
+      // Matching both spellings keeps spaces in the path, even when a directory name contains " b/".
+      if (target) {
+        state.isNewFile = line.startsWith("new file mode ");
+        selectDiffFile(scope, state, diffPath(target));
       }
     }
-    return true;
+    // A rename or copy can select a destination even when none of its lines changed.
+    if (line.startsWith("rename to ") || line.startsWith("copy to ")) selectDiffFile(scope, state, decodeGitPath(line.slice(line.indexOf("to ") + 3)));
+  } else {
+    // Trailing body lines overrun the advertised range. Git’s email footer is allowed after a complete hunk.
+    if (state.filePair && /^[ +\-]/u.test(line) && line !== "-- ") throw new ChangedRegionError(INVALID_PATCH);
+    return;
   }
-  return false;
+  state.change = true;
+  state.pending = false;
 }
 
 /**
- * Applies a unified-diff hunk header (`@@ ... @@`) and updates state's target line cursor for the hunk.
- * A missing target file, whole-file coverage in scope, or a zero-length target hunk clears the cursor and skips line tracking.
- *
- * @param scope - Active diff scope checked for whole-file coverage on the current file.
- * @param state - Mutates targetLine to the hunk's starting line or clears it when tracking should be skipped.
- * @param line - Candidate unified-diff line to inspect.
- * @returns True if line is a hunk header; otherwise false.
+ * Registers a surviving target inside the scan root with its project-relative display path.
+ * @param scope - Sets of changed and newly created files.
+ * @param state - Selected directory prefix and current file cursor.
+ * @param path - Target path relative to the patch root.
+ * @returns Nothing. Adds the project-relative target when it falls inside the scan.
  */
-function applyHunkHeader(scope: ChangedRegionScope, state: DiffParseState, line: string): boolean {
-  const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
-  if (!hunk) {
-    return false;
+function selectDiffFile(scope: ChangedRegionScope, state: DiffParseState, path: string): void {
+  state.currentFile = path !== "/dev/null" && path.startsWith(state.prefix) ? path.slice(state.prefix.length) : undefined;
+  // Keep only surviving files inside the selected project when Git reports repository-relative paths.
+  if (state.currentFile) {
+    scope.changedFiles.add(state.currentFile);
+    // All findings in a newly added file belong to this change.
+    if (state.isNewFile) scope.wholeFiles.add(state.currentFile);
   }
-  if (!hunk[1] || !state.currentFile || scope.wholeFiles.has(state.currentFile)) {
-    state.targetLine = undefined;
-    return true;
-  }
-  const start = Math.max(1, Number(hunk[1]));
-  const length = hunk[2] === undefined ? 1 : Number(hunk[2]);
-  state.targetLine = length === 0 ? undefined : start;
-  return true;
 }
 
 /**
@@ -685,7 +715,7 @@ function applyHunkHeader(scope: ChangedRegionScope, state: DiffParseState, line:
  *
  * @param scope - Mutates rangesByFile on added lines unless whole-file coverage already applies.
  * @param state - Mutates targetLine as added or context lines advance through the hunk.
- * @param line - Hunk body line prefixed with `+`, space, or `-`.
+ * @param line - Hunk body marker, one of `+`, space, or `-`.
  * @returns Nothing. Updates scope ranges and state's targetLine cursor in place.
  */
 function applyHunkBodyLine(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
@@ -709,11 +739,30 @@ function applyHunkBodyLine(scope: ChangedRegionScope, state: DiffParseState, lin
  * @returns Normalized forward-slash path relative to the diff root, or `/dev/null` for deleted targets.
  */
 function diffPath(rawPath: string): string {
-  const trimmed = rawPath.trim();
-  if (trimmed === "/dev/null") {
-    return trimmed;
-  }
-  return trimmed.replace(/^"?(?:a|b)\//, "").replace(/"$/, "").replaceAll("\\", "/");
+  // Git separates an optional timestamp with a tab. Spaces before the tab belong to the filename.
+  const path = rawPath.replace(/\t.*$/u, "");
+  return decodeGitPath(path).replace(/^(?:a|b)\//u, "");
+}
+
+// Git quotes non-ASCII bytes in octal and uses named escapes for control characters, quotation marks and literal backslashes.
+const GIT_PATH_ESCAPES: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+
+/**
+ * Decode the pathname Git prints in patch headers or rename metadata so it matches the file discovered on disk.
+ *
+ * @param path - A pathname from the patch, optionally enclosed in double quotes.
+ * @returns The decoded Git pathname, including any directory prefix supplied by the caller.
+ */
+function decodeGitPath(path: string): string {
+  // Git leaves ordinary names unquoted, including any spaces in the filename.
+  if (!path.startsWith('"') || !path.endsWith('"')) return path;
+  return path.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\([abtnvfr"\\])/gu, (escaped: string, named: string | undefined) => {
+    // Named escapes represent literal characters in the filename, such as a tab or quotation mark.
+    if (named !== undefined) return GIT_PATH_ESCAPES[named] ?? named;
+    // A UTF-8 character can span several octal-escaped bytes. Decode each run together.
+    const octets = escaped.split("\\").slice(1).map(digits => Number.parseInt(digits, 8));
+    return Buffer.from(octets).toString("utf8");
+  });
 }
 
 /**

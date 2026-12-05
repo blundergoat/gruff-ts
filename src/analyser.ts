@@ -158,7 +158,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
  * Project markers keep the same files relative to the same directory across launches.
  *
  * @param paths - Scan targets resolved from the launch directory. An empty list scans that directory.
- * @returns The nearest marked project or, for unmarked trees, the launch directory for local targets and the common directory for external ones.
+ * @returns The marked launch project for local targets, otherwise the target project. For unmarked trees, the launch directory for local targets and the common directory for external ones.
  * @throws When targets cannot share a filesystem root.
  */
 export function projectRootFromTargets(paths: string[]): string {
@@ -201,11 +201,25 @@ export function projectRootFromTargets(paths: string[]): string {
   if (common === null) {
     return launchDirectory;
   }
-  for (let directory = common; ; directory = dirname(directory)) {
+  const launchRoot = nearestMarkedDirectory(launchDirectory);
+  // Targets inside the launch project share its exclusions, even when a nested package has its own markers.
+  if (launchRoot && paths.every(path => isSameOrDescendant(resolve(launchDirectory, path), launchRoot))) return launchRoot;
+  return nearestMarkedDirectory(common) ?? (isSameOrDescendant(common, launchDirectory) ? launchDirectory : common);
+}
+
+/**
+ * Finds the directory owning configuration for a launch or a set of external targets.
+ * @param start - Directory whose ancestors are searched for project markers.
+ * @returns The nearest marked directory, or undefined in an unmarked tree.
+ */
+function nearestMarkedDirectory(start: string): string | undefined {
+  // Walk out from the requested directory so the nearest project supplies the policy.
+  for (let directory = start; ; directory = dirname(directory)) {
+    // A project marker establishes which directory owns relative paths.
     if (hasProjectMarker(directory)) return directory;
-    if (directory === dirname(directory)) break;
+    // Reaching the filesystem root leaves this target without a marked project.
+    if (directory === dirname(directory)) return undefined;
   }
-  return isSameOrDescendant(common, launchDirectory) ? launchDirectory : common;
 }
 
 /**
@@ -339,9 +353,13 @@ function completeAnalysis(
   // Apply inline suppressions to findings with identities so SARIF can still identify a suppressed result.
   const inline = applyInlineSuppressions(namedFindings, testPathSkipped.suppressions, scanned.sources);
   // A missing file or parse error makes `--generate-baseline` unsafe because it would save a partial review.
-  const baselineResult = options.generateBaseline && diagnostics.some((diagnostic) => diagnostic.invalidatesRun !== false)
+  const scanInvalid = diagnostics.some((diagnostic) => diagnostic.invalidatesRun !== false);
+  // A budget limit or skipped non-text file can hide an existing finding even when the run itself succeeds.
+  const sourcesComplete = !scanInvalid && !diagnostics.some((diagnostic) => diagnostic.diagnosticType === "bounded-deep-scan")
+    && !scanned.notes.some((note) => note.noteType === "non-text-file");
+  const baselineResult = options.generateBaseline && scanInvalid
     ? { findings: inline.findings, diagnostics: [] }
-    : applyBaselineOptions(projectRoot, options, inline.findings, spans, unusableBaseline);
+    : applyBaselineOptions(projectRoot, options, inline.findings, spans, unusableBaseline, sourcesComplete);
   // A baseline collision records a non-fatal diagnostic and leaves every finding with that identity visible.
   diagnostics.push(...baselineResult.diagnostics);
   const notes = [...discovery.notes, ...scanned.notes];
@@ -540,6 +558,7 @@ function scanDiscoveredSources(
   const notes: ScanSurfaceNote[] = [];
   // Check each supported input so one unreadable file can be diagnosed without discarding the other files' findings.
   for (const file of files) {
+    let phase: "read" | "parse" | "analyse" = "read";
     try {
       const fileBytes = readFileSync(file.absolutePath);
       if (unreadableSource(file, fileBytes, diagnostics, notes)) {
@@ -547,13 +566,13 @@ function scanDiscoveredSources(
         continue;
       }
       const source = fileBytes.toString("utf8");
-      // A gruff suppression comment that names an unknown rule becomes a diagnostic, so a mistyped rule ID does not go unnoticed.
-      for (const diagnostic of unknownGruffSuppressions(file, source)) {
-        diagnostics.push(diagnostic);
-      }
       const budgetDiagnostic = deepScanBudgetDiagnostic(file, source, config);
+      // Warn about misspelled suppression IDs even when the file exceeds the structural scan budget.
+      for (const diagnostic of unknownGruffSuppressions(file, source)) diagnostics.push(diagnostic);
       // Over-budget scripts skip parsing and project snapshots but still get enabled text checks. Other scripts share one parse.
+      phase = "parse";
       const parsed = budgetDiagnostic ? undefined : parseScript(file, source);
+      phase = "analyse";
       // The user can still see text findings from a script that exceeds the deep-scan budget.
       if (budgetDiagnostic) {
         diagnostics.push(budgetDiagnostic);
@@ -580,28 +599,31 @@ function scanDiscoveredSources(
         evaluatedFiles += 1;
       }
     } catch (error) {
-      // Parsing or a rule recursed through each nesting level of a deeply nested file until the stack ran out.
-      // The file was read, so the user gets a parse-error diagnostic for it, it still counts as analysed, and the scan moves on.
-      if (error instanceof RangeError && error.message.includes("Maximum call stack size exceeded")) {
-        diagnostics.push({
-          diagnosticType: "parse-error",
-          message: `Source nests too deeply to analyse: ${String(error)}`,
-          filePath: file.displayPath,
-          line: 1,
-        });
-      } else {
-        // A file deleted during the scan produces a diagnostic and is not counted as analysed. Findings from other files remain available.
-        unreadableFiles += 1;
-        diagnostics.push({
-          diagnosticType: "read-error",
-          message: `Unable to read file: ${String(error)}`,
-          filePath: file.displayPath,
-          line: 1,
-        });
-      }
+      // For example, deeply nested source can exhaust the parser stack. Report the file and the phase that failed.
+      const diagnostic = interruptedScanDiagnostic(file, phase, error);
+      diagnostics.push(diagnostic);
+      // Count files the scan could not read or finish analysing separately from syntax errors.
+      if (diagnostic.diagnosticType === "read-error") unreadableFiles += 1;
     }
   }
   return { findings, evaluatedFiles, unreadableFiles, projectSources, sources, declarationSpans: spansByFile, notes };
+}
+
+/**
+ * Keeps syntax-depth diagnostics in band while a file whose rules did not finish blocks the hook.
+ * @param file - Input whose scan was interrupted.
+ * @param phase - Operation in progress when the exception occurred.
+ * @param error - Exception raised by the reader, parser or analyser.
+ * @returns The existing file diagnostic with its appropriate gate behavior.
+ */
+function interruptedScanDiagnostic(file: SourceFile, phase: "read" | "parse" | "analyse", error: unknown): RunDiagnostic {
+  const location = { filePath: file.displayPath, line: 1 };
+  // Only a stack failure during parsing supports telling the caller that the source nests too deeply.
+  if (phase === "parse" && error instanceof RangeError && error.message.includes("Maximum call stack size exceeded")) {
+    return { ...location, diagnosticType: "parse-error", message: "Source nests too deeply to analyse: " + String(error) };
+  }
+  const action = phase === "analyse" ? "analyse" : "read";
+  return { ...location, diagnosticType: "read-error", message: "Unable to " + action + " file: " + String(error) };
 }
 
 /**

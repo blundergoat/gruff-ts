@@ -2,7 +2,7 @@
 //
 // A developer can keep an existing tool directive where the corresponding Gruff finding appears.
 // The report records each accepted suppression and combines duplicate findings about one call.
-import { commentRecords } from "./comment-scanner.ts";
+import { commentRecords, visitSourceComments } from "./comment-scanner.ts";
 import { stripYamlComment } from "./config-parse.ts";
 import { catalogueConfidence } from "./rules.ts";
 import type { SourceFile } from "./discovery.ts";
@@ -59,22 +59,37 @@ export function unknownGruffSuppressions(file: SourceFile, source: string): RunD
   if (!file.isScript || !GRUFF_DIRECTIVE.test(source)) {
     return [];
   }
-  return commentRecords(source).flatMap((comment) => {
-    const written = GRUFF_DIRECTIVE.exec(comment.text)?.[1];
-    // Anything after whitespace plus `--`, `-` or `#` is rationale, not part of the rule list.
-    const ids = written?.replace(/\s+(?:--?|#).*$/u, "").split(",").map((id) => id.trim()) ?? [];
-    // An empty entry, as in `gruff: disable=` or `disable=a,,b`, skips the whole comment, so it reports no unknown IDs.
-    if (ids.includes("")) {
-      return [];
-    }
-    return ids.filter((id) => GRUFF_RULE_ID.test(id) && catalogueConfidence(id) === undefined).map((id) => ({
-      diagnosticType: "suppression-unknown-rule",
-      message: `Unknown gruff rule ID "${id}" in suppression comment.`,
-      filePath: file.displayPath,
-      line: comment.line,
-      invalidatesRun: false as const,
-    }));
+  const diagnostics: RunDiagnostic[] = [];
+  visitSourceComments(source, comment => {
+    const end = comment.kind === "block" ? comment.endIndex + 1 : comment.endIndex;
+    const raw = source.slice(comment.startIndex + 2, end);
+    // A directive-like string elsewhere in the file must not turn this unrelated comment into a warning.
+    if (!GRUFF_DIRECTIVE.test(raw)) return;
+    const lines = (comment.kind === "block" ? raw.replace(/\*\/$/u, "") : raw).split(/\r?\n/u);
+    lines.forEach((line, offset) => {
+      const written = GRUFF_DIRECTIVE.exec(line)?.[1];
+      // Each physical line of a block comment has its own directive and diagnostic location.
+      if (written === undefined) return;
+      // A reason after the list is prose and may itself contain commas.
+      const ids = written.replace(/\s+(?:--?|#).*$/u, "").split(",").map(id => id.trim());
+      // A trailing comma leaves the directive malformed, so skip this line.
+      if (ids.includes("")) return;
+      // One directive can contain several rule IDs. Report each unknown ID at the line where it was written.
+      for (const id of ids) {
+        // A valid-looking name missing from the catalogue gets a warning that leaves the run usable.
+        if (GRUFF_RULE_ID.test(id) && catalogueConfidence(id) === undefined) {
+          diagnostics.push({
+            diagnosticType: "suppression-unknown-rule",
+            message: `Unknown gruff rule ID "${id}" in suppression comment.`,
+            filePath: file.displayPath,
+            line: comment.line + offset,
+            invalidatesRun: false,
+          });
+        }
+      }
+    });
   });
+  return diagnostics;
 }
 
 // Matches an `eval(` call, the call on which security.unsafe-deserialization repeats security.eval-call's claim.

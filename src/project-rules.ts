@@ -415,7 +415,7 @@ function resolveRelativeImport(importerPath: string, specifier: string, sourcePa
 /**
  * Expands `basePath` into the ordered, deduplicated file paths a relative import could name.
  *
- * - An explicit extension tries the path as written, then `.mts` for `.mjs` or `.cts` for `.cjs`, then each script extension in its place.
+ * - Emitted module names try their TypeScript source first. All explicit names then try the literal file and other script extensions.
  * - An extensionless path tries, for each script extension, the file and then a directory `index` file with that extension.
  *
  * @param basePath - joined and normalized relative target path before extension resolution
@@ -426,13 +426,13 @@ function importPathCandidates(basePath: string): string[] {
   const candidates = new Set<string>();
   const explicitExtension = extname(basePath);
   if (explicitExtension) {
-    candidates.add(basePath);
     const withoutExtension = basePath.slice(0, -explicitExtension.length);
     // TypeScript ESM and CommonJS sources import each other by their emitted `.mjs` or `.cjs` names.
     // Trying the `.mts` or `.cts` source before other extensions keeps `./shared.cjs` from resolving to an unrelated `shared.ts`.
     if (explicitExtension === ".mjs" || explicitExtension === ".cjs") {
       candidates.add(withoutExtension + (explicitExtension === ".mjs" ? ".mts" : ".cts"));
     }
+    candidates.add(basePath);
     for (const extension of extensions) {
       candidates.add(`${withoutExtension}${extension}`);
     }

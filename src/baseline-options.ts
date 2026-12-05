@@ -42,11 +42,12 @@ interface BaselineSelection {
  * @param findings - Findings to record in the generated baseline or compare against the selected baseline.
  * @param declarationSpans - Supplies start lines so that same-named declarations rank separately. Unmatched findings use their own lines.
  * @param unusableBaseline - Diagnose mode turns a baseline file error into a fatal diagnostic and keeps all findings. Throw mode is the default.
+ * @param sourcesComplete - Whether every selected source received its full analysis, so an absent finding can be counted as resolved.
  * @returns Findings, diagnostics and optional baseline metadata. Skipping or finding no baseline keeps all findings and yields no diagnostics.
  * @throws {BaselineFileError} - When generation or application raises a baseline file error in throw mode.
  * @throws {Error} - When another generation or application error propagates in either mode.
  */
-export function applyBaselineOptions(projectRoot: string, options: AnalysisOptions, findings: Finding[], declarationSpans = new Map<string, DeclarationSpan[]>(), unusableBaseline: "throw" | "diagnose" = "throw"): BaselineApplication {
+export function applyBaselineOptions(projectRoot: string, options: AnalysisOptions, findings: Finding[], declarationSpans = new Map<string, DeclarationSpan[]>(), unusableBaseline: "throw" | "diagnose" = "throw", sourcesComplete = true): BaselineApplication {
   const declarationPosition = declarationPositionFromSpans(declarationSpans);
   if (options.generateBaseline) {
     try {
@@ -71,7 +72,7 @@ export function applyBaselineOptions(projectRoot: string, options: AnalysisOptio
   }
 
   try {
-    return applySelectedBaseline(projectRoot, selected, findings, declarationPosition, coversWholeProject(projectRoot, options.paths));
+    return applySelectedBaseline(projectRoot, selected, findings, declarationPosition, sourcesComplete && coversWholeProject(projectRoot, options.paths));
   } catch (error) {
     // For example, passing `--baseline missing.json` or pointing at a corrupt or wrong-schema baseline file.
     // In diagnose mode, keep all findings visible and report the caller's path label in the fatal diagnostic.

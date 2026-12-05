@@ -26,6 +26,19 @@ nested("outside", () => { for (const row of rows) expect(row.id).toBe(1); });
   assert.deepEqual(report.findings.filter((row) => row.ruleId === "test-quality.loop-in-test").map((row) => row.line), [3, 4, 9]);
 });
 
+test("fixture registrations can use a later declaration and an aliased assertion", () => {
+  const report = analyseFixture([
+    'import { test, expect as check } from "vitest";',
+    'function register() {',
+    '  withRows("unlabeled", () => { for (const row of rows) check(row.id).toBe(1); });',
+    '  withRows("shadowed", (check) => { for (const row of rows) check(row.id).toBe(1); });',
+    '}',
+    'const withRows = test.extend({});',
+    'register();',
+  ].join("\n"), { fileName: "rows.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.loop-in-test").map(row => row.line), [3]);
+});
+
 test("M36 trivial assertions follow the Vitest expect binding", () => {
   const report = analyseFixture(`import { it, expect as check } from "vitest";
 import { verify } from "./other";
@@ -36,8 +49,43 @@ it("foreign", () => { verify(total).toBe(total); });
 it("shadow", (check) => { check(total).toBe(total); });
 it("both", () => { expect(total).toBe(total); check(total).toBe(total); });
 it("separate evaluations", () => { check(Math.random()).toBe(Math.random()); });
+it("distinct strings", () => { check("left").toBe("rght"); });
+it("distinct keys", () => { check(obj["left"]).toBe(obj["rght"]); });
 `, { fileName: "sum.test.ts" });
   assert.deepEqual(report.findings.filter((row) => row.ruleId === "test-quality.trivial-assertion").map((row) => row.line), [3, 8]);
+});
+
+test("ordinary assertions compare the original strings and property keys", () => {
+  const report = analyseFixture(`import { test, expect } from "vitest";
+import assert from "node:assert/strict";
+test("different strings", () => { expect("left").toBe("rght"); });
+test("different keys", () => { assert.equal(obj["left"], obj["rght"]); });
+test("identical key", () => { expect(obj["left"]).toBe(obj["left"]); });
+test("identical literal", () => { assert.equal("left", "left"); });
+test("sample text", () => { log("expect(x).toBe(x)"); });
+test("comment on actual", () => { expect(total /* measured */).toBe(total); });
+test("comment on expected", () => { assert.equal("left", /* expected */ "left"); });
+test("different commented keys", () => { expect(obj["left"] /* measured */).toBe(obj["rght"]); });
+`, { fileName: "values.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion").map(row => row.line), [5, 6, 8, 9]);
+});
+
+test("Vitest fixture registrations compare actual operands for direct and aliased assertions", () => {
+  // Fixture purpose: Exercise direct and imported expect calls in a test.extend callback, including separate reads and shadowed names.
+  const report = analyseFixture(`import { test, expect, expect as check } from "vitest";
+const withRows = test.extend({});
+withRows("different strings", () => { expect("left").toBe("rght"); });
+withRows("different keys", () => { expect(obj["left"]).toBe(obj["rght"]); });
+withRows("aliased keys", () => { check(obj["left"]).toBe(obj["rght"]); });
+withRows("same key", () => { expect(obj["left"]).toBe(obj["left"]); });
+withRows("same aliased key", () => { check(obj["left"]).toBe(obj["left"]); });
+withRows("separate calls", () => { expect(Math.random()).toBe(Math.random()); });
+withRows("shadow", (expect) => { expect(total).toBe(total); });
+withRows("literal assert", () => { assert.ok(true); });
+withRows("message and separate reads", () => { check(index++, "context").toBe(index++); });
+withRows("extra matcher argument", () => { expect(index++).toBe(index++, "context"); });
+`, { fileName: "rows.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion").map(row => row.line), [6, 7, 10]);
 });
 
 const SOURCE_FILE: SourceFile = {
