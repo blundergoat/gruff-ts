@@ -10,8 +10,8 @@ import { recordHistory, sortedUniqueFindings } from "./baseline.ts";
 import { declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
 import { applyBaselineOptions, type BaselineApplication } from "./baseline-options.ts";
 import { CHANGED_REGION_DIAGNOSTIC_TYPE, ChangedRegionError, changedRegionScope, filterChangedFindings, filterScopedDiagnostics, type ChangedRegionScope } from "./changed-regions.ts";
-import { loadConfig, optionBoolean, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
-import { applyInlineSuppressions, isInlineSuppressionRelevantRule } from "./inline-suppressions.ts";
+import { defaultConfigPath, loadConfig, optionBoolean, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
+import { applyInlineSuppressions, isInlineSuppressionRelevantRule, unknownGruffSuppressions } from "./inline-suppressions.ts";
 import { applyBuiltInTestPathSkip, partitionSensitiveExclusions } from "./sensitive-exclusions.ts";
 import { VERSION } from "./constants.ts";
 import { absolutize, discoverSources, displayPath, type SourceFile } from "./discovery.ts";
@@ -29,7 +29,7 @@ import { analyseDocRules, analyseFileOverviewDoc, analyseInterfaceDocs } from ".
 import { analyseLineRules } from "./line-rules.ts";
 import { analyseSecurityFlow } from "./security-flow-rules.ts";
 import { pushIdentifierQualityAt, pushShortVariableAt } from "./naming-pushers.ts";
-import { analyseTestBlock } from "./test-block-rules.ts";
+import { analyseTestBlock, analyseVitestRegistrations } from "./test-block-rules.ts";
 import { analyseDuplicateTestGroups } from "./duplicate-test-group-rules.ts";
 import { analyseGithubActionsRules } from "./github-actions-rules.ts";
 import { analyseProjectConfigRules } from "./project-config-rules.ts";
@@ -155,23 +155,18 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
 
 /**
  * Choose the directory that owns the user's scan configuration, Git diff, and report paths.
- * Use the launch directory for local targets and the common parent for targets outside it.
+ * Project markers keep the same files relative to the same directory across launches.
  *
- * @param paths - Scan targets resolved from the launch directory; an empty list selects the launch directory.
- * @returns The launch directory or a common ancestor. A lone missing external target uses its parent so JSON can name the missing file.
+ * @param paths - Scan targets resolved from the launch directory. An empty list scans that directory.
+ * @returns The nearest marked project or, for unmarked trees, the launch directory for local targets and the common directory for external ones.
  * @throws When targets cannot share a filesystem root.
  */
 export function projectRootFromTargets(paths: string[]): string {
   const launchDirectory = cwd();
 
-  // No target was named, so the directory the command ran from is the project.
-  if (paths.length === 0) {
-    return launchDirectory;
-  }
-
   let common: string | null = null;
   // A later usable target can widen the common directory because the root must contain every usable target.
-  for (const path of paths) {
+  for (const path of paths.length === 0 ? ["."] : paths) {
     const absolute = resolve(launchDirectory, path);
     let directory = absolute;
     try {
@@ -203,11 +198,34 @@ export function projectRootFromTargets(paths: string[]): string {
     }
   }
 
-  // Keep the launch directory when no target was usable or their shared root is inside it, preserving config and baseline anchoring.
-  if (common === null || isSameOrDescendant(common, launchDirectory)) {
+  if (common === null) {
     return launchDirectory;
   }
-  return common;
+  for (let directory = common; ; directory = dirname(directory)) {
+    if (hasProjectMarker(directory)) return directory;
+    if (directory === dirname(directory)) break;
+  }
+  return isSameOrDescendant(common, launchDirectory) ? launchDirectory : common;
+}
+
+/**
+ * Check a directory for Gruff configuration, package metadata, a TypeScript project or a Git worktree.
+ *
+ * @param directory - Candidate directory on the way from the scan targets to the filesystem root.
+ * @returns True when a regular marker file identifies the project, including a linked worktree's .git file.
+ */
+function hasProjectMarker(directory: string): boolean {
+  const markers = ["package.json", "tsconfig.json", ".git", ".git/HEAD"];
+  const config = defaultConfigPath(directory);
+  if (config !== undefined) markers.push(config);
+  return markers.some((marker) => {
+    try {
+      return statSync(resolve(directory, marker), { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      // An inaccessible ancestor cannot supply a usable marker.
+      return false;
+    }
+  });
 }
 
 /**
@@ -220,7 +238,7 @@ export function projectRootFromTargets(paths: string[]): string {
 function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOptions {
   const launchDirectory = cwd();
   const projectRoot = projectRootFromTargets(options.paths);
-  // Inside the launch directory the root and the operands already agree, so they are passed on exactly as typed.
+  // At the project root, relative options and operands already name the intended files.
   if (projectRoot === launchDirectory) {
     return options;
   }
@@ -237,7 +255,7 @@ function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOptions {
     : options.profile;
   return {
     ...options,
-    paths: options.paths.map((path) => resolve(launchDirectory, path)),
+    paths: options.paths.length === 0 ? [launchDirectory] : options.paths.map((path) => resolve(launchDirectory, path)),
     ...(anchoredProfile !== undefined ? { profile: anchoredProfile } : {}),
     ...(options.baseline ? { baseline: fromRoot(options.baseline) } : {}),
     ...(options.generateBaseline ? { generateBaseline: fromRoot(options.generateBaseline) } : {}),
@@ -362,7 +380,8 @@ function reportFromRun(run: AnalysisRun, options: AnalysisOptions, baselineResul
     },
     summary: summarize(findings),
     paths: {
-      analysedFiles: run.discovery.files.length,
+      // Files skipped as non-text, or that could not be read, were discovered but never analysed.
+      analysedFiles: run.discovery.files.length - run.scanned.unreadableFiles,
       ignoredPaths: run.discovery.ignoredPaths,
       skipped: run.discovery.skipped,
       missingPaths: run.discovery.missingPaths,
@@ -442,6 +461,8 @@ interface DiscoverySummary {
 interface SourceScanResult {
   findings: Finding[];
   evaluatedFiles: number;
+  // Files skipped as non-text, or that could not be read; the report leaves them out of its analysed-file count.
+  unreadableFiles: number;
   projectSources: ProjectSource[];
   sources: Map<string, { file: SourceFile; source: string; parsed?: ParsedScript }>;
   declarationSpans: Map<string, DeclarationSpan[]>;
@@ -494,14 +515,15 @@ function pushMissingPathDiagnostics(missingPaths: string[], diagnostics: RunDiag
 
 /**
  * Read and scan inputs in stable discovery order so that project-index snapshots keep their graph anchors.
- * Record failures caught during a file's read or scan as read-error diagnostics so the remaining files can still be checked.
+ *
+ * A file that overflows the stack gets a parse-error diagnostic and any other caught failure a read-error; the remaining files are still scanned.
  * Computes declaration spans per file so parsed syntax trees can be garbage-collected immediately on large repositories.
  *
  * @param files - discovered inputs in a stable order. An empty list leaves the scan with no files to score.
  * @param config - scan budget, rule settings and project-source selection settings
- * @param diagnostics - caller's array for budget, parser and caught file-scan diagnostics
+ * @param diagnostics - caller's array for budget, parser, NUL-byte, unknown-suppression and caught file-scan diagnostics
  * @param changedScope - optional changed-region scope naming files that must retain source and parsed ASTs after per-file analysis
- * @returns Findings, retained project snapshots, minimal retained sources, per-file declaration spans, and notes for skipped non-text inputs.
+ * @returns Findings, evaluated and unreadable file counts, project snapshots, minimal retained sources, declaration spans, and non-text skip notes.
  */
 function scanDiscoveredSources(
   files: SourceFile[],
@@ -511,6 +533,7 @@ function scanDiscoveredSources(
 ): SourceScanResult {
   const findings: Finding[] = [];
   let evaluatedFiles = 0;
+  let unreadableFiles = 0;
   const projectSources: ProjectSource[] = [];
   const sources = new Map<string, { file: SourceFile; source: string; parsed?: ParsedScript }>();
   const spansByFile = new Map<string, DeclarationSpan[]>();
@@ -519,16 +542,15 @@ function scanDiscoveredSources(
   for (const file of files) {
     try {
       const fileBytes = readFileSync(file.absolutePath);
-      // Non-text bytes cannot produce trustworthy findings; the note explains why the file was skipped.
-      if (!isUtf8(fileBytes) || fileBytes.includes(0)) {
-        notes.push({
-          noteType: "non-text-file",
-          path: file.displayPath,
-          message: "File was skipped before parsing because it contains invalid UTF-8 or NUL bytes.",
-        });
+      if (unreadableSource(file, fileBytes, diagnostics, notes)) {
+        unreadableFiles += 1;
         continue;
       }
       const source = fileBytes.toString("utf8");
+      // A gruff suppression comment that names an unknown rule becomes a diagnostic, so a mistyped rule ID does not go unnoticed.
+      for (const diagnostic of unknownGruffSuppressions(file, source)) {
+        diagnostics.push(diagnostic);
+      }
       const budgetDiagnostic = deepScanBudgetDiagnostic(file, source, config);
       // Over-budget scripts skip parsing and project snapshots but still get enabled text checks. Other scripts share one parse.
       const parsed = budgetDiagnostic ? undefined : parseScript(file, source);
@@ -558,16 +580,60 @@ function scanDiscoveredSources(
         evaluatedFiles += 1;
       }
     } catch (error) {
-      // A file deleted during the scan produces a diagnostic. Findings from other files remain available.
-      diagnostics.push({
-        diagnosticType: "read-error",
-        message: `Unable to read file: ${String(error)}`,
-        filePath: file.displayPath,
-        line: 1,
-      });
+      // Parsing or a rule recursed through each nesting level of a deeply nested file until the stack ran out.
+      // The file was read, so the user gets a parse-error diagnostic for it, it still counts as analysed, and the scan moves on.
+      if (error instanceof RangeError && error.message.includes("Maximum call stack size exceeded")) {
+        diagnostics.push({
+          diagnosticType: "parse-error",
+          message: `Source nests too deeply to analyse: ${String(error)}`,
+          filePath: file.displayPath,
+          line: 1,
+        });
+      } else {
+        // A file deleted during the scan produces a diagnostic and is not counted as analysed. Findings from other files remain available.
+        unreadableFiles += 1;
+        diagnostics.push({
+          diagnosticType: "read-error",
+          message: `Unable to read file: ${String(error)}`,
+          filePath: file.displayPath,
+          line: 1,
+        });
+      }
     }
   }
-  return { findings, evaluatedFiles, projectSources, sources, declarationSpans: spansByFile, notes };
+  return { findings, evaluatedFiles, unreadableFiles, projectSources, sources, declarationSpans: spansByFile, notes };
+}
+
+/**
+ * Runs once per discovered file, before decoding, to decide whether its bytes can be scanned at all.
+ * A script with a NUL byte gets a read-error diagnostic at that line; other invalid UTF-8 or NUL input gets a non-text-file note.
+ *
+ * @param file - Discovered file and whether it is an analyzable script
+ * @param bytes - File contents before text decoding
+ * @param diagnostics - Receives the fatal read diagnostic for a NUL in a script
+ * @param notes - Receives the skip note for other non-text inputs
+ * @returns True when the file must be left out of the scanner and the report's analysed-file count
+ */
+function unreadableSource(file: SourceFile, bytes: Buffer, diagnostics: RunDiagnostic[], notes: ScanSurfaceNote[]): boolean {
+  const nulOffset = bytes.indexOf(0);
+  if (nulOffset !== -1 && file.isScript) {
+    diagnostics.push({
+      diagnosticType: "read-error",
+      message: "Script source contains a NUL byte.",
+      filePath: file.displayPath,
+      line: bytes.subarray(0, nulOffset).toString("latin1").split("\n").length,
+    });
+    return true;
+  }
+  if (nulOffset === -1 && isUtf8(bytes)) {
+    return false;
+  }
+  notes.push({
+    noteType: "non-text-file",
+    path: file.displayPath,
+    message: "File was skipped before parsing because it contains invalid UTF-8 or NUL bytes.",
+  });
+  return true;
 }
 
 /**
@@ -762,7 +828,8 @@ function hasImportSyntaxCandidate(source: string): boolean {
 function analyseSource(file: SourceFile, source: string, config: Config, isWithinDeepScanBudget: boolean, parsed?: ParsedScript): Finding[] {
   const findings: Finding[] = [];
   // Size and documentation rules share one comment scan so code-only line counts do not add a second pass.
-  const comments = file.isScript && (ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
+  const needsDocLinks = ruleEnabled(config, "waste.unused-import") && (source.includes("{@link") || source.includes("@see"));
+  const comments = file.isScript && (needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
   analyseTextRules(file, source, comments, config, findings, parsed);
   if (file.isScript && isWithinDeepScanBudget) {
     analyseTypeScriptRules(file, source, comments, config, findings, parsed);
@@ -1164,8 +1231,11 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   }
   const codeSource = maskNonCode(source);
   const blocks = isAnyRuleEnabled(config, BLOCK_DEPENDENT_RULE_IDS) ? functionBlocks(source, codeSource, parsed) : [];
-  runRulePass(config, "docs.missing-file-overview", () => analyseFileOverviewDoc(file, source, findings));
+  runRulePass(config, "docs.missing-file-overview", () => analyseFileOverviewDoc(file, source, findings, parsed));
   analyseBlocks(file, source, codeSource, blocks, config, findings);
+  if (parsed && source.includes("vitest") && isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"])) {
+    analyseVitestRegistrations(file, parsed.sourceFile, codeSource, findings);
+  }
   runRulePass(config, "test-quality.duplicate-test-body", () => {
     if (parsed) {
       analyseDuplicateTestGroups(file, parsed, findings);
@@ -1179,7 +1249,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
       }
     }
   });
-  runRulePass(config, "waste.unused-import", () => analyseUnusedImports(file, codeSource, source, findings, parsed));
+  runRulePass(config, "waste.unused-import", () => analyseUnusedImports(file, codeSource, source, findings, parsed, comments));
   runRuleGroupPass(config, LINE_RULE_IDS, () => analyseLineRules(file, source, codeSource, config, findings, parsed));
   runRuleGroupPass(config, SECURITY_FLOW_RULE_IDS, () => analyseSecurityFlow(file, source, findings, parsed?.sourceFile));
   runRulePass(config, "waste.unreachable-code", () => analyseUnreachable(file, codeSource, findings));
@@ -1195,7 +1265,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   runRulePass(config, "docs.missing-interface-doc", () => analyseInterfaceDocs(file, source, codeSource, findings));
   runRuleGroupPass(config, COMMENT_QUALITY_RULE_IDS, () => analyseCommentQualityRules({ file, source, codeSource, blocks, comments, config, findings }));
   runRuleGroupPass(config, CLASS_RULE_IDS, () => analyseClassRules(file, source, codeSource, config, findings, parsed));
-  runRulePass(config, "dead-code.unused-private-method", () => analyseDeadCode(file, codeSource, findings));
+  runRulePass(config, "dead-code.unused-private-method", () => analyseDeadCode(file, codeSource, findings, parsed));
 }
 
 /**

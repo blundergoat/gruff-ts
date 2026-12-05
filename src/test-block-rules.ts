@@ -2,12 +2,183 @@
 //
 // Checks for unlabeled loops inside tests and overly broad test structure patterns while exempting clear table-driven tests.
 // Called by the block orchestrator whenever a discovered callable is flagged as a test registration.
-import { blockFinding, blockFindingWithMetadata, type FunctionBlock, hasAssertion } from "./blocks.ts";
+import { createRequire } from "node:module";
+import type { CallExpression, Expression, Node, SourceFile as SyntaxFile } from "typescript";
+import { blockFinding, blockFindingWithMetadata, type BlockFindingArgs, type FunctionBlock, hasAssertion } from "./blocks.ts";
 import { type SourceFile } from "./discovery.ts";
 import { escapeRegex } from "./findings-helpers.ts";
+import { isImportedCalleeShadowed } from "./security-flow-rules.ts";
 import { pushStaticAnalysisRedundantTestFindings, type StaticAnalysisSourceContext } from "./static-analysis-redundant-rules.ts";
 import { countMatches, matchingCloseParen } from "./text-scans.ts";
 import type { Finding, Severity } from "./types.ts";
+
+const syntax = createRequire(import.meta.url)("typescript") as typeof import("typescript");
+
+// Named runtime imports determine which local calls belong to Vitest.
+interface VitestBindings {
+  runners: Set<string>;
+  extensions: Map<string, Set<Node>>;
+  assertions: Set<string>;
+}
+
+/**
+ * Collects Vitest's named imports before walking registrations so their position in the file does not matter.
+ * @param source - shared syntax tree for the test file
+ * @returns Local runner and aliased assertion names. Type-only imports contribute no callable names.
+ */
+function vitestBindings(source: SyntaxFile): VitestBindings {
+  const bindings: VitestBindings = { runners: new Set(), extensions: new Map(), assertions: new Set() };
+  source.statements.forEach((statement) => collectVitestImports(statement, bindings));
+  return bindings;
+}
+
+/**
+ * Collects the local runtime names that identify Vitest calls in this file.
+ * @param statement - possible import declaration
+ * @param bindings - names available to registration and assertion checks
+ * @returns Nothing. Records recognized named imports in the supplied sets.
+ */
+function collectVitestImports(statement: Node, bindings: VitestBindings): void {
+  if (!syntax.isImportDeclaration(statement) || !syntax.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== "vitest") return;
+  const clause = statement.importClause;
+  if (clause?.isTypeOnly || !clause?.namedBindings || !syntax.isNamedImports(clause.namedBindings)) return;
+  for (const specifier of clause.namedBindings.elements) {
+    if (specifier.isTypeOnly) continue;
+    const name = (specifier.propertyName ?? specifier.name).text;
+    if (name === "test" || name === "it") bindings.runners.add(specifier.name.text);
+    if (name === "expect" && specifier.propertyName) bindings.assertions.add(specifier.name.text);
+  }
+}
+
+/**
+ * Identifies a factory call on a visible Vitest runner, including a previously extended one.
+ * @param expression - prospective factory call supplying a registration target
+ * @param method - Vitest factory name to match
+ * @param bindings - runner names bound in the module
+ * @returns True when the factory receiver resolves to a recognized runner.
+ */
+function isRunnerFactory(expression: Expression, method: string, bindings: VitestBindings): boolean {
+  if (!syntax.isCallExpression(expression) || !syntax.isPropertyAccessExpression(expression.expression)) return false;
+  const member = expression.expression;
+  if (member.name.text !== method || !syntax.isIdentifier(member.expression)) return false;
+  return isVitestRunner(member.expression, bindings);
+}
+
+/**
+ * Restricts a fixture extension to the block that declares it and rejects shadowed runner names.
+ * @param target - runner identifier at its use site
+ * @param bindings - named runner imports and lexical scopes declaring extensions
+ * @returns True when the visible name refers to a Vitest runner.
+ */
+function isVitestRunner(target: import("typescript").Identifier, bindings: VitestBindings): boolean {
+  const name = target.text;
+  const scopes = bindings.extensions.get(name);
+  if (scopes) {
+    const owner = syntax.findAncestor(target, (ancestor) => scopes.has(ancestor));
+    if (owner) return !isImportedCalleeShadowed(target, name, owner);
+  }
+  return bindings.runners.has(name) && !isImportedCalleeShadowed(target, name);
+}
+
+/**
+ * Records a const-bound fixture runner in the lexical scope where its registrations can see it.
+ * @param statement - variable statement encountered before subsequent registrations
+ * @param bindings - module bindings augmented by recognized extensions
+ * @returns Nothing. Saves only const bindings initialized from a visible runner's extend call.
+ */
+function collectFixtureExtensions(statement: import("typescript").VariableStatement, bindings: VitestBindings): void {
+  if (!(statement.declarationList.flags & syntax.NodeFlags.Const)) return;
+  for (const declaration of statement.declarationList.declarations) {
+    if (!syntax.isIdentifier(declaration.name) || !declaration.initializer || !isRunnerFactory(declaration.initializer, "extend", bindings)) continue;
+    const name = declaration.name.text;
+    const scopes = bindings.extensions.get(name) ?? new Set<Node>();
+    scopes.add(statement.parent);
+    bindings.extensions.set(name, scopes);
+  }
+}
+
+/**
+ * Follows an imported assertion alias to the two operands of a direct equality matcher.
+ * @param node - subtree of a test callback
+ * @param aliases - local names imported for Vitest's expect function
+ * @param code - masked source with the original AST offsets
+ * @returns True when an unshadowed alias compares the same source expression on both sides.
+ */
+function hasAliasedSelfComparison(node: Node, aliases: ReadonlySet<string>, code: string): boolean {
+  if (syntax.isCallExpression(node) && syntax.isPropertyAccessExpression(node.expression)) {
+    const member = node.expression;
+    const actual = member.expression;
+    if (/^to(?:Be|Equal|StrictEqual)$/.test(member.name.text) && syntax.isCallExpression(actual) && syntax.isIdentifier(actual.expression)) {
+      const name = actual.expression.text;
+      if (aliases.has(name) && actual.arguments[0]?.getText() === node.arguments[0]?.getText() && !isImportedCalleeShadowed(actual, name)) {
+        // Substitute only the bound identifier so two independent calls stay outside the ordinary equality heuristic.
+        const matcher = code.slice(actual.expression.end, node.end);
+        if (hasRepeatedExpectArgument("expect" + matcher)) return true;
+      }
+    }
+  }
+  return node.forEachChild((child) => hasAliasedSelfComparison(child, aliases, code) || undefined) === true;
+}
+
+/**
+ * Checks loop and assertion quality on Vitest variants. The registration owns the finding's stable symbol and line.
+ * @param file - discovered file used for finding locations
+ * @param source - shared syntax tree for binding and registration positions
+ * @param code - masked source for the existing loop and assertion detectors
+ * @param findings - destination already containing ordinary test findings
+ * @returns Nothing. Adds findings at their registration lines.
+ */
+export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile, code: string, findings: Finding[]): void {
+  const bindings = vitestBindings(source);
+  if (bindings.runners.size === 0 && bindings.assertions.size === 0) return;
+  const reported = new Set(findings.filter((row) => row.ruleId === "test-quality.trivial-assertion").map((row) => JSON.stringify([row.line, row.symbol])));
+  /**
+   * Checks one registration and only credits calls through the runner binding visible at that site.
+   * @param call - candidate invocation containing the test title and callback
+   * @returns Nothing. Appends a loop or comparison finding when the callback qualifies.
+   */
+  function checkRegistration(call: CallExpression): void {
+    const [title, callback] = call.arguments;
+    if (!title || !syntax.isStringLiteralLike(title) || !callback || !(syntax.isArrowFunction(callback) || syntax.isFunctionExpression(callback))) return;
+    const target = call.expression;
+    const kind = registrationKind(target, bindings);
+    if (!kind) return;
+    const startLine = source.getLineAndCharacterOfPosition(call.getStart(source)).line + 1;
+    const lineCount = source.getLineAndCharacterOfPosition(call.end).line + 2 - startLine;
+    const block = { startLine, lineCount, name: title.text };
+    const body = code.slice(callback.body.getStart(source), callback.body.end);
+    if (kind === "variant") analyseTestStructureChecks(file, block, body, findings);
+    const aliased = bindings.assertions.size > 0 && hasAliasedSelfComparison(callback.body, bindings.assertions, code);
+    if (!reported.has(JSON.stringify([startLine, block.name])) && (aliased || (kind === "variant" && hasTrivialAssertion(body)))) {
+      findings.push(blockFinding({ ruleId: "test-quality.trivial-assertion", message: `Test \`${block.name}\` contains an assertion that compares a value to itself.`, file, block, severity: "warning", pillar: "test-quality" }));
+    }
+  }
+  /**
+   * Visits registrations in source order on the existing parse.
+   * @param node - syntax subtree to scan
+   * @returns Nothing. Each call is checked once.
+   */
+  function visit(node: Node): void {
+    if (syntax.isVariableStatement(node)) collectFixtureExtensions(node, bindings);
+    if (syntax.isCallExpression(node)) checkRegistration(node);
+    node.forEachChild(visit);
+  }
+  source.forEachChild(visit);
+}
+
+/**
+ * Distinguishes registrations already checked as bare tests from the additional Vitest factories.
+ * @param target - expression invoked with the title and callback
+ * @param bindings - module's Vitest imports and fixture extensions
+ * @returns The registration kind, or undefined for benchmarks and unrelated call targets.
+ */
+function registrationKind(target: Expression, bindings: VitestBindings): "plain" | "variant" | undefined {
+  if (syntax.isIdentifier(target)) {
+    if (target.text === "test" || target.text === "it") return isImportedCalleeShadowed(target, target.text) ? undefined : "plain";
+    if (isVitestRunner(target, bindings)) return "variant";
+  }
+  return isRunnerFactory(target, "for", bindings) || isRunnerFactory(target, "extend", bindings) ? "variant" : undefined;
+}
 
 // Provisional rule output gathered during a test-block walk. Built before the surrounding context
 // (file, line) is known, then promoted into a real Finding by the caller.
@@ -119,7 +290,7 @@ function analyseGlobalStateMutation(file: SourceFile, block: FunctionBlock, body
  * @param findings - caller's list that receives the advisory
  * @returns Nothing. Appends a stable test-quality.loop-in-test finding when the heuristic matches.
  */
-function analyseTestStructureChecks(file: SourceFile, block: FunctionBlock, body: string, findings: Finding[]): void {
+function analyseTestStructureChecks(file: SourceFile, block: BlockFindingArgs["block"], body: string, findings: Finding[]): void {
   if (controlFlowContainsNonFixtureLoop(body)) {
     findings.push(blockFindingWithMetadata({ ruleId: "test-quality.loop-in-test", message: "Test contains loop logic that hides which iteration failed.", file, block, severity: "advisory", pillar: "test-quality", metadata: {} }));
   }

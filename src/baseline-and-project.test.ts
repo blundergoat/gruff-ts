@@ -1,4 +1,7 @@
 // Regression tests for baseline identity, history output, and discovery behavior.
+//
+// Most tests call `analyse` from `cli.ts` on fixtures or on a throwaway project written to a temporary directory.
+// They pin which reviewed findings a later `--baseline` run hides, reports as new or counts as resolved, and how an unusable baseline fails.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -38,8 +41,9 @@ test("expanded scanner keeps pre-expansion fingerprints stable", () => {
   assert.equal(fingerprints.get("size.parameter-count"), "d616356804967e11");
 });
 
-// The real analyser and baseline together: the review stored on the second of two same-named functions stays on it
-// after the first loses its comment, so the newly warning first function is the one reported.
+// Runs the real analyser and baseline: the review stored on the second of two same-named functions stays there after the first loses its comment.
+// So the first function, which now warns, is the one reported.
+//
 // Stable contract: the baseline written by one run keeps each review on its own declaration in the next.
 // Side effects: writes a temporary project and baseline to the filesystem and changes the working directory, both restored.
 test("an earlier same-named function that starts warning is reported instead of inheriting the review", () => {
@@ -62,8 +66,9 @@ test("an earlier same-named function that starts warning is reported instead of 
   }
 });
 
-// Two IIFEs are both named `<iife>`, and only the size and complexity rules measure them. Their spans take ordinal
-// slots too, so the second IIFE's stored review stays on it when the first one starts exceeding the parameter limit.
+// Two IIFEs are both named `<iife>`, and only the size and complexity rules measure them.
+// Their spans take ordinal slots too, so the second IIFE's stored review stays on it when the first one starts exceeding the parameter limit.
+//
 // Stable contract: a measured-only callable's ordinal counts every same-named callable, whichever ones warned.
 // Side effects: writes a temporary project and baseline to the filesystem and changes the working directory, both restored.
 test("an earlier IIFE that starts warning is reported instead of inheriting the later IIFE's review", () => {
@@ -497,6 +502,57 @@ function readBaselineRoundTripFile(path: string): BaselineRoundTripFile {
   return JSON.parse(readFileSync(path, "utf8")) as BaselineRoundTripFile;
 }
 
+// Reached when the user runs `gruff-ts analyse a.ts --baseline <file>` with a baseline that also reviews findings in `b.ts`.
+// Contract: a partial scan must not report reviewed findings in files it never read as resolved.
+test("a scan of one file leaves reviewed findings in unscanned files unresolved", () => {
+  withTwoFileBaseline((baselinePath) => {
+    const partial = analyse({ ...baselineRoundTripOptions(), paths: ["a.ts"], shouldSkipBaseline: false, baseline: baselinePath });
+    // b.ts was never read, so its reviewed findings are unknown rather than resolved.
+    assert.equal(partial.baseline?.resolvedFindings, 0);
+    assert.ok((partial.baseline?.unchangedFindings ?? 0) > 0, "a.ts findings stay reviewed");
+  });
+});
+
+// Contract: naming the project root as `./` must still count as a whole-project scan, so a deleted file's reviewed findings count as resolved.
+// The test deletes `b.ts` from its temporary project on the filesystem before that scan.
+test("a scan named by ./ still reports a deleted file's reviewed findings as resolved", () => {
+  withTwoFileBaseline((baselinePath, projectDir) => {
+    rmSync(join(projectDir, "b.ts"));
+    const full = analyse({ ...baselineRoundTripOptions(), paths: ["./"], shouldSkipBaseline: false, baseline: baselinePath });
+    assert.ok((full.baseline?.resolvedFindings ?? 0) > 0, "the deleted file's reviews are resolved");
+  });
+});
+
+/**
+ * Runs a check inside a project whose two files each hold a reviewed finding, with a baseline from a whole-project scan.
+ *
+ * Writes `a.ts`, `b.ts` and the baseline into new temporary directories, and changes the working directory to the project for the call.
+ * Invariant: the baseline must review a finding in each file, or the check fails before `run` is called.
+ *
+ * @param run - receives the baseline path and the project directory, which is the working directory during the call
+ * @returns Nothing. Restores the working directory and removes both temporary directories even if run throws.
+ */
+function withTwoFileBaseline(run: (baselinePath: string, projectDir: string) => void): void {
+  const projectDir = mkdtempSync(join(tmpdir(), "gruff-ts-"));
+  const baselineDir = mkdtempSync(join(tmpdir(), "gruff-ts-baseline-"));
+  const previous = cwd();
+  try {
+    for (const name of ["a.ts", "b.ts"]) {
+      writeFileSync(join(projectDir, name), "export function unsafe(value: string): void {\n  eval(value);\n}\n");
+    }
+    chdir(projectDir);
+    const baselinePath = join(baselineDir, "baseline.json");
+    const generated = analyse({ ...baselineRoundTripOptions(), generateBaseline: baselinePath });
+    // Both files must add a reviewed finding, or the partial scan has nothing outside its scope to miscount.
+    assert.deepEqual(new Set(generated.findings.map((finding) => finding.filePath)), new Set(["a.ts", "b.ts"]));
+    run(baselinePath, projectDir);
+  } finally {
+    chdir(previous);
+    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(baselineDir, { recursive: true, force: true });
+  }
+}
+
 /**
  * Assert baseline schema and language plus target's identity format, numeric count and string subject; then narrow target.
  *
@@ -661,11 +717,11 @@ function branchLightly(input: string): string {
   assert.equal(report.findings.some((finding) => finding.ruleId === "complexity.cyclomatic"), true);
 });
 
-// Discrepancy ts-baseline-failures-crash-with-an-uncaught-stack-trace-and-exit-1: the README's exit contract reserves 2
-// for a baseline failure and 1 for findings that met --fail-on. A 0.5 baseline and a missing baseline path each used to
-// print a raw Node stack trace and exit 1; each now exits 2 with a baseline-error diagnostic inside the JSON report.
-// So does a file that parses but has the wrong shape, a bad row, or a file that is not JSON, whose reason never quotes
-// the file's own bytes.
+// Discrepancy ts-baseline-failures-crash-with-an-uncaught-stack-trace-and-exit-1.
+// The README's exit contract reserves 2 for a baseline failure and 1 for findings that met --fail-on.
+//
+// A 0.5 baseline and a missing baseline path each exit 2 with a baseline-error diagnostic in the JSON report, not a raw Node stack trace.
+// So does a file that parses but has the wrong shape or a bad row, or one that is not JSON; their reason never quotes the file's own bytes.
 // The test writes a throwaway project to the filesystem and removes it afterwards.
 test("analyse reports an unusable baseline as an exit-2 diagnostic in the report, not a stack trace", () => {
   const projectRoot = mkdtempSync(join(tmpdir(), "gruff-ts-baseline-failure-"));

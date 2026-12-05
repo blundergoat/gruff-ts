@@ -876,14 +876,15 @@ function unsafeDeserializationSinkForm(callee: string): DeserializationSinkForm 
  *
  * @param call - AST call use site from which enclosing scopes are walked upward
  * @param callee - source spelling of the callee whose root identifier is checked
+ * @param bindingScope - declaration's lexical scope when checking a locally bound runner
  * @returns True if callee's root name is shadowed by an enclosing binding, or false if unshadowed or root is empty.
  */
-function isImportedCalleeShadowed(call: TsNode, callee: string): boolean {
+export function isImportedCalleeShadowed(call: TsNode, callee: string, bindingScope?: TsNode): boolean {
   const rootName = callee.split(".", 1)[0];
   if (!rootName) {
     return false;
   }
-  for (let ancestor = call.parent; ancestor && !typescriptSyntax.isSourceFile(ancestor); ancestor = ancestor.parent) {
+  for (let ancestor = call.parent; ancestor && ancestor !== bindingScope && !typescriptSyntax.isSourceFile(ancestor); ancestor = ancestor.parent) {
     if (functionLikeBindsName(ancestor, rootName) || lexicalStatementsBindName(ancestor, rootName) || loopOrCatchBindsName(ancestor, rootName)) {
       return true;
     }

@@ -1422,7 +1422,7 @@ function writeFailedRunEnvelope(program: Command, requestedFormat: unknown, erro
   if (!error.isConfigLoadFailure || (requestedFormat !== "json" && requestedFormat !== "sarif")) {
     return;
   }
-  const report = failedRunReport(cwd(), requestedFormat, CONFIG_ERROR_DIAGNOSTIC_TYPE, error.message);
+  const report = failedRunReport(cwd(), requestedFormat, CONFIG_ERROR_DIAGNOSTIC_TYPE, error.diagnosticMessage);
   const rendered = isSummary && requestedFormat === "json"
     ? renderSummaryJson(report, USAGE_EXIT_CODE)
     : renderReport(report, requestedFormat, USAGE_EXIT_CODE);

@@ -57,7 +57,7 @@ last_reviewed: 2026-11-25
 
 **Created:** 2026-05-27
 
-**What happened:** Asked to move the 0.1.3 task files {ISSUE,M01,M02,M03}.md into the 0.1.2 task folder plus delete `M09-rule-visibility-tier.md`. The moves themselves were trivial (`mv` + `rmdir`), but the files contained internal cross-references (`M01 wired the config-driven defaults`, `M02 owns this`, `M03 is the verification sweep`, `[M01 - ...](M01-...md)` markdown links, `pre-0.1.3 baseline`, `0.1.3 task set`, `Status: shipped as gruff-ts 0.1.4`) and external cross-references (ADR-004's `**Ticket/Context:** .goat-flow/tasks/0.1.3/ISSUE.md`, CHANGELOG bullets mentioning `M09 deferred`, the parent `ISSUE.md`'s release-line allocation table with `→ 0.1.3` annotations on every row). On top of that the files had a `gruff-go's 0.1.2 ISSUE.md, M01 (FailThreshold type), M02 (config schema)` reference that was about a different repo and must NOT be renumbered. Forgetting any one class of these leaves a quietly-broken task folder where milestone files claim to be in 0.1.2 but their prose still says 0.1.3 / M01 / M02.
+**What happened:** Asked to move the 0.1.3 task files {ISSUE,M01,M02,M03}.md into the 0.1.2 task folder plus delete `M09-rule-visibility-tier.md`. The moves themselves were trivial (`mv` + `rmdir`), but the files contained internal cross-references (`M01 wired the config-driven defaults`, `M02 owns this`, `M03 is the verification sweep`, `[M01 - ...](M01-...md)` markdown links, `pre-0.1.3 baseline`, `0.1.3 task set`, `Status: shipped as gruff-ts 0.1.4`) and external cross-references (ADR-004's `**Ticket/Context:**` line naming the 0.1.3 ISSUE.md, CHANGELOG bullets mentioning `M09 deferred`, the parent `ISSUE.md`'s release-line allocation table with `→ 0.1.3` annotations on every row). On top of that the files had a `gruff-go's 0.1.2 ISSUE.md, M01 (FailThreshold type), M02 (config schema)` reference that was about a different repo and must NOT be renumbered. Forgetting any one class of these leaves a quietly-broken task folder where milestone files claim to be in 0.1.2 but their prose still says 0.1.3 / M01 / M02.
 
 **Evidence:** After the first `mv` + `rmdir` pass, the moved files still had:
 
@@ -89,13 +89,13 @@ A `git mv` alone is not a move - it's the start of one. The cross-reference swee
 **What happened:** Shipped the `minimumSeverity` track with new config validators that threw plain `Error` instances when `.gruff-ts.yaml` was malformed. The CLI action handlers had no try/catch, so the exceptions propagated to Commander, then to Node, which printed the raw stack trace. Operator ran `gruff-ts summary .` against a config missing `schemaVersion:` and saw:
 
 ```
-/home/devgoat/projects/gruff-workspace/gruff-ts/src/config.ts:99
+<gruff-ts>/src/config.ts:99
     throw new Error('Config must include schemaVersion: "gruff-ts.config.v0.1".');
           ^
 Error: Config must include schemaVersion: "gruff-ts.config.v0.1".
-    at applySchemaVersionConfig (/home/devgoat/.../src/config.ts:99:11)
-    at applyConfigValues (/home/devgoat/.../src/config.ts:81:3)
-    at loadConfig (/home/devgoat/.../src/config.ts:65:3)
+    at applySchemaVersionConfig (<gruff-ts>/src/config.ts:99:11)
+    at applyConfigValues (<gruff-ts>/src/config.ts:81:3)
+    at loadConfig (<gruff-ts>/src/config.ts:65:3)
     ...
 Node.js v22.22.1
 ```
@@ -134,7 +134,7 @@ Standing rule: every commit-message-or-diff-description response begins with rea
 
 **What happened:** Operator asked "is this project ready to ship 0.1 version now?" The agent checked `package.json` version, ran `npm run check` (127/127 pass), self-scanned with `./bin/gruff-ts analyse .` (score 100.0, 0 findings), inspected the tarball via `npm pack --dry-run`, verified rule count (111 across 11 pillars) and README/CHANGELOG/LICENSE presence, then answered "yes, ready to ship" with only a list of nice-to-haves. The operator then asked separately "are there any tasks left in the 0.1 task folder?" - that folder contained `M38-css-metrics-and-todo-density-calibration.md` with `Status: proposed` (substantive new scope: CSS scanning + `docs.todo-density` decision) and `ISSUE-related-project-study.md` with `Status: human-verification-pending`. Neither blocker showed up in the green checks. The agent gave a ship-ready verdict without ever opening the project's own task ledger.
 
-**Evidence:** the 0.1 task files M38-css-metrics-and-todo-density-calibration.md line 3 (`Status: proposed`) and ISSUE-related-project-study.md line 3 (`Status: human-verification-pending` at the time), both since archived under `.goat-flow/plans/_done/0.1/`. CLAUDE.md's Router Table explicitly lists `.goat-flow/plans/` under workspace notes, and the READ rule "MUST read relevant files before changes" - release-readiness is a project-state question, so the project's own task folder is relevant by definition.
+**Evidence:** the 0.1 task files M38-css-metrics-and-todo-density-calibration.md line 3 (`Status: proposed`) and ISSUE-related-project-study.md line 3 (`Status: human-verification-pending` at the time), both since archived under 0.1 in the local plans' done folder. CLAUDE.md's Router Table explicitly lists `.goat-flow/plans/` under workspace notes, and the READ rule "MUST read relevant files before changes" - release-readiness is a project-state question, so the project's own task folder is relevant by definition.
 
 **Prevention:** For any "is X ready / are we done / can we ship" question, before invoking build/test/lint/self-scan signals, list and grep status lines in `.goat-flow/plans/<active-milestone>/`. Concretely: `grep -m1 -iE "^(status|state):" .goat-flow/plans/<version>/*.md` and surface anything that is not `complete`, `superseded`, `shipped`, or explicitly deferred. Green CI is a necessary signal, not a sufficient one - the task ledger encodes intent that CI cannot see (proposed scope, human-pending signoffs, deliberately deferred work). Treat unaudited task folders as a red-flag the same way you'd treat untested code paths.
 

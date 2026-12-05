@@ -186,7 +186,7 @@ function walk(
 }
 
 /** Extensions parsed as code. Widening this reaches every rule that inspects script syntax. */
-export const SCRIPT_FILE_EXTENSIONS: readonly string[] = ["ts", "tsx", "js", "jsx", "mjs", "cjs"];
+export const SCRIPT_FILE_EXTENSIONS: readonly string[] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
 /** Extensions read as config or text assets, which only the text-oriented rules inspect. */
 export const TEXT_FILE_EXTENSIONS: readonly string[] = ["conf", "config", "env", "ini", "json", "toml", "xml", "yaml", "yml"];
@@ -305,7 +305,8 @@ function classifyIgnore(input: IgnoreClassificationInput): IgnoreMatch | undefin
   if (configPattern !== undefined) {
     return { source: "config", pattern: configPattern };
   }
-  // Match the absolute path, not the report path: `analyse ../repo/.git/config.ts` roots the run inside `.git`, which drops the component from `display`.
+  // Match the absolute path, not the report path.
+  // `analyse ../repo/.git/config.ts` roots the run inside `.git`, which drops the component from `display`.
   const vcsComponent = matchedDirectoryComponent(absolute.replaceAll("\\", "/"), VCS_DIRECTORIES);
   if (vcsComponent !== undefined) {
     return { source: "default", pattern: `${vcsComponent}/` };

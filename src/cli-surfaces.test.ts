@@ -570,6 +570,32 @@ test("an explicit relative config is read from the launch directory", () => {
   }
 });
 
+// A different launch directory must preserve reviewed findings without including an unreviewed sibling file.
+// Starts the CLI in a temporary project and removes the project after both baseline replays.
+test("a marked project keeps its reviewed findings across launch directories", () => {
+  const parent = mkdtempSync(join(tmpdir(), "gruff-ts-reviewed-"));
+  try {
+    const project = join(parent, "sample");
+    const source = join(project, "src");
+    mkdirSync(join(source, ".git"), { recursive: true });
+    writeFileSync(join(project, "package.json"), '{"name":"local-sample","private":true}');
+    writeFileSync(join(source, "sample.ts"), "export function example() { return 1; }\n");
+    const analyse = [join(REPO_ROOT, "bin/gruff-ts"), "analyse", "--format", "json", "--fail-on", "none"];
+    execFileSync("bash", [...analyse, "--generate-baseline", "reviewed.json", "src/sample.ts"], { cwd: project });
+    writeFileSync(join(project, "sibling.ts"), "export function sibling() { return 2; }\n");
+    for (const [cwd, ...operands] of [[parent, "sample/reviewed.json", "sample/src/sample.ts"], [source, "../reviewed.json"]] as const) {
+      const stdout = execFileSync("bash", [...analyse, "--baseline", ...operands], { cwd, encoding: "utf8" });
+      const { baseline } = JSON.parse(stdout) as { baseline: { path: string; entries: number; unchangedFindings: number; newFindings: number } };
+      assert.equal(baseline.path, "reviewed.json");
+      assert.ok(baseline.entries > 0);
+      assert.equal(baseline.unchangedFindings, baseline.entries);
+      assert.equal(baseline.newFindings, 0);
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 // A baseline path typed two levels inside the project names the project's own file, for writing and for reading. Read
 // against the project root it named a file above the project: the write landed there and the read never found it.
 // Stable contract: the launch directory never changes which baseline file a run writes or reads.

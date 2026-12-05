@@ -81,6 +81,55 @@ function parseConfig(input: unknown): ParsedConfig {
   );
 });
 
+test("double casts follow the same assertion chain across spellings", () => {
+  const report = analyseFixture(`const parenthesized = (input as unknown) as Result;
+const angled = <Result><any>input;
+const mixed = (<unknown>input) as Result;
+const multiline = input as unknown as
+  Result; // trust boundary: external input validated
+const separate = [(input as any) as A, (other as any) as B];
+const single = input as Result;
+const constOnly = ([1] as const) as Values;
+const expression = (input as unknown).value as Result;
+const shared = [input as unknown as A, (input as unknown) as B];
+`);
+  const rows = report.findings.filter((entry) => entry.ruleId === "modernisation.double-cast");
+  assert.deepEqual(report.diagnostics, []);
+  assert.deepEqual(rows.map((row) => [row.line, row.endLine ?? row.line, row.metadata.sourceType, row.severity]), [
+    [1, 1, "unknown", "warning"], [2, 2, "any", "warning"], [3, 3, "unknown", "warning"],
+    [4, 5, "unknown", "advisory"], [6, 6, "any", "warning"], [6, 6, "any", "warning"],
+    [10, 10, "unknown", "warning"], [10, 10, "unknown", "warning"],
+  ]);
+  assert.notEqual(rows[4]?.column, rows[5]?.column);
+  assert.equal(rows[6]?.column, undefined);
+  assert.ok(rows[7]?.column);
+  const tsx = analyseFixture("const view = <View data={(input as unknown) as Props} />;", { fileName: "view.tsx" });
+  assert.deepEqual(tsx.diagnostics, []);
+  assert.equal(tsx.findings.filter((entry) => entry.ruleId === "modernisation.double-cast").length, 1);
+  for (const [cast, intermediate] of [["input as (unknown) as Result", "unknown"], ["input as ((any)) as Result", "any"], ["<Result><(unknown)>input", "unknown"]]) {
+    const parsed = analyseFixture(`const output = ${cast};`);
+    assert.deepEqual(parsed.diagnostics, []);
+    assert.deepEqual(parsed.findings.filter(row => row.ruleId === "modernisation.double-cast").map(row => row.metadata.sourceType), [intermediate]);
+  }
+  const broken = analyseFixture("const old = input as unknown as Result;\nconst added = (input as unknown) as Result;\nconst =");
+  assert.equal(broken.diagnostics.length, 1);
+  assert.deepEqual(broken.findings.filter((entry) => entry.ruleId === "modernisation.double-cast").map((entry) => entry.line), [1]);
+});
+
+test("non-LF separators keep each legacy double cast alongside new syntax findings", () => {
+  for (const separator of ["\r", "\u2028", "\u2029"]) {
+    const source = ["const first = 1;", "const old = input as unknown as Result;", "const added = (input as any) as Other;"].join(separator);
+    const report = analyseFixture(source);
+    assert.deepEqual(report.diagnostics, []);
+    const rows = report.findings.filter((entry) => entry.ruleId === "modernisation.double-cast");
+    assert.deepEqual(rows.map((row) => [row.line, row.column ?? null, row.metadata.sourceType]), [
+      [1, null, "unknown"], [3, 22, "any"],
+    ]);
+    const explained = analyseFixture(source + " // trust boundary: validated");
+    assert.equal(explained.findings.find((row) => row.ruleId === "modernisation.double-cast" && row.column)?.severity, "advisory");
+  }
+});
+
 test("M06 text reports correlated complexity while v3 preserves its score values", () => {
   const text = renderReport(COMPLEXITY_CLUSTER_REPORT, "text");
   assert.match(text, /Correlated complexity clusters:/);

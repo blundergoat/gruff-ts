@@ -144,11 +144,13 @@ test("an invalid config rule value exits 2 with a concise error and no stack tra
 });
 
 /*
- * Fixture purpose: a refusal after argument parsing still owes a machine caller an envelope, so a JSON consumer
- * reads the failure from `diagnostics` instead of scraping stderr for it. A human-readable format keeps stdout
- * empty, because the whole reason is already on stderr.
- * Stable contract: only a configuration that failed to load publishes; a refusal the caller asked for by combining
- * flags publishes nothing, whatever format it asked for.
+ * Fixture purpose: a refusal after argument parsing still owes a machine caller an envelope.
+ *
+ * A JSON consumer reads the failure from `diagnostics` instead of scraping stderr for it.
+ * A human-readable format keeps stdout empty, because the whole reason is already on stderr.
+ *
+ * Stable contract: only a configuration that failed to load publishes.
+ * A refusal the caller asked for by combining flags publishes nothing, whatever format it asked for.
  */
 test("a config error publishes the v3 envelope under --format json and leaves text stdout empty", () => {
   const projectRoot = mkdtempSync(join(tmpdir(), "gruff-ts-config-envelope-"));
@@ -175,6 +177,40 @@ test("a config error publishes the v3 envelope under --format json and leaves te
     const flagConflict = spawnSync("bash", [binary, "analyse", ".", "--format", "json", "--fail-on-new", "--no-config", "--no-baseline"], spawnOptions);
     assert.equal(flagConflict.status, 2);
     assert.equal(flagConflict.stdout, "");
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+/*
+ * Fixture purpose: a user upgrading a JSON config needs the command that produces another JSON file.
+ *
+ * Stable contract: analysis diagnostics and hook remediation carry the action on stdout while config refusal still exits 2.
+ * Side effects: writes a disposable project, invokes both CLI commands and removes the fixture.
+ */
+test("legacy JSON config refusals give migration advice to analysis and hook consumers", () => {
+  const projectRoot = mkdtempSync(join(tmpdir(), "gruff-ts-legacy-config-"));
+  try {
+    const configName = "legacy settings.json";
+    writeFileSync(join(projectRoot, "ok.ts"), "// File overview: migration fixture.\nexport const fine = 1;\n");
+    writeFileSync(join(projectRoot, configName), JSON.stringify({
+      schemaVersion: "gruff-ts.config.v0.1",
+      minimumSeverity: { analyse: "warning" },
+    }));
+    const binary = join(REPO_ROOT, "bin/gruff-ts");
+    const options = { cwd: projectRoot, encoding: "utf8" } as const;
+    const args = ["ok.ts", "--config", configName, "--format", "json"];
+    const example = /gruff-ts migrate-config --config '\.gruff\.json' --output 'gruff-ts\.migrated\.json'/;
+    const analysis = spawnSync("bash", [binary, "analyse", ...args], options);
+    assert.equal(analysis.status, 2);
+    const analysisReport = JSON.parse(analysis.stdout);
+    assert.equal(analysisReport.diagnostics[0].type, "config-error");
+    assert.match(analysisReport.diagnostics[0].message, example);
+
+    const hook = spawnSync("bash", [binary, "hook", ...args], options);
+    assert.equal(hook.status, 2);
+    const hookReport = JSON.parse(hook.stdout);
+    assert.match(hookReport.config.error.remediation, example);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
   }

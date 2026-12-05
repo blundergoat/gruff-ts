@@ -47,7 +47,7 @@ last_reviewed: 2026-11-23
 
 **What happened:** After finishing M06 verification, I answered "next best step: commit this verified work" from stale context instead of checking the current repository state. The user challenged it, and `git status --short --untracked-files=all` returned no output, proving the working tree was already clean and there was nothing to commit.
 
-**Evidence:** `git status --short --untracked-files=all` run in `/home/devgoat/projects/gruff-workspace/gruff-ts` returned no output immediately after the bad recommendation. The stale recommendation contradicted the actual repository state.
+**Evidence:** `git status --short --untracked-files=all` run in the gruff-ts checkout returned no output immediately after the bad recommendation. The stale recommendation contradicted the actual repository state.
 
 **Prevention:** Before recommending `git add`, `git commit`, `git push`, PR creation, or saying "nothing left but commit", run `git status --short --untracked-files=all` in the target repo in the same turn. Base the next step on that output, not on remembered dirty state from earlier work.
 
@@ -263,7 +263,7 @@ The pre-1.14 policy blocked every pipe into `python3 -c` or `node -e`, so local-
 
 **Created:** 2026-05-13
 
-**What happened:** The determinism smoke was first run in parallel with baseline generation. The baseline command created `.goat-flow/scratchpad/gruff-ts-expanded-baseline.json` between the two `analyse .` runs, so the comparison reported one extra finding even though the analyzer output was deterministic for a stable tree.
+**What happened:** The determinism smoke was first run in parallel with baseline generation. The baseline command created an expanded-baseline JSON file in the scratchpad between the two `analyse .` runs, so the comparison reported one extra finding even though the analyzer output was deterministic for a stable tree.
 
 **Evidence:** Determinism verification commands; rerunning `./bin/gruff-ts analyse . --format=json --fail-on=none --no-config` twice after baseline generation completed produced identical reports after ignoring `run.generatedAt`.
 

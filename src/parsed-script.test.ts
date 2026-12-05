@@ -3,12 +3,44 @@
 // script invariant that keeps the boundary from silently regressing into multiple parser calls.
 import assert from "node:assert/strict";
 import test from "node:test";
+import ts from "typescript";
 import { functionBlocks } from "./blocks.ts";
 import type { SourceFile } from "./discovery.ts";
 import { parsedScriptParseCount, parseScript } from "./parsed-script.ts";
 import { analyseSecurityFlow } from "./security-flow-rules.ts";
 import { maskNonCode } from "./source-text.ts";
 import { analyseFixture, analyseProject } from "./test-fixtures.ts";
+
+test("M36 arrow class fields follow the method tag switches independently", () => {
+  const source = `// File overview: button handlers.
+class Button {
+  /** Handles a click. */
+  click = (value: number) => value;
+  /** Handles a press. */
+  press(value: number) { return value; }
+}`;
+  const paramRule = "docs.missing-param-tag";
+  const returnRule = "docs.missing-return-tag";
+  // Keep the parameter and return switches independent when comparing arrow fields with ordinary methods.
+  const tags = (param: boolean, returns: boolean) => analyseFixture(source, { config: { rules: {
+    [paramRule]: { options: { everyCallable: param } }, [returnRule]: { options: { everyCallable: returns } },
+  } } }).findings.filter((row) => row.ruleId === paramRule || row.ruleId === returnRule);
+  const params = tags(true, false);
+  const returns = tags(false, true);
+  assert.deepEqual(params.map((row) => [row.ruleId, row.symbol]), [["docs.missing-param-tag", "click"], ["docs.missing-param-tag", "press"]]);
+  assert.deepEqual(returns.map((row) => [row.ruleId, row.symbol]), [["docs.missing-return-tag", "click"], ["docs.missing-return-tag", "press"]]);
+  assert.deepEqual(tags(false, false), []);
+});
+
+test("module extensions retain TypeScript grammar and their implied Node format", () => {
+  const esm = parseScript({ displayPath: "module.mts", isScript: true }, "export const count: number = 1;");
+  const common = parseScript({ displayPath: "common.cts", isScript: true }, "const count: number = 1; module.exports = count;");
+
+  assert.deepEqual(esm?.diagnostics, []);
+  assert.deepEqual(common?.diagnostics, []);
+  assert.equal(esm?.sourceFile.impliedNodeFormat, ts.ModuleKind.ESNext);
+  assert.equal(common?.sourceFile.impliedNodeFormat, ts.ModuleKind.CommonJS);
+});
 
 // Parses source using fileName as the script path and returns discovered function blocks for the fixture assertions.
 function discoveredBlocks(fileName: string, source: string) {
@@ -146,10 +178,10 @@ test("one analysed script parses exactly once per run", () => {
   assert.equal(parsedScriptParseCount() - beforeSymbolScope, 1);
 });
 
-// Fixture purpose: the one-parse-per-run assertion above is only as wide as the parse counter. The
-// security-flow scanner owns the pipeline's second parser entry point, and it used to call
-// createSourceFile directly, so an analysis-path caller that stopped threading the run's parse
-// would have re-parsed every script while the count still read one per file.
+// The one-parse-per-run assertion above only sees parses that go through the shared counter.
+//
+// The security-flow scanner is the pipeline's second parser entry point, so its fallback parse must be counted too.
+// Otherwise a caller that stopped passing the run's parse would re-parse every script while the count still read one per file.
 // Stable contract: every parser entry point in the pipeline increments the shared counter.
 test("the security-flow fallback parse is counted by the shared boundary", () => {
   const fileStub = { displayPath: "flow.ts", absolutePath: "/flow.ts", isScript: true } as SourceFile;

@@ -58,7 +58,7 @@
   },
   "scripts": {
     "check": "tsc --noEmit && npm test",
-    "test": "node --import tsx --test src/**/*.test.ts",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
     "start-dev": "tsx src/cli.ts dashboard"
   },
   "dependencies": {

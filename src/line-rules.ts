@@ -10,7 +10,7 @@ import { finding } from "./findings-helpers.ts";
 import { pushIdentifierQualityAt, pushShortVariableAt } from "./naming-pushers.ts";
 import { codeLineFlags, type ParsedScript } from "./parsed-script.ts";
 import { ruleDescriptors } from "./rules.ts";
-import { analyseReliabilityLine, analyseSwallowedCatches, analyseTypeSafetyLine, analyseUselessCatches } from "./safety-rules.ts";
+import { analyseReliabilityLine, analyseSwallowedCatches, analyseDoubleCasts, analyseTypeSafetyLine, analyseUselessCatches } from "./safety-rules.ts";
 import { analyseSecurityFlowLine } from "./security-flow-rules.ts";
 import { codeLineForMatching } from "./source-text.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
@@ -151,6 +151,9 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
     analyseLineRuleContext(context);
   });
 
+  if (ruleEnabled(config, "modernisation.double-cast")) {
+    analyseDoubleCasts(file, sourceLines, codeLines, syntax, findings);
+  }
   if (gates.shouldRunUselessCatch) {
     analyseUselessCatches(file, codeSource, findings);
   }

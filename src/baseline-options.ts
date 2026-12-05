@@ -3,8 +3,8 @@
 //
 // The matching rules live in `baseline-file.ts`; this module is the part a user's flags reach, so it owns which
 // action a run takes and what the report says about it.
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { applyBaseline, BaselineFileError, migrateBaseline, requireOverwritableDefaultPath, sensitiveCountOf, writeBaseline, type BaselineCollision } from "./baseline-file.ts";
 import { type DeclarationPositionResolver, declarationPositionFromSpans, type DeclarationSpan } from "./baseline-identity.ts";
 import { DEFAULT_BASELINE } from "./baseline.ts";
@@ -71,7 +71,7 @@ export function applyBaselineOptions(projectRoot: string, options: AnalysisOptio
   }
 
   try {
-    return applySelectedBaseline(projectRoot, selected, findings, declarationPosition);
+    return applySelectedBaseline(projectRoot, selected, findings, declarationPosition, coversWholeProject(projectRoot, options.paths));
   } catch (error) {
     // For example, passing `--baseline missing.json` or pointing at a corrupt or wrong-schema baseline file.
     // In diagnose mode, keep all findings visible and report the caller's path label in the fatal diagnostic.
@@ -122,11 +122,12 @@ function generateBaselineResult(projectRoot: string, options: AnalysisOptions, f
  * @param selected - baseline path to read and selection source to record
  * @param findings - current findings to match against reviewed counts
  * @param declarationPosition - resolves declaration positions for stable baseline identities
+ * @param wholeProject - false for a scan of part of the project, which then reports no reviewed row as resolved
  * @returns Visible findings, baseline metadata, and non-fatal diagnostics for any collisions.
  * @throws {BaselineFileError} - the selected baseline cannot be read or applied.
  */
-function applySelectedBaseline(projectRoot: string, selected: BaselineSelection, findings: Finding[], declarationPosition: DeclarationPositionResolver): BaselineApplication {
-  const application = applyBaseline(selected.path, findings, declarationPosition);
+function applySelectedBaseline(projectRoot: string, selected: BaselineSelection, findings: Finding[], declarationPosition: DeclarationPositionResolver, wholeProject: boolean): BaselineApplication {
+  const application = applyBaseline(selected.path, findings, declarationPosition, wholeProject);
   return {
     findings: application.findings,
     baseline: {
@@ -141,6 +142,38 @@ function applySelectedBaseline(projectRoot: string, selected: BaselineSelection,
     },
     diagnostics: application.collisions.map(collisionDiagnostic),
   };
+}
+
+/**
+ * Decides whether a scan of the requested paths reads the whole project, as gruff-py decides it.
+ * Only a whole-project scan may report a baseline's missing reviewed findings as resolved.
+ *
+ * @param projectRoot - Directory that relative paths are read against.
+ * @param paths - Requested scan targets. An empty list scans the whole project.
+ * @returns True when no path was given or any path resolves to the project root, such as `.` or `./`; false for a scan of part of the project.
+ */
+function coversWholeProject(projectRoot: string, paths: string[]): boolean {
+  if (paths.length === 0) {
+    return true;
+  }
+  const root = realPathOrNull(projectRoot);
+  // An unresolvable project root makes the scan count as partial, so no reviewed finding is reported as resolved.
+  return root !== null && paths.some((path) => realPathOrNull(resolve(projectRoot, path)) === root);
+}
+
+/**
+ * Resolves a path through symbolic links and dot segments, so `.`, `./` and a symbolic link to the project root share one real path.
+ *
+ * @param path - Absolute path to resolve.
+ * @returns The real path, or null when the path does not exist, which cannot name the project root.
+ */
+function realPathOrNull(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    // For example, `gruff-ts analyse src/missing.ts` names a path that does not exist, so it cannot be the project root.
+    return null;
+  }
 }
 
 /**
