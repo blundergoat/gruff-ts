@@ -12,6 +12,31 @@ import { countMatches } from "./text-scans.ts";
 // waste.swallowed-catch ships off by default; these tests switch it on so they still exercise its detector.
 const SWALLOWED_CATCH_ON = { config: { rules: { "waste.swallowed-catch": { enabled: true } } } };
 
+test("M36 exported overloads share the first signature's documentation", () => {
+  const report = analyseFixture(`// File overview: exported overload fixtures.
+
+/** Resolves numeric or named ports. */
+export function port(value: number): number;
+export function port(value: string): number;
+export function port(value: number | string) { return Number(value); }
+
+export function label(value: number): string;
+export function label(value: string): string;
+export function label(value: number | string) { return String(value); }
+export function separate() { return 1; }`);
+  const findings = report.findings.filter((row) => row.ruleId === "docs.missing-exported-function-doc");
+  assert.deepEqual(findings.map((row) => [row.symbol, row.line]), [["label", 8], ["separate", 11]]);
+});
+
+test("M36 directive comments leave the file overview open for real prose", () => {
+  const directives = '#!/usr/bin/env node\n/// <reference types="node" />\n/* eslint-disable\n   no-console */\n';
+  const code = "export const port = 42;\n";
+  const rule = "docs.missing-file-overview";
+  assert.equal(analyseFixture(directives + code).findings.filter((row) => row.ruleId === rule).length, 1);
+  assert.deepEqual(analyseFixture(directives + "/** Parse port numbers. */\n" + code).findings.filter((row) => row.ruleId === rule), []);
+  assert.deepEqual(analyseFixture("// Parse port numbers.\n// eslint-disable-next-line\n" + code).findings.filter((row) => row.ruleId === rule), []);
+});
+
 test("FP-#10 security.inner-html ignores empty-string DOM clearing", () => {
   // Fixture clears via "" and '', then assigns user input on line 4 - only the line-4 assignment
   // should fire because it's the actual injection sink.

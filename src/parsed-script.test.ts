@@ -11,6 +11,27 @@ import { analyseSecurityFlow } from "./security-flow-rules.ts";
 import { maskNonCode } from "./source-text.ts";
 import { analyseFixture, analyseProject } from "./test-fixtures.ts";
 
+test("M36 arrow class fields follow the method tag switches independently", () => {
+  const source = `// File overview: button handlers.
+class Button {
+  /** Handles a click. */
+  click = (value: number) => value;
+  /** Handles a press. */
+  press(value: number) { return value; }
+}`;
+  const paramRule = "docs.missing-param-tag";
+  const returnRule = "docs.missing-return-tag";
+  // Keep the parameter and return switches independent when comparing arrow fields with ordinary methods.
+  const tags = (param: boolean, returns: boolean) => analyseFixture(source, { config: { rules: {
+    [paramRule]: { options: { everyCallable: param } }, [returnRule]: { options: { everyCallable: returns } },
+  } } }).findings.filter((row) => row.ruleId === paramRule || row.ruleId === returnRule);
+  const params = tags(true, false);
+  const returns = tags(false, true);
+  assert.deepEqual(params.map((row) => [row.ruleId, row.symbol]), [["docs.missing-param-tag", "click"], ["docs.missing-param-tag", "press"]]);
+  assert.deepEqual(returns.map((row) => [row.ruleId, row.symbol]), [["docs.missing-return-tag", "click"], ["docs.missing-return-tag", "press"]]);
+  assert.deepEqual(tags(false, false), []);
+});
+
 test("module extensions retain TypeScript grammar and their implied Node format", () => {
   const esm = parseScript({ displayPath: "module.mts", isScript: true }, "export const count: number = 1;");
   const common = parseScript({ displayPath: "common.cts", isScript: true }, "const count: number = 1; module.exports = count;");

@@ -787,30 +787,9 @@ function isDocCommentSearchBoundary(trimmedLine: string): boolean {
  * @returns True when overview comment text is found at the first meaningful line after any shebang.
  */
 function hasFileOverviewComment(source: string): boolean {
-  const lines = source.split(/\r?\n/);
-  let index = firstMeaningfulLineIndex(lines);
-  if (index === undefined) {
-    return false;
-  }
-  if (lines[index]?.startsWith("#!")) {
-    index = firstMeaningfulLineIndex(lines, index + 1);
-  }
-  return index !== undefined && commentTextAtLine(lines, index) !== undefined;
-}
-
-/**
- * Finds the first non-blank line index at or after `start`.
- * Comments count as meaningful so file-overview detection can inspect the comment itself.
- *
- * @param lines - Source lines split on line breaks.
- * @param start - Zero-based starting index in `lines` (defaults to `0`).
- * @returns Index of the first non-blank line at or after `start`, or `undefined` when none remains.
- */
-function firstMeaningfulLineIndex(lines: string[], start = 0): number | undefined {
-  for (let index = start; index < lines.length; index += 1) {
-    if ((lines[index] ?? "").trim() !== "") {
-      return index;
-    }
-  }
-  return undefined;
+  let leading = source.trimStart().replace(/^#![^\r\n]*/, "").trimStart();
+  const directive = /^(?:\/\/\/[ \t]*<reference\b[^\r\n]*\/>[ \t]*(?=[\r\n]|$)|\/\/[ \t]*(?:eslint-(?:disable(?:-next-line|-line)?|enable)|tslint:(?:disable|enable)(?:-next-line|-line)?|biome-ignore)\b[^\r\n]*|\/\*\s*(?:eslint(?:-(?:disable(?:-next-line|-line)?|enable|env))?|tslint:(?:disable|enable)|biome-ignore)(?=[\s*]|$)[\s\S]*?\*\/)/;
+  let match;
+  while ((match = directive.exec(leading))) leading = leading.slice(match[0].length).trimStart();
+  return commentTextAtLine(leading.split(/\r?\n/), 0) !== undefined;
 }

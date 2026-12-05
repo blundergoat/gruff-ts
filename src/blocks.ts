@@ -10,7 +10,7 @@ import { makeFinding } from "./findings.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { lineOffset, parameterNames } from "./findings-helpers.ts";
 import { bandedFields, GROUP_PARAMETERS, LOWER_BAND_FUNCTION, LOWER_BAND_PARAMETER, SIMPLIFY_PATH, SPLIT_FUNCTION } from "./limit-band.ts";
-import { callableHasOwnThrow, callableMatchPoints, codeLineFlags, isCallableReturningValue, isPublicExportedClassMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript } from "./parsed-script.ts";
+import { callableHasOwnThrow, callableMatchPoints, codeLineFlags, isCallableReturningValue, isOverloadContinuation, isPublicExportedClassMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript } from "./parsed-script.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
 
 // Describe one callable that block rules can locate in a developer's scan report.
@@ -97,7 +97,7 @@ export interface BlockFindingArgs {
   ruleId: string;
   message: string;
   file: SourceFile;
-  block: FunctionBlock;
+  block: Pick<FunctionBlock, "startLine" | "lineCount" | "name">;
   severity: Severity;
   pillar: Pillar;
 }
@@ -284,6 +284,7 @@ function pushMissingFunctionDocFinding(context: BlockRuleContext): void {
     return;
   }
   const isExportedApi = context.block.isExported || isEveryCallablePublicMethod(context);
+  if (isExportedApi && isOverloadContinuation(context.block.callableNode)) return;
   const ruleId = isExportedApi ? "docs.missing-exported-function-doc" : "docs.missing-internal-function-doc";
   const severity = isExportedApi ? "warning" : "advisory";
   context.findings.push(blockFinding({ ruleId, message: missingFunctionDocMessage(context.block, isExportedApi ? "Exported" : "Internal"), file: context.file, block: context.block, severity, pillar: "documentation" }));

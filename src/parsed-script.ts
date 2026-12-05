@@ -35,11 +35,45 @@ export interface ParsedScript {
  */
 interface ParsedSyntaxIndex {
   callablePoints: CallableMatchPoint[];
+  decoratedPrivateModifiers: Set<number>;
   // Callables only the size and complexity rules measure; every other block rule reads `callablePoints` alone.
   measuredOnlyPoints: CallableMatchPoint[];
 }
 
 const parsedSyntaxIndexes = new WeakMap<ParsedScript, ParsedSyntaxIndex>();
+
+/**
+ * Locates decorated methods by their private modifier so an identically named sibling cannot inherit the exemption.
+ * @param parsed - shared syntax tree for the file containing decorator syntax
+ * @returns Source offsets of private modifiers on methods carrying a decorator.
+ */
+export function decoratedPrivateModifiers(parsed: ParsedScript): Set<number> {
+  return parsedSyntaxIndex(parsed).decoratedPrivateModifiers;
+}
+const overloadGroups = new WeakMap<TsNode, Set<TsNode>>();
+
+/**
+ * Groups consecutive function declarations once per module so only the first overload owns the documentation finding.
+ * @param node - callable whose preceding declaration may be a signature for the same function
+ * @returns True for later signatures and the implementation in a contiguous overload group.
+ */
+export function isOverloadContinuation(node: TsNode | undefined): boolean {
+  if (!node || !typescriptSyntax.isFunctionDeclaration(node)) return false;
+  const parent = node.parent;
+  if (!typescriptSyntax.isSourceFile(parent) && !typescriptSyntax.isModuleBlock(parent)) return false;
+  let continuations = overloadGroups.get(parent);
+  if (!continuations) {
+    continuations = new Set();
+    let previousName: string | undefined;
+    for (const statement of parent.statements) {
+      const declaration = typescriptSyntax.isFunctionDeclaration(statement) ? statement : undefined;
+      if (previousName && declaration?.name?.text === previousName) continuations.add(statement);
+      previousName = declaration && !declaration.body ? declaration.name?.text : undefined;
+    }
+    overloadGroups.set(parent, continuations);
+  }
+  return continuations.has(node);
+}
 
 // `createSourceFile` recovers from syntax errors and records them on an internal field; this
 // narrow extension types that field without widening the public TypeScript surface.
@@ -271,6 +305,7 @@ function parsedSyntaxIndex(parsed: ParsedScript): ParsedSyntaxIndex {
     return cachedIndex;
   }
   const callablePointsByLine = new Map<number, CallableMatchPoint>();
+  const decoratedPrivateModifiers = new Set<number>();
   const measuredOnlyPoints: CallableMatchPoint[] = [];
   /**
    * Visits a syntax node and its descendants to populate the shared callable map and list of measured-only points.
@@ -279,6 +314,9 @@ function parsedSyntaxIndex(parsed: ParsedScript): ParsedSyntaxIndex {
    * @returns Nothing. Records any matching declaration and measured-only points in the enclosing collections.
    */
   const visitSyntaxNode = (node: TsNode): void => {
+    if (node.kind === typescriptSyntax.SyntaxKind.PrivateKeyword && typescriptSyntax.isMethodDeclaration(node.parent) && typescriptSyntax.getDecorators(node.parent)?.length) {
+      decoratedPrivateModifiers.add(node.getStart(parsed.sourceFile));
+    }
     recordCallablePoint(callablePointsByLine, matchPointFor(parsed.sourceFile, node));
     const measuredOnlyPoint = measuredOnlyPointFor(parsed.sourceFile, node);
     if (measuredOnlyPoint) {
@@ -288,6 +326,7 @@ function parsedSyntaxIndex(parsed: ParsedScript): ParsedSyntaxIndex {
   };
   parsed.sourceFile.forEachChild(visitSyntaxNode);
   const syntaxIndex: ParsedSyntaxIndex = {
+    decoratedPrivateModifiers,
     callablePoints: [...callablePointsByLine.values()].sort((left, right) => left.lineIndex - right.lineIndex),
     measuredOnlyPoints,
   };
@@ -972,7 +1011,7 @@ function documentedPrivateCallable(sourceFile: TsSourceFile, node: TsNode, later
 
 /**
  * Lists class and object-literal methods with identifier or private-identifier names and callable JSDoc for everyCallable tag checks.
- * Includes static and private methods; excludes constructors, accessors, arrow-valued properties, and computed or literal names.
+ * Includes static and private methods and arrow-valued class fields. Computed and literal names are excluded.
  * Bare method names use the declaration ordinal to distinguish same-named methods in one file.
  *
  * @param parsed - shared syntax tree searched for qualifying methods
@@ -1007,6 +1046,10 @@ export function isPublicExportedClassMethod(callableNode: TsNode): boolean {
  * @returns Documentation record for the method, or undefined for other nodes, computed or literal names, or missing usable comments.
  */
 function documentedMethod(sourceFile: TsSourceFile, node: TsNode): DocumentedExportFunction | undefined {
+  if (typescriptSyntax.isPropertyDeclaration(node) && node.initializer && typescriptSyntax.isArrowFunction(node.initializer)) {
+    return typescriptSyntax.isIdentifier(node.name) || typescriptSyntax.isPrivateIdentifier(node.name)
+      ? documentedCallable(sourceFile, node, node.name.text, node.initializer) : undefined;
+  }
   if (!typescriptSyntax.isMethodDeclaration(node) || (!typescriptSyntax.isIdentifier(node.name) && !typescriptSyntax.isPrivateIdentifier(node.name))) {
     return undefined;
   }

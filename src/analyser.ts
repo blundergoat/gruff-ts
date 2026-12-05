@@ -29,7 +29,7 @@ import { analyseDocRules, analyseFileOverviewDoc, analyseInterfaceDocs } from ".
 import { analyseLineRules } from "./line-rules.ts";
 import { analyseSecurityFlow } from "./security-flow-rules.ts";
 import { pushIdentifierQualityAt, pushShortVariableAt } from "./naming-pushers.ts";
-import { analyseTestBlock } from "./test-block-rules.ts";
+import { analyseTestBlock, analyseVitestRegistrations } from "./test-block-rules.ts";
 import { analyseDuplicateTestGroups } from "./duplicate-test-group-rules.ts";
 import { analyseGithubActionsRules } from "./github-actions-rules.ts";
 import { analyseProjectConfigRules } from "./project-config-rules.ts";
@@ -810,7 +810,8 @@ function hasImportSyntaxCandidate(source: string): boolean {
 function analyseSource(file: SourceFile, source: string, config: Config, isWithinDeepScanBudget: boolean, parsed?: ParsedScript): Finding[] {
   const findings: Finding[] = [];
   // Size and documentation rules share one comment scan so code-only line counts do not add a second pass.
-  const comments = file.isScript && (ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
+  const needsDocLinks = ruleEnabled(config, "waste.unused-import") && (source.includes("{@link") || source.includes("@see"));
+  const comments = file.isScript && (needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
   analyseTextRules(file, source, comments, config, findings, parsed);
   if (file.isScript && isWithinDeepScanBudget) {
     analyseTypeScriptRules(file, source, comments, config, findings, parsed);
@@ -1214,6 +1215,9 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   const blocks = isAnyRuleEnabled(config, BLOCK_DEPENDENT_RULE_IDS) ? functionBlocks(source, codeSource, parsed) : [];
   runRulePass(config, "docs.missing-file-overview", () => analyseFileOverviewDoc(file, source, findings, parsed));
   analyseBlocks(file, source, codeSource, blocks, config, findings);
+  if (parsed && source.includes("vitest") && isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"])) {
+    analyseVitestRegistrations(file, parsed.sourceFile, codeSource, findings);
+  }
   runRulePass(config, "test-quality.duplicate-test-body", () => {
     if (parsed) {
       analyseDuplicateTestGroups(file, parsed, findings);
@@ -1227,7 +1231,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
       }
     }
   });
-  runRulePass(config, "waste.unused-import", () => analyseUnusedImports(file, codeSource, source, findings, parsed));
+  runRulePass(config, "waste.unused-import", () => analyseUnusedImports(file, codeSource, source, findings, parsed, comments));
   runRuleGroupPass(config, LINE_RULE_IDS, () => analyseLineRules(file, source, codeSource, config, findings, parsed));
   runRuleGroupPass(config, SECURITY_FLOW_RULE_IDS, () => analyseSecurityFlow(file, source, findings, parsed?.sourceFile));
   runRulePass(config, "waste.unreachable-code", () => analyseUnreachable(file, codeSource, findings));
@@ -1243,7 +1247,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   runRulePass(config, "docs.missing-interface-doc", () => analyseInterfaceDocs(file, source, codeSource, findings));
   runRuleGroupPass(config, COMMENT_QUALITY_RULE_IDS, () => analyseCommentQualityRules({ file, source, codeSource, blocks, comments, config, findings }));
   runRuleGroupPass(config, CLASS_RULE_IDS, () => analyseClassRules(file, source, codeSource, config, findings, parsed));
-  runRulePass(config, "dead-code.unused-private-method", () => analyseDeadCode(file, codeSource, findings));
+  runRulePass(config, "dead-code.unused-private-method", () => analyseDeadCode(file, codeSource, findings, parsed));
 }
 
 /**

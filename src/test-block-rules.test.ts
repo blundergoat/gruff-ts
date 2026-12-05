@@ -10,6 +10,36 @@ import { analyseTestBlock } from "./test-block-rules.ts";
 import { analyseFixture } from "./test-fixtures.ts";
 import type { Finding } from "./types.ts";
 
+test("M36 loops in Vitest extensions and parameterized tests retain their registration lines", () => {
+  const report = analyseFixture(`import { test, expect, bench } from "vitest";
+const withRows = test.extend({});
+withRows("rows", () => { for (const row of rows) expect(row.id).toBe(1); });
+test.for(rows)("row", () => { for (const row of rows) expect(row.id).toBe(1); });
+bench("speed", () => { for (const row of rows) expect(row.id).toBe(1); });
+other.for(rows)("other", () => { for (const row of rows) expect(row.id).toBe(1); });
+describe("local fixture", () => {
+  const nested = withRows.extend({});
+  nested("inner", () => { for (const row of rows) expect(row.id).toBe(1); });
+});
+nested("outside", () => { for (const row of rows) expect(row.id).toBe(1); });
+`, { fileName: "rows.test.ts" });
+  assert.deepEqual(report.findings.filter((row) => row.ruleId === "test-quality.loop-in-test").map((row) => row.line), [3, 4, 9]);
+});
+
+test("M36 trivial assertions follow the Vitest expect binding", () => {
+  const report = analyseFixture(`import { it, expect as check } from "vitest";
+import { verify } from "./other";
+it("same", () => { check(total).toBe(total); });
+it("different", () => { check(total).toBe(limit); });
+it("member", () => { other.check(total).toBe(total); });
+it("foreign", () => { verify(total).toBe(total); });
+it("shadow", (check) => { check(total).toBe(total); });
+it("both", () => { expect(total).toBe(total); check(total).toBe(total); });
+it("separate evaluations", () => { check(Math.random()).toBe(Math.random()); });
+`, { fileName: "sum.test.ts" });
+  assert.deepEqual(report.findings.filter((row) => row.ruleId === "test-quality.trivial-assertion").map((row) => row.line), [3, 8]);
+});
+
 const SOURCE_FILE: SourceFile = {
   absolutePath: "/tmp/test-block-rules.test.ts",
   displayPath: "src/test-block-rules.test.ts",

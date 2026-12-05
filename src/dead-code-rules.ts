@@ -2,9 +2,10 @@
 // named imports. Invoked from the analyseTypeScriptRules orchestrator alongside the line-rules
 // pass; they share the same `codeSource` mask and emit findings on a stable per-file order.
 import { type SourceFile } from "./discovery.ts";
+import { commentRecords, type CommentRecord } from "./comment-scanner.ts";
 import { makeFinding } from "./findings.ts";
 import { escapeRegex, finding } from "./findings-helpers.ts";
-import { namedImportBindings, type ParsedScript } from "./parsed-script.ts";
+import { decoratedPrivateModifiers, namedImportBindings, type ParsedScript } from "./parsed-script.ts";
 import { byteLine, countMatches } from "./text-scans.ts";
 import type { Finding } from "./types.ts";
 
@@ -16,13 +17,15 @@ import type { Finding } from "./types.ts";
  * @param file - supplies the display path for each finding
  * @param source - masked source used to count call-shaped matches and references
  * @param findings - accumulator that receives the low-confidence advisories
+ * @param parsed - shared parse used to identify framework-decorated methods
  * @returns Nothing. Appends an advisory finding for each private method that appears unused.
  */
-export function analyseDeadCode(file: SourceFile, source: string, findings: Finding[]): void {
+export function analyseDeadCode(file: SourceFile, source: string, findings: Finding[], parsed?: ParsedScript): void {
+  const decorated = parsed && source.includes("@") && source.includes("private") ? decoratedPrivateModifiers(parsed) : undefined;
   for (const match of source.matchAll(/\bprivate\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
     const name = match[1] ?? "";
     // A `private constructor()` is invoked through `new`, never by name, so it would always look unused; it is never reported.
-    if (name === "constructor") {
+    if (name === "constructor" || decorated?.has(match.index)) {
       continue;
     }
     const escaped = escapeRegex(name);
@@ -188,12 +191,14 @@ function isTerminatingStatement(trimmedLine: string): boolean {
  * @param rawSource - unmasked source inspected for template-literal `${...}` interpolations
  * @param findings - accumulator that receives `waste.unused-import` findings
  * @param parsed - optional shared TypeScript AST that resolves inline `type` modifiers, aliases, and multiline lists
+ * @param comments - optional precomputed comments from the same source snapshot
  * @returns Nothing. Writes `waste.unused-import` findings to `findings` in stable order.
  */
-export function analyseUnusedImports(file: SourceFile, source: string, rawSource: string, findings: Finding[], parsed?: ParsedScript): void {
+export function analyseUnusedImports(file: SourceFile, source: string, rawSource: string, findings: Finding[], parsed?: ParsedScript, comments?: CommentRecord[]): void {
+  const linked = jsDocLinkTargets(rawSource, comments);
   if (parsed) {
     for (const binding of namedImportBindings(parsed)) {
-      if (isUnusedImportBinding(source, rawSource, binding.name)) {
+      if (!linked.has(binding.name) && isUnusedImportBinding(source, rawSource, binding.name)) {
         findings.push(unusedImportFinding(file, binding.name, binding.line));
       }
     }
@@ -202,12 +207,31 @@ export function analyseUnusedImports(file: SourceFile, source: string, rawSource
   for (const statement of namedImportStatements(source)) {
     for (const specifier of namedImportSpecifiers(statement.source)) {
       const name = localImportName(specifier);
-      if (!name || !isUnusedImportBinding(source, rawSource, name)) {
+      if (!name || linked.has(name) || !isUnusedImportBinding(source, rawSource, name)) {
         continue;
       }
       findings.push(unusedImportFinding(file, name, statement.line));
     }
   }
+}
+
+/**
+ * Reads only the root of a JSDoc link target. Labels, prose and strings cannot keep a dead import alive.
+ * @param source - original text retaining JSDoc delimiters and line breaks
+ * @param comments - comment spans already collected by the analyser when available
+ * @returns Local names targeted by inline links or see tags.
+ */
+function jsDocLinkTargets(source: string, comments?: CommentRecord[]): Set<string> {
+  const names = new Set<string>();
+  if (!source.includes("{@link") && !source.includes("@see")) return names;
+  for (const record of comments ?? commentRecords(source)) {
+    if (record.kind !== "block" || !source.startsWith("/**", record.startIndex)) continue;
+    const body = source.slice(record.startIndex + 3, record.endIndex - 1);
+    for (const match of body.matchAll(/(?:\{@link\s+|^\s*\*?\s*@see\s+)([\w$]+)(?=[.#|}\s]|$)/gm)) {
+      names.add(match[1]!);
+    }
+  }
+  return names;
 }
 
 // One complete named-import declaration, including multiline `{ ... }` bodies, plus the anchor

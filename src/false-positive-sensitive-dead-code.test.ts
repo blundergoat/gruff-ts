@@ -6,6 +6,29 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { analyseFixture } from "./test-fixtures.ts";
 
+test("M36 only JSDoc link targets keep a named import in use", () => {
+  const report = analyseFixture(`import type { Policy as Retry, See, Plain, Prefix, Label, Text } from "./retry";
+/** Use {@link Retry.attempts | Label} or {@link PrefixLong}.
+ * @see See
+ * Plain is also mentioned here.
+ */
+export const hint = "{@link Text}";`);
+  const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import").map((row) => row.symbol).sort();
+  assert.deepEqual(unused, ["Label", "Plain", "Prefix", "Text"]);
+});
+
+test("M36 decorators protect only their own private methods", () => {
+  const report = analyseFixture(`class Width {
+  @listen(
+    "resize"
+  )
+  private resize() {}
+  private unused() {}
+}`);
+  const unused = report.findings.filter((row) => row.ruleId === "dead-code.unused-private-method");
+  assert.deepEqual(unused.map((row) => row.symbol), ["unused"]);
+});
+
 test("a private constructor is excluded while an unused private method is reported", () => {
   // Purpose: a `private constructor()` is never called by name, so it stays quiet while its unused sibling still reports.
   const report = analyseFixture("class Registry {\n  private constructor() {}\n  private unused(): number { return 42; }\n}\n");

@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- Exported overloads share the first signature’s documentation. On 536 Zod files, `docs.missing-exported-function-doc` fell from 557 to 519 findings. JSDoc links now keep imports in use, and decorators keep private methods out of the unused-method check. Both rules stayed at zero on Zod.
+- Arrow-function class fields follow the method tag settings. Zod stayed at 376 `docs.missing-param-tag`, 392 `docs.missing-return-tag` and one `docs.stale-param-tag` finding. Reference and lint directives no longer satisfy `docs.missing-file-overview`, which stayed at 400.
+- Vitest fixture extensions and `test.for` registrations now receive loop checks, and aliased `expect` calls receive self-comparison checks. Zod stayed at 24 `test-quality.loop-in-test` and seven `test-quality.trivial-assertion` findings.
 - Script source containing a NUL byte exits 2 with a `read-error` diagnostic naming the file. Invalid UTF-8 without a NUL still produces a skip note.
 - `Analysed files` and `analysedFiles` in JSON, summary and hook output no longer count non-text files, files with a NUL byte, or files that could not be read. The text report lists non-text files under `Skipped files`.
 - Fewer wrong findings: `dead-code.unused-private-method` skips private constructors, `docs.missing-file-overview` accepts an overview after a directive such as `"use strict"`, `docs.missing-error-behavior-doc` ignores throws inside nested functions, and `docs.suppression-without-rationale` accepts a reason of three or more words after `--`.
