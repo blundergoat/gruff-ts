@@ -10,7 +10,7 @@ import { analyseTestBlock } from "./test-block-rules.ts";
 import { analyseFixture } from "./test-fixtures.ts";
 import type { Finding } from "./types.ts";
 
-test("M36 loops in Vitest extensions and parameterized tests retain their registration lines", () => {
+test("loops in Vitest extensions and parameterized tests retain their registration lines", () => {
   const report = analyseFixture(`import { test, expect, bench } from "vitest";
 const withRows = test.extend({});
 withRows("rows", () => { for (const row of rows) expect(row.id).toBe(1); });
@@ -39,7 +39,7 @@ test("fixture registrations can use a later declaration and an aliased assertion
   assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.loop-in-test").map(row => row.line), [3]);
 });
 
-test("M36 trivial assertions follow the Vitest expect binding", () => {
+test("trivial assertions follow the Vitest expect binding", () => {
   const report = analyseFixture(`import { it, expect as check } from "vitest";
 import { verify } from "./other";
 it("same", () => { check(total).toBe(total); });
@@ -444,11 +444,11 @@ function ruleIds(findings: Finding[]): string[] {
   return findings.map((finding) => finding.ruleId);
 }
 
-// M22 brief shape (`test-quality.loop-in-test`, 18 of 18 on the reporting repository): a prettier-wrapped per-case message and a message built from a
+// Regression (`test-quality.loop-in-test`, 18 of 18 on the reporting repository): a prettier-wrapped per-case message and a message built from a
 //
 // loop-derived local both identify the failing row.
 // A looped assertion with no message, and one whose message names no loop binding, still fire: the rule's contract is an identifiable row.
-test("M22 loop-in-test reads wrapped and derived-local per-case messages", () => {
+test("loop-in-test reads wrapped and derived-local per-case messages", () => {
   const report = analyseFixture([
     "/** Overview: repro for loop-in-test line-wrapping blindness. */",
     "import assert from \"node:assert/strict\";",
@@ -494,7 +494,7 @@ test("M22 loop-in-test reads wrapped and derived-local per-case messages", () =>
 });
 
 // Each case distinguishes a supported label or guard from the nearest unsafe mutation.
-const M15_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; rule: string; reports: boolean }> = [
+const TEST_BLOCK_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; rule: string; reports: boolean }> = [
   { name: "bare case message", body: "for (const item of items) { assert.ok(valid(item), item); }", rule: "loop-in-test", reports: false },
   { name: "concatenated case message", body: "for (const item of items) { assert.ok(valid(item), 'case: ' + item); }", rule: "loop-in-test", reports: false },
   { name: "call-built case message", body: "for (const item of items) { assert.ok(valid(item), describeCase(item)); }", rule: "loop-in-test", reports: false },
@@ -508,9 +508,9 @@ const M15_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; rule: str
 ];
 
 // Full analysis covers masking and shared-node ownership as well as each detector predicate.
-for (const { name, body, rule, reports } of M15_STRUCTURE_CASES) {
-  test(`M15 structure: ${name}`, () => {
-    const report = analyseFixture(`import assert from "node:assert/strict";\nimport { it } from "node:test";\nit("${name}", async (t) => { ${body} });`, { fileName: "m15-structure.test.ts" });
+for (const { name, body, rule, reports } of TEST_BLOCK_STRUCTURE_CASES) {
+  test(`test block structure: ${name}`, () => {
+    const report = analyseFixture(`import assert from "node:assert/strict";\nimport { it } from "node:test";\nit("${name}", async (t) => { ${body} });`, { fileName: "test-block-structure.test.ts" });
     const actual = report.findings.some((finding) => finding.ruleId === `test-quality.${rule}`);
     assert.equal(actual, reports, name);
   });

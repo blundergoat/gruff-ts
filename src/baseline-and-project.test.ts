@@ -717,7 +717,7 @@ function branchLightly(input: string): string {
   return "c";
 }
 `;
-  // aws-access-key ships off by default since precision-floor M02, so the baseline switches it on before the config turns it off.
+  // aws-access-key ships off by default after calibration, so the baseline switches it on before the config turns it off.
   assert.equal(analyseFixture(source, withDefaultOffRulesOn({ fileName: ".env.ts" })).findings.some((finding) => finding.ruleId === "sensitive-data.aws-access-key"), true);
   const report = analyseFixture(source, {
     fileName: ".env.ts",

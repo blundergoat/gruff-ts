@@ -59,7 +59,7 @@ export interface AnalyseFixtureOptions extends AnalyseProjectOptions {
   fileName?: string;
 }
 
-// Rules precision-floor M02 turned off by default whose detectors the native suites still exercise.
+// Opt-in rules exercised by the native suites.
 export const M02_DEFAULT_OFF_RULE_IDS = [
   "security.inner-html",
   "security.path-traversal-candidate",

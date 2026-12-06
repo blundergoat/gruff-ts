@@ -3,12 +3,15 @@
 // Use `analyse --diff staged` to review the next commit, or `--changed-ranges` for specific lines.
 // A full scan supplies context for findings that span functions, files, or imports.
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { cwd } from "node:process";
 import { functionBlocks } from "./blocks.ts";
 import type { SourceFile } from "./discovery.ts";
 import type { ParsedScript } from "./parsed-script.ts";
 import { maskNonCode } from "./source-text.ts";
 import type { AnalysisOptions, ChangedScopeMode, Finding, RunDiagnostic } from "./types.ts";
+
+const syntax = createRequire(import.meta.url)("typescript") as typeof import("typescript");
 
 /**
  * Signals that Gruff could not read the lines the user asked to review.
@@ -50,6 +53,7 @@ interface DeclarationRegion {
   name: string;
   start: number;
   end: number;
+  typeDeclaration?: boolean;
 }
 
 // Mutable state for the current file while walking a unified diff line by line.
@@ -287,15 +291,16 @@ function enclosingDeclaration(
     declarationsByFile.set(finding.filePath, declarations);
   }
   const line = finding.line ?? 1;
-  const named = finding.symbol
-    ? declarations.filter((region) => region.name === finding.symbol && line >= region.start && line <= region.end)
-    : [];
-  const candidates = named.length > 0 ? named : declarations.filter((region) => line >= region.start && line <= region.end);
+  // Over-budget files have no member tree. Only a finding anchored on the type header can safely claim its full body.
+  const enclosing = declarations.filter(region => line >= region.start && line <= region.end
+    && (source.parsed || !region.typeDeclaration || line === region.start));
+  const named = enclosing.filter(region => region.name === finding.symbol && (!region.typeDeclaration || line === region.start));
+  const candidates = named.length > 0 ? named : enclosing;
   return candidates.sort((left, right) => (left.end - left.start) - (right.end - right.start))[0];
 }
 
 /**
- * Collects function, class, and interface spans in source for symbol scoping.
+ * Collects callable, type and member declarations for symbol scoping.
  * Without the optional shared parse, function spans come from the text-based block scan instead of syntax nodes.
  *
  * @param source - Full file text to scan for function, class, and interface declarations.
@@ -311,7 +316,36 @@ function declarationRegions(source: string, parsed?: ParsedScript): DeclarationR
       end: block.startLine + block.lineCount - 1,
     })),
     ...classLikeRegions(codeSource),
+    ...memberRegions(parsed),
   ];
+}
+
+/**
+ * Read field initializers and complete interface signatures from the tree shared with analysis.
+ * @param parsed - syntax for this file when it was within the structural scan budget
+ * @returns one inclusive line range for each class field and interface member
+ */
+function memberRegions(parsed?: ParsedScript): DeclarationRegion[] {
+  const regions: DeclarationRegion[] = [];
+  if (!parsed) return regions;
+  const file = parsed.sourceFile;
+  /**
+   * Record the full member span, including unnamed index and call signatures.
+   * @param node - current node in the shared syntax tree
+   * @returns Nothing. Adds member ranges encountered below this node.
+   */
+  function visit(node: import("typescript").Node): void {
+    if (syntax.isPropertyDeclaration(node) || (node.parent && syntax.isInterfaceDeclaration(node.parent) && syntax.isTypeElement(node))) {
+      regions.push({
+        name: node.name?.getText(file) ?? "",
+        start: file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1,
+        end: file.getLineAndCharacterOfPosition(node.getEnd() - 1).line + 1,
+      });
+    }
+    node.forEachChild(visit);
+  }
+  file.forEachChild(visit);
+  return regions;
 }
 
 /**
@@ -328,7 +362,7 @@ function classLikeRegions(codeSource: string): DeclarationRegion[] {
     if (!match?.[1]) {
       return;
     }
-    regions.push({ name: match[1], start: index + 1, end: bracedRegionEnd(lines, index) });
+    regions.push({ name: match[1], start: index + 1, end: bracedRegionEnd(lines, index), typeDeclaration: true });
   });
   return regions;
 }

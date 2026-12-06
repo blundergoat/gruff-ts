@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { analyseFixture } from "./test-fixtures.ts";
 
-test("M36 only JSDoc link targets keep a named import in use", () => {
+test("only JSDoc link targets keep a named import in use", () => {
   const report = analyseFixture(`import type { Policy as Retry, See, Café, Caf, Δ, CodeTarget, PlainTarget, Plain, Prefix, Label, Text } from "./retry";
 /** Use {@link Retry.attempts | Label}, {@link Café} or {@link PrefixLong}.
  * {@linkcode CodeTarget} and {@linkplain PlainTarget}
@@ -19,7 +19,7 @@ export const hint = "{@link Text}";`);
   assert.deepEqual(unused, ["Caf", "Label", "Plain", "Prefix", "Text"]);
 });
 
-test("M36 decorators protect only their own private methods", () => {
+test("decorators protect only their own private methods", () => {
   const report = analyseFixture(`class Width {
   @listen(
     "resize"

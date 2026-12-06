@@ -491,7 +491,7 @@ function safe(req: any, res: any): void {
   void docs;
 }
 `;
-  // Open-redirect ships off by default (ADR-021) and path-traversal since precision-floor M02: a default run stays silent
+  // Open-redirect ships off by default (ADR-021) and path-traversal after calibration: a default run stays silent
   // on open-redirect, and a project that enables them gets both.
   const defaultReport = analyseFixture(source);
   assert.equal(defaultReport.findings.some((finding) => finding.ruleId === "security.open-redirect-candidate"), false);
@@ -648,10 +648,10 @@ export class PaymentController {
   assert.equal(exitFor(report, "error"), 1);
 });
 
-// M22 hunt shape (axios `http2.smoke.test.cjs`): `rejectUnauthorized: false` as the expected value of a deep-equality
+// Axios regression (`http2.smoke.test.cjs`): `rejectUnauthorized: false` as the expected value of a deep-equality
 // assertion configures nothing. The same test file's real `http2Options` setting, a real agent, and the environment
 // switch all still report at error.
-test("M22 disabled-tls-verification skips expected values in deep-equality assertions only", () => {
+test("disabled-tls-verification skips expected values in deep-equality assertions only", () => {
   // A test file would skip every security rule, so the smoke source sits at a production path (http2-smoke.cjs).
   const report = analyseFixture([
     "const { expect } = require(\"chai\");",
@@ -737,7 +737,7 @@ export function readLabelled(): void {
 });
 
 test("security.inner-html skips fixed literals and security.javascript-url skips comparison operands", () => {
-  // Precision-floor M05: lines 2-6 assign fixed text, including a multi-line static template; line 9's `+=` adds markup;
+  // Lines 2-6 assign fixed text, including a multi-line static template; line 9's `+=` adds markup;
   // line 12 only compares.
   const report = analyseFixture(`function render(target: HTMLElement, message: string, href: string): boolean {
   target.innerHTML = 'Loading, please wait';

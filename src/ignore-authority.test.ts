@@ -1,6 +1,6 @@
 // Config `paths.ignore` is authoritative in every invocation shape (explicit file operand and
 // diff/changed-region run), and `check-ignore` shares the same engine. Regression coverage for
-// ADR-007 / M27: before this, an explicitly supplied config-ignored file was analysed and flagged.
+// ADR-007: previously, an explicitly supplied config-ignored file was analysed and flagged.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -240,7 +240,7 @@ test("an ancestor gitignore disables fallback only for its subtree", () => {
   assert.equal(findingPaths.has("packages/other/node_modules/hidden.ts"), false);
 });
 
-// FAMILY-CONTRACT.md section 7 (precision-floor M04): copied, built and minified code is skipped at any depth and in any
+// FAMILY-CONTRACT.md section 7: copied, built and minified code is skipped at any depth and in any
 // ASCII case even under a governing .gitignore, and every skip is listed with its family reason.
 test("third-party, build-output and minified classes skip whatever the .gitignore says and are listed", () => {
   const report = analyseProject({

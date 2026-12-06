@@ -234,7 +234,7 @@ const VCS_DIRECTORIES = [".git", ".hg", ".svn"] as const;
 const FALLBACK_DIRECTORIES = [".fleet", ".idea", ".vscode", "build", "coverage", "node_modules"] as const;
 
 // Third-party copy directories plus `dist`, skipped at any depth under ASCII case folding even when a `.gitignore` governs the directory.
-// `build` and `coverage` stay fallback-only (FAMILY-CONTRACT.md section 7, amended by precision-floor M04).
+// `build` and `coverage` stay fallback-only (FAMILY-CONTRACT.md section 7).
 const THIRD_PARTY_DIRECTORIES: readonly string[] = ["bower_components", "dist", "third-party", "third_party", "vendor", "vendors"];
 
 /** Pattern recorded for a minified file such as `jquery.min.js`, which section 7 skips as generated. */

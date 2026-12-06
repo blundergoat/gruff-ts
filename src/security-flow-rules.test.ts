@@ -349,7 +349,7 @@ test("does not treat callback-only taint references as sink arguments", () => {
   assert.equal(findings.length, 0);
 });
 
-// M22 hunt shape (axios `http.test.js`): a server started with a request callback is not request data, so a later
+// Axios regression (`http.test.js`): a server started with a request callback is not request data, so a later
 // call to that server's own loopback address is not an SSRF sink fed by external input.
 test("does not taint a local with a request token read only inside a callback argument", () => {
   const findings = analyseSecurityFixture([
@@ -367,7 +367,7 @@ test("does not taint a local with a request token read only inside a callback ar
   assert.deepEqual(findings, []);
 });
 
-// M22 hunt shape, Promise-executor variant: the executor and the request handler inside it both run in their own
+// Promise-executor variant: the executor and the request handler inside it both run in their own
 // scopes, so the awaited promise's value is not tainted by the `req` they read.
 test("does not taint a local with a request token read only inside a Promise executor", () => {
   const findings = analyseSecurityFixture([
@@ -407,7 +407,7 @@ test("still taints a local whose own expression reads external input beside a ca
   );
 });
 
-// M22 code review shape: only a handler's reads of the `req`, `request` or `ctx` it declares itself are set aside. A
+// Only a handler's reads of the `req`, `request` or `ctx` it declares itself are set aside. A
 // callback that names its parameter `request` or `ctx` but reads the enclosing `req`, and a function run where it is
 // written, as an immediately invoked arrow, a rebinding call or an array callback, return the enclosing request's data
 // into the value, so the sink it reaches must still report.

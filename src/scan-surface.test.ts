@@ -56,7 +56,7 @@ test("one ignored input plus one analysed input notes only the ignored input", (
 });
 
 // A target outside the launch directory anchors the project root to that target, so its findings stay project-relative.
-// Before M34 the launch directory stayed the root and this finding carried an absolute path, which the
+// Previously the launch directory stayed the root and this finding carried an absolute path, which the
 // `gruff.analysis.v3` contract rejects, so the report could not serialise at all.
 //
 // Side effects: creates two temporary directories, writes a source file into one, changes the process working directory

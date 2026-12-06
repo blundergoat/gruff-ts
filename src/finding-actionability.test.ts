@@ -493,7 +493,7 @@ test("fixture-purpose-missing still fires on undocumented and trivially commente
   assert.equal(trivialFindings.length, 1);
 });
 
-// Fixture for the missing-doc message built from the signature (M13-T29, operator decision D3).
+// Fixture for the missing-doc message built from the signature.
 const SIGNATURE_MESSAGE_SOURCE = `export function joinChecked(left: string, right: string): string {
   if (left === "") {
     throw new Error("empty");

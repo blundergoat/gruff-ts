@@ -67,7 +67,7 @@ test("list-rules JSON publishes every rule's default-enabled flag from the regis
 });
 
 test("list-rules <ruleId> prints labelled per-rule detail in text mode", () => {
-  // M08: positional argument switches to single-rule explain mode. The text section carries every
+  // A positional argument switches to single-rule explain mode. The text section carries every
   // populated descriptor field plus the config-key list so an operator can see knobs without
   // grepping `src/config.ts`.
   const output = execFileSync("./bin/gruff-ts", ["list-rules", "complexity.cyclomatic"], { encoding: "utf8" });
@@ -115,7 +115,7 @@ test("list-rules <ruleId> shows an off-by-default rule as off in both formats", 
 });
 
 test("list-rules <ruleId> prints reviewed false-positive guidance in both formats", () => {
-  // M04: guidance reaches users only if the surfaces carry it. The JSON branch spreads the
+  // Guidance reaches users only if the surfaces carry it. The JSON branch spreads the
   // descriptor so it gains the field for free, but both text renderers hand-format each field and
   // would drop it silently, which is what this guard exists to catch.
   const text = execFileSync("./bin/gruff-ts", ["list-rules", "security.async-foreach"], { encoding: "utf8" });
@@ -1254,7 +1254,7 @@ test("every registered command appears in the catalogue and in every completion 
     .filter((name) => name !== undefined && name.length > 0)
     .sort() ?? [];
 
-  // check-ignore was registered and absent from this list until M08 task 9, so nothing surfaced it to a user.
+  // check-ignore was registered and absent from this list, so nothing surfaced it to a user.
   assert.deepEqual(listed, registered);
 
   for (const shell of ["bash", "zsh", "fish"]) {

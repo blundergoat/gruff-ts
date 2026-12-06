@@ -13,7 +13,7 @@ last_reviewed: 2026-12-05
 
 The double-cast repair passed 785 tests before a review reproduced duplicate legacy findings after a bare carriage return, U+2028 or U+2029. The TypeScript parser starts a new line at all three. The legacy matcher splits at LF and CRLF. Comparing absolute UTF-16 offsets preserved the original finding and allowed a separate parenthesized cast to report on the same input.
 
-**Evidence:** `src/safety-rules.ts` (`legacyDoubleCastOffsets`) and `src/m06-rubric-refinements.test.ts` (`non-LF separators keep each legacy double cast`).
+**Evidence:** `src/safety-rules.ts` (`legacyDoubleCastOffsets`) and `src/double-cast-and-complexity-scoring.test.ts` (`non-LF separators keep each legacy double cast`).
 
 ## Lesson: project shared structural fields instead of spreading broader objects
 

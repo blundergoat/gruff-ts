@@ -373,7 +373,7 @@ test("rule descriptors cover emitted rules and fixture-backed coverage", () => {
   });
 });
 
-// The M11 advice table found these pattern-check findings carried no advice of their own; each now carries its rule's remediation.
+// The advice table found these pattern-check findings carried no advice of their own; each now carries its rule's remediation.
 const PATTERN_CHECK_RULE_IDS = [
   "modernisation.date-now-candidate",
   "modernisation.var-declaration",

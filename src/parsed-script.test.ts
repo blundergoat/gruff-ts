@@ -11,7 +11,7 @@ import { analyseSecurityFlow } from "./security-flow-rules.ts";
 import { maskNonCode } from "./source-text.ts";
 import { analyseFixture, analyseProject } from "./test-fixtures.ts";
 
-test("M36 arrow class fields follow the method tag switches independently", () => {
+test("arrow class fields follow the method tag switches independently", () => {
   const source = `// File overview: button handlers.
 class Button {
   /** Handles a click. */

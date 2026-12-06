@@ -12,7 +12,7 @@ import { countMatches } from "./text-scans.ts";
 // waste.swallowed-catch ships off by default; these tests switch it on so they still exercise its detector.
 const SWALLOWED_CATCH_ON = { config: { rules: { "waste.swallowed-catch": { enabled: true } } } };
 
-test("M36 exported overloads share the first signature's documentation", () => {
+test("exported overloads share the first signature's documentation", () => {
   const report = analyseFixture(`// File overview: exported overload fixtures.
 
 /** Resolves numeric or named ports. */
@@ -28,7 +28,7 @@ export function separate() { return 1; }`);
   assert.deepEqual(findings.map((row) => [row.symbol, row.line]), [["label", 8], ["separate", 11]]);
 });
 
-test("M36 directive comments leave the file overview open for real prose", () => {
+test("directive comments leave the file overview open for real prose", () => {
   const directives = '#!/usr/bin/env node\n/// <reference types="node" />\n/* eslint-disable\n   no-console */\n';
   const code = "export const port = 42;\n";
   const rule = "docs.missing-file-overview";
@@ -172,7 +172,7 @@ test("FP-#13 waste.unreachable-code recognises multi-line while predicate", () =
 });
 
 test("FP-#14 waste.unreachable-code recognises single-line predicate", () => {
-  // Regression guard for the original FP-#4 protection - the paren-depth change in M01 must not
+  // Regression guard for the original FP-#4 protection - the paren-depth change must not
   // regress the single-line `if (x)\n  return;\nnext` case. Two distinct guard clauses ensure both
   // the first and second consequent are correctly treated as conditional.
   const report = analyseFixture(`function pick(command: string, fallback: string): string {
@@ -188,7 +188,7 @@ test("FP-#14 waste.unreachable-code recognises single-line predicate", () => {
 });
 
 test("FP-#15 waste.unreachable-code still flags genuine unreachable code", () => {
-  // Negative test: the rule's real signal must survive M01. A `return;` followed by another
+  // Negative test: the rule's real signal must survive nested parentheses. A `return;` followed by another
   // top-level statement (no conditional context) is unreachable and must still fire.
   // The expected firing line is the third line of the fixture (where `console.log` sits after the
   // unconditional return on line 2).
@@ -332,7 +332,7 @@ test("FP-#25 naming.short-variable still flags non-for-of short declaration", ()
 });
 
 test("FP-#41 summary renders per-severity rule rows with description", () => {
-  // M07: top-N rules block carries per-severity split + one-line description so an operator
+  // The top-N rules block carries per-severity split + one-line description so an operator
   // triaging a noisy run can see whether the top entry is errors or advisories at a glance.
   const report = analyseFixture(`function helperOne(): void { eval(input); }
 function helperTwo(): void { eval(input); }
@@ -390,7 +390,7 @@ ${Array.from({ length: 55 }, () => "  if (x == y) return true;").join("\n")}
 });
 
 test("FP-#45 v3 analysis omits retired topRules while preserving score values", () => {
-  // M05 removes the independent machine-summary ranking. Human summary rule rows remain, while
+  // The v3 summary omits the independent machine-summary ranking. Human summary rule rows remain, while
   // analysis JSON carries the native score once in the canonical composite container.
   const report = analyseFixture(`function helperOne(): void { eval(input); }
 `);
@@ -403,7 +403,7 @@ test("FP-#45 v3 analysis omits retired topRules while preserving score values", 
 test("FP-#38 summary renderers include per-severity grade breakdown lines", () => {
   // §3.2(a): an F composite driven entirely by advisories reads identically to an F driven by
   // errors in the headline. The breakdown lines surface the difference. Text + markdown surfaces
-  // both render the three lines; HTML renders three grade pills. M05's JSON adapter keeps those
+  // both render the three lines; HTML renders three grade pills. The JSON adapter keeps those
   // presentation rows out of the machine score (covered by FP-#40 below).
   const report = analyseFixture(`function helperOne(): void { eval(input); }
 function helperTwo(): void { eval(input); }
@@ -439,7 +439,7 @@ function helperTwo(): void { eval(input); }
 });
 
 test("FP-#40 v3 adapter preserves score values while changing only their container shape", () => {
-  // M05 owns the machine hard break, while M06 still owns score arithmetic. The adapter nests the
+  // The machine adapter nests the
   // existing composite value and grade without adding a second calculation or legacy score alias.
   const report = analyseFixture(`function helperOne(): void { eval(input); }
 `);
@@ -463,11 +463,11 @@ test("FP-#32 docs.missing-exported-function-doc fires on export function", () =>
 });
 
 test("FP-#33 docs.missing-exported-function-doc fires on export const fn = () => ...", () => {
-  // Pattern 3 extension: `export const fn = () => ...` is the arrow-assignment export shape; pre-M04
+  // Pattern 3 extension: `export const fn = () => ...` is the arrow-assignment export shape; previously
   // the block-pattern regex didn't match the leading `export`, so neither variant of the doc rule
-  // fired. Post-M04, the regex matches and isExported flags the binding as exported. The fixture
+  // fired. The regex matches and isExported flags the binding as exported. The fixture
   // intentionally omits the return-type annotation because the underlying pattern 3 regex doesn't
-  // accept `: Foo` between `)` and `=>` (a pre-existing limitation outside M04's scope).
+  // accept `: Foo` between `)` and `=>` (a pre-existing limitation).
   const report = analyseFixture(`export const publicArrow = (input) => {
   return input + 1;
 };
@@ -781,9 +781,9 @@ export function doubleTotal(total: number): number {
   assert.equal(localReport.findings.some((entry) => entry.ruleId === "naming.short-variable"), false);
 });
 
-test("M07 block anchors land on the declaration, never on the blank line above it", () => {
+test("block anchors land on the declaration, never on the blank line above it", () => {
   // The prefix walk absorbs decorators, docblocks and blank lines so a block includes its leading
-  // documentation. Before M07 it also STOPPED on the blank separator, so a finding pointed at empty
+  // documentation. The old scanner also stopped on the blank separator, so a finding pointed at empty
   // space belonging to the declaration above - un-triageable, and un-suppressible by line.
   const source = `export function first(): number {
   return 1;
@@ -821,7 +821,7 @@ test("mutates global state", () => {
   assert.equal(byRule.get("test-quality.global-state-mutation"), declarationLineOfTestCallable);
 });
 
-// M13-T18: a file overview or a divider above a function is not that function's docblock, so the
+// A file overview or a divider above a function is not that function's docblock, so the
 // missing-doc rule reports the function and the docblock rules do not judge that comment.
 const FUNCTION_DOC_RULE_IDS = new Set(["docs.missing-exported-function-doc", "docs.missing-param-tag", "docs.missing-return-tag"]);
 
@@ -834,7 +834,7 @@ function functionDocFindings(source: string): string[] {
     .sort();
 }
 
-test("M13-T18 a file overview above the first function is not its docblock", () => {
+test("a file overview above the first function is not its docblock", () => {
   // A blank line after it, or a file-level tag, marks the opening comment as the file's overview.
   const afterBlankLine = functionDocFindings(`/** Label helpers shared by the report renderers. */
 
@@ -851,7 +851,7 @@ export function joinAfterFileTag(left: string): string {
   assert.deepEqual(tagged, ["docs.missing-exported-function-doc joinAfterFileTag"]);
 });
 
-test("M13-T18 a divider comment above a function is not its docblock", () => {
+test("a divider comment above a function is not its docblock", () => {
   const findings = functionDocFindings(`// Fixture module for divider comments.
 import { join } from "node:path";
 
@@ -883,7 +883,7 @@ export function afterDocDivider(left: string): string {
   ]);
 });
 
-test("M13-T18 a function's own docblock still counts at the top of a file and below a divider", () => {
+test("a function's own docblock still counts at the top of a file and below a divider", () => {
   // Control: the tag rules still read each docblock, and the missing-doc rule stays quiet.
   const findings = functionDocFindings(`/** Joins one label for the report header. */
 export function joinAtTop(left: string): string {

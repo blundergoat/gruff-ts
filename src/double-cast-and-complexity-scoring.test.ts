@@ -63,7 +63,7 @@ const COMPLEXITY_CLUSTER_REPORT: AnalysisReport = {
   },
 };
 
-test("M06 modernisation.double-cast marks rationale-backed trust boundaries", () => {
+test("modernisation.double-cast marks rationale-backed trust boundaries", () => {
   const report = analyseFixture(`interface ParsedConfig {
   ok: boolean;
 }
@@ -139,7 +139,7 @@ test("non-LF separators keep each legacy double cast alongside new syntax findin
   }
 });
 
-test("M06 text reports correlated complexity while v3 preserves its score values", () => {
+test("text reports correlated complexity while v3 preserves its score values", () => {
   const text = renderReport(COMPLEXITY_CLUSTER_REPORT, "text");
   assert.match(text, /Correlated complexity clusters:/);
   assert.match(text, /bad\.ts#tangled: \d linked findings/);
@@ -154,7 +154,7 @@ test("M06 text reports correlated complexity while v3 preserves its score values
 // so the file is scored on a weight of 4.00 rather than 8.00 while every
 // finding stays listed (topOffenders count == CLUSTER_FINDINGS.length). The retired design.god-function (ADR-011)
 // composite is gone, so P5 now rests on this score-clustering invariant alone, not a named rule.
-test("M06 score contract clusters correlated complexity penalties by symbol", () => {
+test("score contract clusters correlated complexity penalties by symbol", () => {
   const score = scoreReport(CLUSTER_FINDINGS, 10);
 
   assert.equal(score.topOffenders[0]?.findings, CLUSTER_FINDINGS.length);
@@ -174,7 +174,7 @@ test("M06 score contract clusters correlated complexity penalties by symbol", ()
   );
 });
 
-test("M06 score contract keeps different-symbol complexity penalties separate", () => {
+test("score contract keeps different-symbol complexity penalties separate", () => {
   const score = scoreReport([
     clusterFinding("complexity.cyclomatic", "complexity", "first"),
     clusterFinding("complexity.cyclomatic", "complexity", "second"),

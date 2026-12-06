@@ -52,8 +52,7 @@ Install as a project dev dependency:
 
 ```bash
 npm install --save-dev @blundergoat/gruff-ts
-npx gruff-ts init
-npx gruff-ts summary
+npx gruff-ts summary .
 ```
 
 From this checkout:
@@ -65,12 +64,10 @@ npm install
 
 ## Quick Start
 
-```bash
-# Create the project config.
-npx gruff-ts init
+Run the first scan from your project root. Gruff uses its built-in defaults when the project has no configuration.
 
-# Review the current finding mix.
-npx gruff-ts summary
+```bash
+npx gruff-ts summary .
 
 # Explore without failing because of findings.
 npx gruff-ts analyse . --fail-on=none
@@ -156,6 +153,13 @@ npx gruff-ts analyse . --no-baseline --include-pillar security,sensitive-data --
 ```
 
 ## Configuration
+
+To exclude generated files, optionally create `.gruff-ts.yaml` in the project root.
+
+```bash
+npx gruff-ts init
+npx gruff-ts summary .
+```
 
 `analyse`, `summary`, `report`, and `hook` auto-load the first supported config file in the project root:
 

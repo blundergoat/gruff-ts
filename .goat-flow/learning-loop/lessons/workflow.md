@@ -1,6 +1,6 @@
 ---
 category: workflow
-last_reviewed: 2026-11-25
+last_reviewed: 2026-12-06
 ---
 
 # Workflow lessons
@@ -161,6 +161,10 @@ Standing rule: every commit-message-or-diff-description response begins with rea
 **Evidence:** `scripts/preflight-checks.sh` (search: `docs_drift_check_root`) validates rule counts, backticked rule IDs, pillar rows, ADRs, and README links, not behavioural prose; live code in `src/selectors.ts` (search: `export function applyExecutionSelectors`), `src/rules.ts` (search: `const RULE_DESCRIPTORS`), and `src/sensitive-exclusions.ts` (search: `export function applyBuiltInTestPathSkip`) exposed every discrepancy when audited directly.
 
 ## Lesson: name new source and test files by domain responsibility, never by PR, ticket, or milestone batch
+
+**Recurrence 2026-12-06:** Two test modules shared a plan-number prefix although they exercised different behaviours. The scoring contract has its own file. The other suite exercises trust-boundary casts and correlated complexity. See `src/double-cast-and-complexity-scoring.test.ts` (search: `double casts follow the same assertion chain`).
+
+Check tracked and untracked filenames as well as their consumers. Use `git ls-files --error-unmatch` and `git check-ignore -v` on fixture dependencies before claiming a clean checkout can run the test.
 
 **Created:** 2026-11-25
 **Decision changed:** Before creating any new source, test, script, or fixture file, check the existing domain-owned files and place the change in the owning subsystem file; when a new file is genuinely warranted, name it after the module or behaviour it owns rather than a PR number, ticket ID, milestone label, or review batch.

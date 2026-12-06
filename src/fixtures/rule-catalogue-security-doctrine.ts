@@ -1,4 +1,4 @@
-// Fixture data covers security rule-quality doctrine added by the M40/M42 scanner expansion.
+// Fixture data covers security rule-quality doctrine.
 export const SECURITY_EXPANSION_RISKY_RULE_IDS = [
   "security.dynamic-regexp",
   "security.github-actions-pull-request-target",
