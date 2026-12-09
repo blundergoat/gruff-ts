@@ -1,28 +1,33 @@
-// Powers `gruff-ts check-ignore`, answering whether gruff would skip each path without running analysis.
+// Explains ignore decisions for explicit path operands before a hook or CI script starts a scan.
+// Config comes from the same project root as analysis. Local paths are shown relative to the launch directory.
 //
-// Reuses `classifyPathIgnore` from `discovery.ts` so `check-ignore` and `analyse` never disagree:
-// - mirrors `git check-ignore` exit codes (0 = at least one ignored, 1 = none ignored, 2 = config error);
-// - lets coding-agent hooks and CI scripts check ignore policy in O(1) per path before scanning.
+// Like git check-ignore, this command exits 0 for at least one ignored path, 1 for none and 2 for a config error.
 import { cwd } from "node:process";
+import { projectRootFromTargets, targetsFromLaunchDirectory } from "./analyser.ts";
 import { loadConfig } from "./config.ts";
-import { classifyPathIgnore, type PathIgnoreClassification } from "./discovery.ts";
+import { absolutize, classifyPathIgnore, displayPath, type PathIgnoreClassification } from "./discovery.ts";
 import type { AnalysisOptions } from "./types.ts";
 
 /** Output encodings supported by the `check-ignore` command. */
 export type CheckIgnoreFormat = "text" | "json";
 
 /**
- * Reads config using the current working directory and classifies each path through discovery ignore rules.
+ * Reads config from the project root `analyse` would pick for the same paths and classifies each path through discovery ignore rules.
  * Config paths.ignore takes precedence over other ignore sources.
  *
- * @param inputs - File or directory paths to classify against the ignore rules.
+ * @param inputs - File or directory paths, relative to the launch directory, to classify against the ignore rules.
  * @param options - Analysis options that select config and control whether ordinary ignore rules are bypassed.
- * @returns One classification per input path in input order, reporting the matching source and pattern when ignored.
+ * @returns One classification per input in order, using launch-directory paths and including the matching source and pattern for ignored paths.
  */
 export function checkIgnore(inputs: string[], options: AnalysisOptions): PathIgnoreClassification[] {
-  const projectRoot = cwd();
-  const config = loadConfig(projectRoot, options);
-  return inputs.map((input) => classifyPathIgnore(projectRoot, input, options, config));
+  const launchDirectory = cwd();
+  // From src/, checking example.ts uses project-root patterns for src/example.ts and reports it as example.ts.
+  const projectRoot = projectRootFromTargets(inputs);
+  const config = loadConfig(projectRoot, targetsFromLaunchDirectory({ ...options, paths: inputs }));
+  return inputs.map((input) => {
+    const absolute = absolutize(launchDirectory, input);
+    return { ...classifyPathIgnore(projectRoot, absolute, options, config), path: displayPath(launchDirectory, absolute) };
+  });
 }
 
 /**

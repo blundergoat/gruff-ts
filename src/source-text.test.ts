@@ -36,6 +36,15 @@ test("masking keeps interpolation braces balanced across object literals, string
   assert.doesNotMatch(lines[0] ?? "", /\/\*|\ba b\b/);
 });
 
+// Splitting on CRLF must give masked lines the same lengths as the original lines, or offsets drift after a comment.
+test("masking keeps CRLF endings inside comments and strings", () => {
+  const source = "const a = 1; // note\r\n/* block\r\n */ const b = `x\r\ny`;\r\n";
+  const masked = maskNonCode(source);
+
+  assert.equal(masked.length, source.length);
+  assert.deepEqual(masked.split(/\r?\n/u).map(line => line.length), source.split(/\r?\n/u).map(line => line.length));
+});
+
 test("parse diagnostics accept valid TSX text delimiters", () => {
   const diagnostics = parseDiagnostics(scriptFile("src/Badge.tsx"), `export function Badge(): JSX.Element {
   return <span>)</span>;

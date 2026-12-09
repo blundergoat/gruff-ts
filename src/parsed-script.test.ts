@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import ts from "typescript";
-import { functionBlocks } from "./blocks.ts";
+import { functionBlocks, functionBlockScanCount } from "./blocks.ts";
 import type { SourceFile } from "./discovery.ts";
-import { parsedScriptParseCount, parseScript } from "./parsed-script.ts";
+import { codeLineFlags, parsedScriptParseCount, parseScript } from "./parsed-script.ts";
 import { analyseSecurityFlow } from "./security-flow-rules.ts";
 import { maskNonCode } from "./source-text.ts";
 import { analyseFixture, analyseProject } from "./test-fixtures.ts";
@@ -176,6 +176,56 @@ test("one analysed script parses exactly once per run", () => {
     "oversized.ts": "\n".repeat(20_001),
   }, { changedRanges: "3-3" });
   assert.equal(parsedScriptParseCount() - beforeSymbolScope, 1);
+});
+
+// The rule pass, the baseline's declaration spans and changed-region scoping all read a file's blocks. They pass the
+// raw source or its masked code as the code source, so one parse needs at most one scan for each of those two texts.
+test("one analysed script builds at most two block scans per run", () => {
+  const before = functionBlockScanCount();
+  analyseProject({
+    "first.ts": "// File overview: scan-count fixture.\nexport const one = 1;\n",
+    "second.ts": "// File overview: scan-count fixture.\nexport function two(): number {\n  return [1, 2].map((item) => item * 2).length;\n}\n",
+  });
+  const scans = functionBlockScanCount() - before;
+  assert.ok(scans <= 4, `${scans} block scans for two scripts`);
+
+  const beforeSymbolScope = functionBlockScanCount();
+  analyseProject({ "scoped.ts": "// File overview: scan-count fixture.\nexport function scoped(): number {\n  return 1;\n}\n" }, { changedRanges: "3-3" });
+  const scopedScans = functionBlockScanCount() - beforeSymbolScope;
+  assert.ok(scopedScans <= 2, `${scopedScans} block scans for one changed-region script`);
+});
+
+// FAMILY-CONTRACT section 12 counts code lines: comment text and, with a parse, decorator spans read as blank, while code
+// sharing a line with either still counts. CRLF files give the same flags as LF files.
+test("code-line flags blank comments and decorators line by line in LF and CRLF files", () => {
+  const lines = [
+    "// File overview: code-line fixture.",
+    "@Component({",
+    "  /* nested note */ selector: \"card\",",
+    "})",
+    "export class Card {",
+    "  @Input() name = \"card\"; // trailing note",
+    "  @Output()",
+    "  changed = 1;",
+    "",
+    "  /* opens",
+    "     closes */ value = 2;",
+    "}",
+    "",
+  ];
+  const withParse = [false, false, false, false, true, true, false, true, false, false, true, true, false];
+  const withoutParse = [false, true, true, true, true, true, true, true, false, false, true, true, false];
+  for (const newline of ["\n", "\r\n"]) {
+    const source = lines.join(newline);
+    const parsed = parseScript({ displayPath: "card.ts", isScript: true }, source);
+    assert.ok(parsed);
+    assert.deepEqual(codeLineFlags(source, parsed), withParse, JSON.stringify(newline));
+    assert.deepEqual(codeLineFlags(source, parsed), withParse, `repeat ${JSON.stringify(newline)}`);
+    assert.deepEqual(codeLineFlags(source), withoutParse, `no parse ${JSON.stringify(newline)}`);
+    // Other text under the same parse gets its own flags, never the parse's earlier result.
+    assert.deepEqual(codeLineFlags(`x${newline}// note`, parsed), [true, false], `other text ${JSON.stringify(newline)}`);
+  }
+  assert.deepEqual(codeLineFlags(""), [false]);
 });
 
 // The one-parse-per-run assertion above only sees parses that go through the shared counter.

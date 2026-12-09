@@ -274,6 +274,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: \${{ github.event.pull_request.head.sha }}
       - uses: vendor/deploy-action@v1
       - run: |-
           curl -fsSL https://example.test/install.sh
@@ -419,6 +421,63 @@ function cryptoChecks(data: string, key: string): void {
   );
 });
 
+test("weak-crypto stays quiet only on hashes named as checksums or content identifiers", () => {
+  const report = analyseFixture(`import * as crypto from "node:crypto";
+export function fileChecksum(contents: Buffer): string { return crypto.createHash("md5").update(contents).digest("hex"); }
+export function cacheKeyFor(url: string): string { const cacheKey = crypto.createHash("sha1").update(url).digest("hex"); return cacheKey; }
+export function etagOf(body: string): string { const digest = crypto.createHash("md5"); digest.update(body); return digest.digest("hex"); }
+export function hashPassword(password: string): string { return crypto.createHash("md5").update(password).digest("hex"); }
+export function signRequest(payload: string): string { const signature = crypto.createHash("sha1").update(payload).digest("hex"); return signature; }
+export function issue(userId: string): string { const hasher = crypto.createHash("md5"); hasher.update(userId); const sessionToken = hasher.digest("hex"); return sessionToken; }
+export function legacy(key: string, data: string): unknown { return [crypto.createHmac("md5", key).update(data), crypto.createCipher("aes192", data)]; }
+export const hash = (data: string): string => crypto.createHash("md5").update(data).digest("hex");
+`);
+  assert.deepEqual(
+    report.findings.filter((finding) => finding.ruleId === "security.weak-crypto").map((finding) => finding.line),
+    [5, 6, 7, 8, 9],
+  );
+});
+
+test("document.write and string timers report only the browser globals", () => {
+  // One file uses browser globals and same-named local parameters so the rule must distinguish their scopes.
+  const report = analyseFixture(`declare const userHtml: string;
+declare const popup: Window;
+export function sinks(clock: { setTimeout(code: string, ms: number): void }): void {
+  document.write(userHtml);
+  popup.document.write(userHtml);
+  document.write("<p>Loading</p>" + "<br>");
+  setTimeout("tick()", 10);
+  window.setInterval("refresh(" + userHtml + ")", 50);
+  clock.setTimeout("not the global timer", 10);
+  setTimeout(() => undefined, 10);
+}
+export function localSinks(document: Document, setTimeout: (code: string) => void): void {
+  document.write(userHtml);
+  setTimeout("local");
+}
+`);
+  const shadowed = analyseFixture(`declare const userHtml: string;
+const document = { write(text: string): string { return text; } };
+function execScript(scriptText: string): void { void scriptText; }
+export function local(): void {
+  document.write(userHtml);
+  execScript("window.date = new Date()");
+}
+`);
+  /**
+   * Lists the lines one rule reports in a fixture report.
+   *
+   * @param ruleId - Rule whose findings are read.
+   * @param fixture - Report to read.
+   * @returns The 1-based finding lines in the report's deterministic order; a finding without a line counts as line 0.
+   */
+  const lines = (ruleId: string, fixture: typeof report): number[] => fixture.findings.filter((finding) => finding.ruleId === ruleId).map((finding) => finding.line ?? 0);
+  assert.deepEqual(lines("security.document-write", report), [4, 5]);
+  assert.deepEqual(lines("security.string-timer", report), [7, 8]);
+  assert.deepEqual(lines("security.document-write", shadowed), []);
+  assert.deepEqual(lines("security.string-timer", shadowed), []);
+});
+
 test("sql-concatenation flags query execute and raw attack shapes", () => {
   // This fixture covers SQL sink variants, unknown runtime prefix interpolation, and safe parameterized counterparts.
   const report = analyseFixture(`function unsafe(db: any, client: any, knex: any, name: string, prefix: string, userPrefix: string, id: string): void {
@@ -491,8 +550,8 @@ function safe(req: any, res: any): void {
   void docs;
 }
 `;
-  // Open-redirect ships off by default (ADR-021) and path-traversal after calibration: a default run stays silent
-  // on open-redirect, and a project that enables them gets both.
+  // Open-redirect ships off by default (ADR-021): a default run stays silent on it, and a project that enables it
+  // gets all four rules.
   const defaultReport = analyseFixture(source);
   assert.equal(defaultReport.findings.some((finding) => finding.ruleId === "security.open-redirect-candidate"), false);
   const report = analyseFixture(source, withDefaultOffRulesOn({ config: { rules: { "security.open-redirect-candidate": { enabled: true } } } }));

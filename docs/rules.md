@@ -2,7 +2,7 @@
 
 TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
 
-`gruff-ts` exposes 81 rules across 11 pillars. This list is maintained by hand
+`gruff-ts` exposes 84 rules across 11 pillars. This list is maintained by hand
 against the public rule catalogue used by `gruff-ts list-rules`; severity,
 confidence, thresholds, and option names are the defaults before project config
 overrides.
@@ -54,9 +54,14 @@ A rule's confidence follows its measured precision: high at an error-adjusted sc
 | `security.github-actions-pull-request-target` | medium | too-few |
 | `security.github-actions-remote-shell` | medium | too-few |
 | `security.github-actions-secrets-in-pr` | medium | too-few |
+| `security.jwt-verify-bypass` | medium | unmeasured |
+| `security.path-traversal-candidate` | medium | insufficient |
+| `security.plaintext-transport-literal` | medium | unmeasured |
 | `security.remote-install-script` | medium | unmeasured |
 | `security.ssrf-candidate` | medium | too-few |
 | `security.string-timer` | high | unmeasured |
+| `security.timing-safe-comparison` | medium | unmeasured |
+| `security.unsafe-deserialization` | medium | unmeasured |
 | `security.weak-crypto` | high | too-few |
 | `security.xxe-candidate` | medium | unmeasured |
 | `sensitive-data.api-key-pattern` | high | unmeasured |
@@ -90,7 +95,7 @@ security and sensitive-data rules skip test, fixture, and example paths (`test`,
 - maintainability: 8
 - modernisation: 9
 - naming: 3
-- security: 23
+- security: 26
 - sensitive-data: 8
 - size: 3
 - test-quality: 6
@@ -178,27 +183,30 @@ existing config overrides and baselines keep matching.
 
 - `security.async-foreach` (warning; medium confidence): Flags async callbacks passed to forEach.
 - `security.disabled-tls-verification` (error; high confidence): Flags code that disables TLS certificate verification.
-- `security.document-write` (warning; high confidence): Flags document.write usage.
+- `security.document-write` (warning; high confidence): Flags dynamic content passed to the browser’s `document.write`. Calls on a locally bound `document` and calls with fixed text stay quiet. Markup built through a helper function still reports.
 - `security.dynamic-regexp` (warning; medium confidence): Flags external input used to construct regular expressions.
 - `security.eval-call` (error; high confidence): Flags eval() dynamic code execution. An `eval` whose only argument is one fixed string or a template without `${}` is not reported, unless another `eval` on the same line takes other input.
-- `security.github-actions-pull-request-target` (warning; medium confidence): Flags pull_request_target workflows paired with risky execution or trust context.
+- `security.github-actions-pull-request-target` (warning; medium confidence): Flags `pull_request_target` workflows with a job that checks out the pull request's head or merge ref and then runs a command or local action. Label-only jobs, base-branch checkouts, execution before the checkout, and jobs or steps whose `if:` rules out `pull_request_target` stay quiet. YAML the job scan cannot read, such as anchors, is judged on the whole file.
 - `security.github-actions-remote-shell` (warning; medium confidence): Flags workflow run steps that pipe remote downloads to a shell.
 - `security.github-actions-secrets-in-pr` (warning; medium confidence): Flags pull_request_target workflows that reference repository secrets other than GITHUB_TOKEN. The trigger is read from the workflow's `on:` key; a plain `pull_request` run from a fork receives no secrets. An own job or step `if:` guard can silence a secret reference when exact `github.event_name` comparisons prove that scope unreachable for the detected PR event. Comparisons ignore case and support a whole expression wrapper, parentheses, negation, AND and OR. Unknown, malformed or unsupported guards and ambiguous YAML ownership retain warnings; a step guard cannot cover job/workflow env or siblings.
 - `security.github-actions-unpinned-action` (warning; medium confidence): Flags third-party GitHub Actions that are not pinned to a full commit SHA.
 - `security.inner-html` (warning; high confidence): Flags innerHTML assignment unless the value is a plain string or a template without substitutions. Off by default since 0.6.0, because its 0.6.0 precision sample did not establish the floor: enable it with `rules.security.inner-html.enabled: true`.
 - `security.javascript-url` (error; high confidence): Flags javascript: URL literals that execute script; a literal compared with ==, ===, != or !== stays quiet.
+- `security.jwt-verify-bypass` (warning; medium confidence): Flags use of unverified JWT claims. A `"none"` entry in the `algorithms` option of `jsonwebtoken.verify()` and jose's `UnsecuredJWT.decode()` always report. `jsonwebtoken.decode()` and jose's `decodeJwt()` stay quiet when their claims are unused, logged, or used only to select the verification key for the same token. The rule excludes `decodeProtectedHeader()` and the browser package `jwt-decode`.
 - `security.new-function` (error; high confidence): Flags Function constructor dynamic code execution.
 - `security.open-redirect-candidate` (warning; medium confidence): Flags external input sent to redirect or navigation sinks. Off by default (ADR-021): enable it with `rules.security.open-redirect-candidate.enabled: true`.
-- `security.path-traversal-candidate` (warning; medium confidence): Flags external input sent to filesystem path sinks. Off by default since 0.6.0, because its 0.6.0 precision sample did not establish the floor: enable it with `rules.security.path-traversal-candidate.enabled: true`.
+- `security.path-traversal-candidate` (warning; medium confidence): Flags external input sent to filesystem path sinks. On by default since 0.7.0: turn it off with `rules.security.path-traversal-candidate.enabled: false`.
+- `security.plaintext-transport-literal` (warning; medium confidence): Flags http:// URLs naming a remote host that reach fetch, axios, got, ky, superagent, undici or the http module. The `url`, `baseURL` and `prefixUrl` options count, as do clients from `axios.create()`, `got.extend()`, `ky.create()` and `ky.extend()`. The host must be written in a literal, a name given one value, a `new URL()` or `new Request()` built from one, or the literal start of a template or `+` expression, so `"http://" + host` stays quiet. Loopback, unspecified, link-local and cloud metadata hosts stay quiet, as do URLs never passed to a request.
 - `security.remote-install-script` (error; medium confidence): Flags package scripts that pipe remote content to a shell.
 - `security.sql-concatenation` (warning; low confidence): Flags SQL text composed with runtime interpolation or concatenation in `query`, `execute`, `raw`, or `prepare` calls. Parameterized value placeholders stay quiet, but unknown runtime identifier interpolation such as table prefixes remains visible unless a project proves and documents a trusted source. The scanner is line-local and does not inspect multi-line SQL templates.
 - `security.ssrf-candidate` (warning; medium confidence): Flags external input sent to network request sinks.
-- `security.string-timer` (warning; high confidence): Flags string callbacks passed to timers.
+- `security.string-timer` (warning; high confidence): Flags string callbacks passed to the global `setTimeout`, `setInterval` or `execScript`, bare or on `window`, `self` or `globalThis`. Calls stay quiet when a local binding shadows the global name at the call site.
 - `security.throw-non-error` (warning; medium confidence): Flags thrown non-Error values.
-- `security.unsafe-deserialization` (warning; medium confidence): Flags external input reaching unsafe deserialization or dynamic code-loading sinks. Bytes read by an imported, unshadowed Node `fs` call are not external input even when the input chose the file name. Off by default since 0.6.0, because no finding survived its 0.6.0 repair to measure: enable it with `rules.security.unsafe-deserialization.enabled: true`.
+- `security.timing-safe-comparison` (warning; medium confidence): Flags a computed HMAC, or a computed hash beside a secret name, compared with ===, ==, !== or !=. A `createHmac` digest, a `pbkdf2Sync` or `scryptSync` result, or what a top-level function of the same file returns from one always reports. A `createHash` digest reports only when a compared name carries a secret word such as `signature`, `password` or `session`; string literal text does not count. A comparison with a constant, `null` or `undefined` stays quiet, and `crypto.timingSafeEqual()` never reports. A `process.env` value is read at run time, so it is not a constant.
+- `security.unsafe-deserialization` (warning; medium confidence): Flags external input reaching unsafe deserialization or dynamic code-loading sinks. Bytes read by an imported, unshadowed Node `fs` call are not external input even when the input chose the file name. On by default since 0.7.0: turn it off with `rules.security.unsafe-deserialization.enabled: false`.
 - `security.url-dependency` (warning; medium confidence): Flags dependencies installed from URL, git, or local file specs.
-- `security.weak-crypto` (warning; high confidence): Flags weak crypto primitives such as md5, sha1, or createCipher. An HMAC built on SHA-1, `createHmac("sha1", ...)`, is not reported; an MD5 HMAC and MD5 or SHA-1 hashes still are.
-- `security.xxe-candidate` (warning; medium confidence): Flags external XML reaching parsers configured to expand entities.
+- `security.weak-crypto` (warning; high confidence): Flags `createCipher`, an MD5 HMAC, legacy TLS protocol options, and MD5 or SHA-1 `createHash` calls. A hash stays quiet when its `update` input, the name its result is stored in, or an enclosing function's name shows a checksum, cache key, file, content or generated name, and none mentions a password, secret, token, signature, session, salt, nonce, auth or similar word. A hash whose names show neither, such as a generic `hash(data)` helper, still reports, because its callers may pass a password. An HMAC built on SHA-1, `createHmac("sha1", ...)`, is not reported.
+- `security.xxe-candidate` (warning; medium confidence): Flags external XML reaching parsers configured to expand entities. A `resolveEntity` set to `false`, `null`, `undefined`, or an inline resolver that returns nothing or an empty string counts as hardened; a named resolver function still reports.
 
 ## Sensitive Data
 

@@ -438,3 +438,28 @@ test("JSON and SARIF error diagnostics keep host absolute paths out of messages"
     rmSync(projectRoot, { recursive: true, force: true });
   }
 });
+
+// `--profile` names a file the way the user typed it. From a subdirectory, the config read that sets the exit gate
+// resolved `./strict.json` against the project root above, found no file there and failed the run with exit 2.
+// Spawns the built binary twice inside a fresh temporary directory, which is removed again whether an assertion threw
+// or not.
+test("a relative profile file is read from the launch directory", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-profile-launch-"));
+  try {
+    mkdirSync(join(root, "project", "src"), { recursive: true });
+    writeFileSync(join(root, "project", "package.json"), '{"name":"profile-sample","private":true}');
+    writeFileSync(join(root, "project", "src", "probe.ts"), "export function probe(rx: number): number {\n  return rx + rx;\n}\n");
+    writeFileSync(join(root, "project", "src", "strict.json"), '{"extends":"gruff.minimal"}');
+    const bin = join(REPO_ROOT, "bin/gruff-ts");
+    const flags = ["--no-config", "--no-baseline", "--fail-on", "none", "--format", "json"];
+
+    const nested = spawnSync("bash", [bin, "analyse", ".", "--profile", "./strict.json", ...flags], { cwd: join(root, "project", "src"), encoding: "utf8" });
+    const inside = spawnSync("bash", [bin, "analyse", "src", "--profile", "src/strict.json", ...flags], { cwd: join(root, "project"), encoding: "utf8" });
+
+    assert.equal(nested.status, 0, nested.stderr);
+    assert.equal(inside.status, 0, inside.stderr);
+    assert.deepEqual(JSON.parse(nested.stdout).findings, JSON.parse(inside.stdout).findings);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

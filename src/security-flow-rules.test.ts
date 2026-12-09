@@ -503,3 +503,22 @@ test("an unrelated over-budget sibling function preserves fs.readFileSync exempt
   const dollarFindings = analyseSecurityFixture(dollarLines);
   assert.equal(dollarFindings.some((finding) => finding.ruleId === "security.unsafe-deserialization"), true);
 });
+
+// resolveEntity: hardened values stay quiet; entity-expanding values report through each supported parser shape.
+const RESOLVE_ENTITY_CASES: Array<[string, number]> = [
+  ["const parser = new DOMParser({ resolveEntity: false });\n  parser.parseFromString(xmlText);", 0],
+  ["libxmljs.parseXml(xmlText, { resolveEntity: null });", 0],
+  ["const parser = new DOMParser({ resolveEntity: () => null });\n  parser.parseFromString(xmlText);", 0],
+  ["new DOMParser({ resolveEntity() {} }).parseFromString(xmlText);", 0],
+  ["libxmljs.parseXml(xmlText, { resolveEntity: function () { return \"\"; } });", 0],
+  ["const parser = new DOMParser({ resolveEntity: (id, system) => fs.readFileSync(system, \"utf8\") });\n  parser.parseFromString(xmlText);", 1],
+  ["new DOMParser({ resolveEntity: (id, system) => fs.readFileSync(system, \"utf8\") }).parseFromString(xmlText);", 1],
+  ["libxmljs.parseXml(xmlText, { resolveEntity: loadEntity });", 1],
+  ["libxmljs.parseXml(xmlText, { resolveEntity });", 1],
+];
+for (const [body, expected] of RESOLVE_ENTITY_CASES) {
+  test("resolveEntity value: " + body, () => {
+    const findings = analyseSecurityFixture(["function parse(req) {", "  const xmlText = req.body.xml;", "  " + body, "}", ""].join("\n"));
+    assert.equal(findings.filter((finding) => finding.ruleId === "security.xxe-candidate").length, expected);
+  });
+}

@@ -4,12 +4,20 @@
 
 ### Added
 
-- Discovery scans `.mts` and `.cts` files and resolves imports to them.
+- Discovery scans `.mts` and `.cts` files and resolves imports to them. Test files with these extensions, such as `login.spec.mts`, skip security and sensitive-data rules like other test files, with each skip counted.
 - Gruff suppression comments that name an unknown or retired rule ID now give a `suppression-unknown-rule` warning. The run still passes; `hook --fail-on-diagnostics` exits `1` on it.
+- **Three new security rules, on by default** - `security.timing-safe-comparison` reports a computed HMAC, or a hash beside a secret-looking name such as `signature` or `password`, compared with `===`, `==`, `!==` or `!=` instead of `crypto.timingSafeEqual()`. `security.jwt-verify-bypass` reports `jsonwebtoken.verify()` accepting the `none` algorithm, jose's `UnsecuredJWT.decode()`, and claims decoded without verification that the same function uses beyond logging. `security.plaintext-transport-literal` reports an `http://` URL naming a remote host passed to `fetch`, axios, got, ky, superagent, undici or the `http` module. zod, nest and typeorm report none of them. Set `rules.<id>.enabled: false` to turn one off.
 
 ### Changed
 
+- **BREAKING: Scans use the project root wherever you run them, so reviewed findings keep their baseline matches** - `analyse`, `report`, `summary`, `hook` and `check-ignore` read that root's config and default `gruff-baseline.json` and report paths from it: run from `src`, `analyse sample.ts` reports `src/sample.ts` instead of `sample.ts`. There was no deprecation window, because the old root gave the same file a different path, and so a different baseline match, in each directory.
+  - The root is the project you run in: the nearest directory at or above it that holds `package.json`, `tsconfig.json`, `.git` or a gruff config file such as `.gruff-ts.yaml`. For files outside that project, or when you run outside any project, it is the nearest such directory above the files. A directory tree with none of these files keeps the previous root.
+  - A baseline generated from a subdirectory with 0.6.0 no longer matches. Keep the old baseline for comparison and use `analyse . --no-baseline` from the project root to review current findings before generating a replacement. Paths given to `--config` and `--baseline` still resolve from the directory you run in.
+- **`security.path-traversal-candidate` and `security.unsafe-deserialization` are on by default** - They report without a config change, and a baseline generated while they were off does not cover their findings. On zod, nest and typeorm they add 2 findings, both `security.path-traversal-candidate` in a zod maintenance script that writes to a folder named on its command line. Set `rules.<id>.enabled: false` to turn one off.
 - `docs.missing-public-doc` now reports undocumented named default and abstract class exports.
+- **Checking one file or folder no longer reads every file in the project** - When `analyse` and `hook` look for import cycles, they now read only the files the checked files import, directly or through other files. Reports are unchanged. In medians of five runs, one zod file took 0.68 s instead of 1.16 s, and one file in a generated project of 5,000 TypeScript files with 125 `.gitignore` rules took 0.72 s instead of 5.70 s.
+- Whole-project scans take 27% to 35% less time; typeorm's 3,646 analysed files took 8.2 s instead of 13.0 s, with identical reports.
+- **Scans of 200 or more files use up to five worker threads** - `analyse` scans files on up to five threads alongside the main thread, with identical reports: typeorm took 3.5 s instead of 8.2 s and nest 2.2 s instead of 4.3 s, while typeorm's peak memory rose from 0.46 GB to 1.1 GB. Smaller scans, changed-region scans and `hook` still scan on the main thread.
 
 ### Fixed
 
@@ -26,6 +34,11 @@
 - **Deeply nested files now report `parse-error` instead of `read-error`** - A file nested about a thousand brackets deep used to claim it could not be read; it now says `Source nests too deeply to analyse`.
   - A stack overflow during rule execution after parsing blocks the hook with exit `2`.
   - `analyse` still exits `2`; `hook` now exits `0` instead of `2`, or `1` under `--fail-on-diagnostics`, as for any other parse error.
+- **Five security rules report fewer wrong findings** - On 17 TypeScript test repositories, `security.github-actions-pull-request-target` fell from 7 findings to 0, `security.weak-crypto` from 5 to 3 and `security.string-timer` from 1 to 0.
+  - `security.github-actions-pull-request-target` reports only a job that checks out the pull request's code and then runs a command or local action; label-only jobs and `if:` guards that exclude the event stay quiet.
+  - `security.weak-crypto` skips MD5 and SHA-1 hashes named as checksums, cache keys or content identifiers; password hashes and generic hash helpers still report.
+  - `security.document-write` and `security.string-timer` skip calls where a local binding shadows the browser global. `document.write` also skips fixed text.
+  - `security.xxe-candidate` treats `resolveEntity` set to `false`, `null` or a resolver that returns nothing as hardened, and now also reports an inline `new DOMParser({ resolveEntity: (publicId, systemId) => ... }).parseFromString(...)`.
 
 ## v0.6.0 - 2026-11-29
 

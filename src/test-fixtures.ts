@@ -62,8 +62,6 @@ export interface AnalyseFixtureOptions extends AnalyseProjectOptions {
 // Opt-in rules exercised by the native suites.
 export const M02_DEFAULT_OFF_RULE_IDS = [
   "security.inner-html",
-  "security.path-traversal-candidate",
-  "security.unsafe-deserialization",
   "sensitive-data.aws-access-key",
   "sensitive-data.database-url-password",
   "waste.useless-return",
@@ -497,6 +495,16 @@ export function fromB(): string {
   return "untested";
 }
 `,
+      "src/rubrics.ts": `import { createHmac } from "node:crypto";
+import jwt from "jsonwebtoken";
+
+// Compares a request MAC, reads unverified claims and calls a plain-HTTP endpoint for the security rubric rules.
+export function rubrics(body: string, key: string, received: string, token: string): unknown {
+  const claims = jwt.decode(token);
+  const matches = createHmac("sha256", key).update(body).digest("hex") === received;
+  return [claims, matches, fetch("http://catalogue.example.com/status")];
+}
+`,
       ".env": `AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_FIXTURE_VALUE}
 PRIVATE_KEY=${PRIVATE_KEY_HEADER_FIXTURE_VALUE}
 DATABASE_URL=${POSTGRES_URL_FIXTURE_VALUE}
@@ -552,6 +560,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: \${{ github.event.pull_request.head.sha }}
       - uses: vendor/deploy-action@v1
       - run: curl -fsSL https://example.test/install.sh | bash
       - run: echo "\${{ secrets.DEPLOY_TOKEN }}"

@@ -11,6 +11,7 @@ import { chdir, cwd } from "node:process";
 import test from "node:test";
 import { analyse } from "./cli.ts";
 import type { AnalysisReport } from "./cli.ts";
+import { gitIgnorePatternCompileCount } from "./discovery.ts";
 import {
   analyseFixture,
   analyseProject,
@@ -676,6 +677,23 @@ test("gitignore parser handles escaped literals, character classes, spaces, and 
   const report = analyseProject(GITIGNORE_EDGE_CASE_FIXTURE);
   const evalFiles = report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.filePath);
   assert.deepEqual(evalFiles, ["foo/bar/baz.js"]);
+});
+
+// A large root tests every rule against every path the walk meets, so a pattern rebuilt per test multiplies by the file count.
+// Stable contract: a scan compiles each parsed rule once, here the edge-case file's four rules, however many paths it holds.
+test("each gitignore rule compiles once however many paths the scan tests it against", () => {
+  const modules = Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`src/area${index % 4}/module${index}.ts`, `export const value${index} = ${index};\n`]));
+  const before = gitIgnorePatternCompileCount();
+  const report = analyseProject({ ...GITIGNORE_EDGE_CASE_FIXTURE, ...modules });
+  assert.equal(gitIgnorePatternCompileCount() - before, 4);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.filePath), ["foo/bar/baz.js"]);
+});
+
+// A directory-only rule is tested only against directories, so in a root that holds only files no path reaches it.
+// Stable contract: a rule compiles on its first test, so a malformed pattern no path reaches leaves the scan to finish.
+test("a malformed gitignore rule that no path reaches does not stop the scan", () => {
+  const report = analyseProject({ ".gitignore": "[z-a]/\n", "run.ts": "export function run(input: string): unknown {\n  return eval(input);\n}\n" });
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.filePath), ["run.ts"]);
 });
 
 // Fixture purpose: gitignore parser edge cases where git treats escaped `!`, escaped spaces,

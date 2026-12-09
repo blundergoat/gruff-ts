@@ -1,6 +1,6 @@
 ---
 category: verification
-last_reviewed: 2026-11-23
+last_reviewed: 2026-12-09
 ---
 
 # Verification lessons
@@ -60,6 +60,8 @@ last_reviewed: 2026-11-23
 **Evidence:** `src/scoring.ts` + `(search: "function scoringPenaltyMap")` and `(search: "correlated complexity clustering must not add")`; `src/double-cast-and-complexity-scoring.test.ts` + `(search: "clusters correlated complexity penalties by symbol")`; `.goat-flow/learning-loop/decisions/ADR-009-cluster-correlated-complexity-score-penalties.md` + `(search: "score field names and detailed finding array stay unchanged")`; `scripts/preflight-checks.sh` + `(search: "Gruff full-project scan")`.
 
 **Prevention:** In a dirty or multi-agent workspace, finish verification by re-reading the specific edited files and grepping for old contract phrases after the final test run. Pair the normal check command with a final `git status --short` / `git diff -- <files>` review so overwritten code, stale comments, changelog drift, or interleaved changes are caught before close-out.
+
+**Recurrence 2026-12-09:** An in-flight test suite launched the CLI while the security rules were switching from `lineOf` to `findingLocation`. The CLI read a mix of old imports and new exports. Complete related edits before starting the check and discard results from a tree that changed during the run.
 
 ## Lesson: broadening scope can invalidate old suppression-count assertions
 

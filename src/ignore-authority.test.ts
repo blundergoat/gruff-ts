@@ -124,6 +124,24 @@ test("check-ignore keeps explicit files under fallback parents but reports the d
   }
 });
 
+// Launched from `src`, analyse reads the parent project's config, so check-ignore must reach the same verdict there.
+test("check-ignore from a subdirectory reads the project config", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-ci-subdirectory-"));
+  const previous = cwd();
+  try {
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "package.json"), "{}\n");
+    writeFileSync(join(dir, "src/skip.ts"), FLAGGABLE_SOURCE);
+    writeFileSync(join(dir, ".gruff-ts.yaml"), yamlConfigFixture({ paths: { ignore: ["src/skip.ts"] } }));
+    chdir(join(dir, "src"));
+    const results = checkIgnore(["skip.ts"], { ...CHECK_IGNORE_OPTIONS, paths: ["skip.ts"] });
+    assert.deepEqual(results, [{ path: "skip.ts", isIgnored: true, source: "config", pattern: "src/skip.ts" }]);
+  } finally {
+    chdir(previous);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /*
  * Reads back the directories the starter config tells a new user a recursive scan already skips.
  * Invariant: the names come from the rendered seed, so rewording the seed cannot bypass the check.

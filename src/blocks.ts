@@ -54,7 +54,7 @@ interface FunctionBlockScan {
   lines: string[];
   codeLines: string[];
   // One flag per line, true where the line carries code (`codeLineFlags` in parsed-script.ts).
-  isCodeLine: boolean[];
+  isCodeLine: readonly boolean[];
   patterns: RegExp[];
   reExportedNames: ReadonlySet<string>;
 }
@@ -490,6 +490,7 @@ export function measuredOnlyFunctionBlocks(source: string, codeSource: string, p
 /**
  * Prepares the line arrays, code-line flags, regex patterns, and local export names used by block builders.
  * Without parsed, comments and blank lines are excluded from code-line flags, but decorator lines remain countable.
+ * A shared parse lets callers reuse the same scan for matching raw and masked text. Callers must treat that state as immutable.
  *
  * @param source - Raw script text split into lines and inspected for code-line flags.
  * @param codeSource - Masked script text split into code lines and scanned for local re-exports.
@@ -497,13 +498,41 @@ export function measuredOnlyFunctionBlocks(source: string, codeSource: string, p
  * @returns Scan state holding raw lines, masked lines, code-line flags, callable patterns, and re-exported names.
  */
 function functionBlockScan(source: string, codeSource: string, parsed: ParsedScript | undefined): FunctionBlockScan {
-  return {
+  const scans = parsed ? functionBlockScansByParse.get(parsed) ?? new Map<string, { source: string; scan: FunctionBlockScan }>() : undefined;
+  const cached = scans?.get(codeSource);
+  if (cached?.source === source) {
+    return cached.scan;
+  }
+  functionBlockScanBuilds += 1;
+  const scan: FunctionBlockScan = {
     lines: source.split(/\r?\n/),
     codeLines: codeSource.split(/\r?\n/),
     isCodeLine: codeLineFlags(source, parsed),
     patterns: FUNCTION_BLOCK_PATTERNS,
     reExportedNames: collectReExportedNames(codeSource),
   };
+  if (parsed && scans) {
+    scans.set(codeSource, { source, scan });
+    functionBlockScansByParse.set(parsed, scans);
+  }
+  return scan;
+}
+
+// The rule pass, the baseline's declaration spans and changed-region scoping each ask for the same file's scans,
+// keyed by parse and then by the code-source text, so each parse builds one scan per code-source variant.
+const functionBlockScansByParse = new WeakMap<ParsedScript, Map<string, { source: string; scan: FunctionBlockScan }>>();
+
+// Test-visible scan counter backing the scans-per-file assertion; never drives behavior.
+let functionBlockScanBuilds = 0;
+
+/**
+ * Reads how many block scans have been built in this process; tests subtract before/after
+ * snapshots to assert that each analysed file is scanned at most once per code-source variant.
+ *
+ * @returns Total number of scans built by `functionBlockScan` in this process.
+ */
+export function functionBlockScanCount(): number {
+  return functionBlockScanBuilds;
 }
 
 /**

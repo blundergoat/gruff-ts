@@ -3,9 +3,14 @@
 // A scan limited to changed files still needs the surrounding project to identify cycles that include a changed module.
 // Separate fixtures cover deep imports, overlapping cycles and type-only imports.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chdir, cwd } from "node:process";
 import test from "node:test";
+import { rootGraphSourceReadCount } from "./analyser.ts";
 import type { AnalysisReport } from "./cli.ts";
-import { analyseProject } from "./test-fixtures.ts";
+import { analyseProject, analyseProjectInCurrentDirectory, setupAnalyseProjectDirectory } from "./test-fixtures.ts";
 
 // Fixture covers deterministic project graph findings for deep imports and cycles; the deep path
 // and two-file cycle are intentional because the fingerprint contract must stay stable across
@@ -181,6 +186,85 @@ export const value = helper;
   assert.equal(cycles.length, 1);
   assert.equal(cycles[0]?.filePath, "src/cycle/a.ts");
   assert.deepEqual(cycles[0]?.metadata.files, ["src/cycle/a.ts", "src/cycle/sub/b.ts"]);
+});
+
+// Fixture purpose: each way a cycle could change if the root graph read only the scripts a request reaches.
+// One cycle runs through two unrequested files and one closes through a barrel `index.ts`. Another follows `.mjs`
+// specifiers to their `.mts` sources past a same-named `.ts`. A type-only back edge closes no cycle. A `foo.ts` the
+// index does not retain sends `./foo` on to `foo/index.ts`. An over-budget file drops out of the graph. Two cycles are
+// joined by a one-way edge. A gitignored file stays outside the root graph even when a run names it.
+const REACHABLE_GRAPH_FIXTURE: Record<string, string> = {
+  ".gitignore": "ignored/\n",
+  "src/ring/one.ts": `import { two } from "./two";\nexport const one = (): number => two();\n`,
+  "src/ring/two.ts": `import { three } from "./three";\nexport const two = (): number => three();\n`,
+  "src/ring/three.ts": `import { one } from "./one";\nexport const three = (): number => one();\n`,
+  "src/barrel/index.ts": `export { item } from "./item";\n`,
+  "src/barrel/item.ts": `import { label } from ".";\nexport const item = (): string => label;\nexport const label = "item";\n`,
+  "src/esm/left.mts": `import { right } from "./right.mjs";\nexport const left = (): number => right();\n`,
+  "src/esm/right.mts": `import { left } from "./left.mjs";\nexport const right = (): number => left();\n`,
+  "src/esm/left.ts": `export const left = 0;\n`,
+  "src/types/model.ts": `import { helper } from "./helper";\nexport interface Model { value: string }\nexport const build = helper;\n`,
+  "src/types/helper.ts": `import type { Model } from "./model";\nexport const helper = (model: Model): string => model.value;\n`,
+  "generated/shadow/main.ts": `import { foo } from "./foo";\nexport const main = foo;\n`,
+  "generated/shadow/foo.ts": `export const foo = 1;\n`,
+  "generated/shadow/foo/index.ts": `import { main } from "../main";\nexport const foo = main;\n`,
+  "src/big/small.ts": `import { huge } from "./huge";\nexport const small = huge;\n`,
+  "src/big/huge.ts": `import { small } from "./small";\nexport const huge = small;\n${"\n".repeat(60)}`,
+  "src/join/p.ts": `import { q } from "./q";\nexport const p = (): number => q();\n`,
+  "src/join/q.ts": `import { p } from "./p";\nimport { s } from "./s";\nexport const q = (): number => p() + s();\n`,
+  "src/join/r.ts": `import { s } from "./s";\nexport const r = (): number => s();\n`,
+  "src/join/s.ts": `import { r } from "./r";\nexport const s = (): number => r();\n`,
+  "src/plain/target.ts": `import { back } from "../../ignored/back";\nexport const target = back;\n`,
+  "ignored/back.ts": `import { target } from "../src/plain/target";\nexport const back = target;\n`,
+};
+
+// A narrow run reads only the scripts its requested files reach, so it must report exactly the cycles a scan of the
+// whole root reports through each requested file: same members, same order, same anchor line and representative path.
+test("a one-file run reports exactly the root cycles that pass through that file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-ts-reachable-"));
+  const previous = cwd();
+  const budget = { deepScanBudget: { enabled: true, maxLines: 40, maxBytes: 100_000 } } as const;
+  try {
+    setupAnalyseProjectDirectory(dir, REACHABLE_GRAPH_FIXTURE, {});
+    chdir(dir);
+    const full = circularImportFindings(analyseProjectInCurrentDirectory(budget));
+    assert.deepEqual(full.map((finding) => finding.metadata.files), [
+      ["generated/shadow/foo/index.ts", "generated/shadow/main.ts"],
+      ["src/barrel/index.ts", "src/barrel/item.ts"],
+      ["src/esm/left.mts", "src/esm/right.mts"],
+      ["src/join/p.ts", "src/join/q.ts"],
+      ["src/join/r.ts", "src/join/s.ts"],
+      ["src/ring/one.ts", "src/ring/three.ts", "src/ring/two.ts"],
+    ]);
+    for (const path of Object.keys(REACHABLE_GRAPH_FIXTURE).filter((name) => name !== ".gitignore")) {
+      const narrow = circularImportFindings(analyseProjectInCurrentDirectory({ paths: [path], ...budget }));
+      const throughPath = full.filter((finding) => Array.isArray(finding.metadata.files) && finding.metadata.files.includes(path));
+      assert.deepEqual(narrow, throughPath, path);
+    }
+  } finally {
+    chdir(previous);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The cycle-context walk starts at the requested scripts and follows their runtime imports, however large the root grows.
+// Stable contract: config and secret text files, a requested one included, and scripts the request cannot reach stay unread.
+test("a narrow run reads only the scripts its requested files reach when it builds cycle context", () => {
+  const before = rootGraphSourceReadCount();
+  const report = analyseProject(
+    {
+      "src/a.ts": `import { b } from "./b";\nexport const a = (): number => b();\n`,
+      "src/b.ts": `import { a } from "./a";\nexport const b = (): number => a();\n`,
+      "src/caller.ts": `import { a } from "./a";\nexport const caller = a;\n`,
+      "config.json": "{}\n",
+      ".env": "MODE=test\n",
+      "settings.yaml": "mode: test\n",
+    },
+    { paths: ["src/a.ts", "config.json"] },
+  );
+
+  assert.deepEqual(circularImportFindings(report).map((finding) => finding.metadata.files), [["src/a.ts", "src/b.ts"]]);
+  assert.equal(rootGraphSourceReadCount() - before, 2);
 });
 
 test("changed-region diff keeps a cycle through a changed member and suppresses unrelated cycles", () => {

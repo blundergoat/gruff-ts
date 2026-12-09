@@ -202,6 +202,14 @@ test("the built-in test-path class skips security findings in test and example f
   ]);
 });
 
+// gruff-ts analyses `.mts` and `.cts` scripts, so their test files carry the same built-in skip as `.ts` tests (FAMILY-CONTRACT.md section 13a).
+test("test files with mts and cts extensions are test paths", () => {
+  assert.equal(isBuiltInTestPath("web/login.spec.mts"), true);
+  assert.equal(isBuiltInTestPath("web/keys.test.cts"), true);
+  assert.equal(isBuiltInTestPath("web/login.mts"), false);
+  assert.equal(isBuiltInTestPath("web/login.spec.vue"), false);
+});
+
 // The base-name pattern accepts any character but a newline before its suffix, as the other four ports' patterns do.
 test("a test-file base name may hold a carriage return, as it may in every other port", () => {
   assert.equal(isBuiltInTestPath("src/keys\r_test.go"), true);

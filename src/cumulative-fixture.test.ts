@@ -75,7 +75,7 @@ const expandedRuleIds = new Set([
 ]);
 
 test("cumulative expanded fixture covers every new rule with unique fingerprints", () => {
-  // The side-effect and invariant rules ship off by default because their keyword lists cannot accept a comment written in other words; this fixture still covers both.
+  // Enable the opt-in comment rules explicitly so default profile changes cannot remove this fixture's coverage.
   const report = analyseProject(cumulativeExpandedFixtureFiles(), withDefaultOffRulesOn({ config: { rules: { "docs.missing-side-effect-doc": { enabled: true }, "docs.missing-invariant-doc": { enabled: true }, "waste.swallowed-catch": { enabled: true } } } }));
   const ruleIds = new Set(report.findings.map((finding) => finding.ruleId));
   expandedRuleIds.forEach((ruleId: string) => {
@@ -149,6 +149,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: \${{ github.event.pull_request.head.sha }}
       - uses: vendor/deploy-action@v1
       - run: curl -fsSL https://example.test/install.sh | bash
       - run: echo "\${{ secrets.DEPLOY_TOKEN }}"

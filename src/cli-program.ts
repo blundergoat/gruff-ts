@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { cwd } from "node:process";
-import { CONFIG_ERROR_DIAGNOSTIC_TYPE, failedRunReport, projectRootFromTargets, TARGET_ERROR_DIAGNOSTIC_TYPE, targetOutsideLaunchDirectory } from "./analyser.ts";
+import { CONFIG_ERROR_DIAGNOSTIC_TYPE, failedRunReport, projectRootFromTargets, TARGET_ERROR_DIAGNOSTIC_TYPE, targetOutsideLaunchDirectory, targetsFromLaunchDirectory } from "./analyser.ts";
 import { DEFAULT_BASELINE } from "./baseline.ts";
 import { BaselineFileError } from "./baseline-file.ts";
 import { BaselineIdentityError } from "./baseline-identity.ts";
@@ -1399,7 +1399,8 @@ interface ConfiguredSeverities {
  */
 function configuredSeverities(options: AnalysisOptions, command: MinimumSeverityCommand, commanderCommand: Command): ConfiguredSeverities {
   // A scan of a sibling project should use that project's settings even if launched elsewhere.
-  const config = loadConfig(projectRootFromTargets(options.paths), options);
+  // Read a relative `--profile` file from the launch directory, as the analysis itself will, not from that project root.
+  const config = loadConfig(projectRootFromTargets(options.paths), targetsFromLaunchDirectory(options));
   // An explicit --fail-on wins. If neither source sets a gate, keep this command's default.
   const configuredFailOn = commanderCommand.getOptionValueSource("failOn") === "cli" ? undefined : minimumSeverityFor(config, command);
   return {

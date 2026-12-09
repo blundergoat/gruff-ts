@@ -216,6 +216,9 @@ rules:
   # security/error: Flags javascript: URL literals that execute script.
   security.javascript-url:
     enabled: true
+  # security/warning: Flags JWT verification that accepts the none algorithm and unverified claims used beyond logging or choosing the verification key for the same token.
+  security.jwt-verify-bypass:
+    enabled: true
   # security/error: Flags Function constructor dynamic code execution.
   security.new-function:
     enabled: true
@@ -224,6 +227,9 @@ rules:
     enabled: false
   # security/warning: Flags external input sent to filesystem path sinks.
   security.path-traversal-candidate:
+    enabled: true
+  # security/warning: Flags http:// URLs naming a remote host that reach fetch, axios, got, ky, superagent, undici or the http module.
+  security.plaintext-transport-literal:
     enabled: true
   # security/error: Flags package scripts that pipe remote content to a shell.
   security.remote-install-script:
@@ -239,6 +245,9 @@ rules:
     enabled: true
   # security/warning: Flags thrown non-Error values.
   security.throw-non-error:
+    enabled: true
+  # security/warning: Flags a computed HMAC, or a computed hash beside a secret name, compared with ===, ==, !== or !=.
+  security.timing-safe-comparison:
     enabled: true
   # security/warning: Flags external input reaching unsafe deserialization or dynamic code-loading sinks.
   security.unsafe-deserialization:

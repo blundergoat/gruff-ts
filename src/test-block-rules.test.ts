@@ -55,6 +55,25 @@ it("distinct keys", () => { check(obj["left"]).toBe(obj["rght"]); });
   assert.deepEqual(report.findings.filter((row) => row.ruleId === "test-quality.trivial-assertion").map((row) => row.line), [3, 8]);
 });
 
+// A comment's carriage return was masked to a space, so with Windows line endings every operand after a comment was
+// read one character late: two different operands both became `.x)` and looked identical.
+test("trivial assertions read the right operands after a comment in a CRLF file", () => {
+  const source = [
+    "import { expect, test } from \"vitest\";",
+    "test(\"compares fields\", () => {",
+    "  // compare the copies",
+    "  expect(a.x).toBe(b.x);",
+    "});",
+    "test(\"same value\", () => {",
+    "  // compare to itself",
+    "  expect(total).toBe(total);",
+    "});",
+    "",
+  ].join("\r\n");
+  const report = analyseFixture(source, { fileName: "fields.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion").map(row => row.line), [6]);
+});
+
 test("ordinary assertions compare the original strings and property keys", () => {
   const report = analyseFixture(`import { test, expect } from "vitest";
 import assert from "node:assert/strict";

@@ -135,22 +135,38 @@ export function parseScript(file: ParsedScriptInput, source: string): ParsedScri
  * @returns Text with decorator characters replaced by spaces except for CR and LF.
  */
 export function maskDecorators(text: string, parsed: ParsedScript): string {
-  const characters = text.split("");
+  return blankRanges(text, decoratorRanges(parsed));
+}
+
+// A half-open span of source offsets to blank, from `start` up to but not including `end`.
+interface BlankRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Collects the span of every decorator in the parse, nested decorators included.
+ *
+ * @param parsed - the shared parse whose decorators are collected
+ * @returns One span per decorator in visit order; spans may overlap when a decorator's arguments hold another decorator.
+ */
+function decoratorRanges(parsed: ParsedScript): BlankRange[] {
+  const ranges: BlankRange[] = [];
   /**
-   * Visits a syntax node and its descendants, blanking decorator spans in the shared buffer to preserve source offsets.
+   * Visits a syntax node and its descendants, recording each decorator's span.
    *
    * @param node - syntax node inspected for a decorator and traversed recursively
-   * @returns Nothing. Replaces decorator characters in the shared buffer with spaces while keeping line breaks.
+   * @returns Nothing. Appends decorator spans to the shared list.
    */
   const visit = (node: TsNode): void => {
     // A decorator's span runs from its at sign to the end of its expression, arguments included.
     if (node.kind === typescriptSyntax.SyntaxKind.Decorator) {
-      blankRange(characters, node.getStart(parsed.sourceFile), node.end);
+      ranges.push({ start: node.getStart(parsed.sourceFile), end: node.end });
     }
     node.forEachChild(visit);
   };
   parsed.sourceFile.forEachChild(visit);
-  return characters.join("");
+  return ranges;
 }
 
 /**
@@ -162,31 +178,52 @@ export function maskDecorators(text: string, parsed: ParsedScript): string {
  * @param parsed - the shared parse of source; without it decorators are not recognised and count as code
  * @returns - one flag per LF- or CRLF-delimited line in source order. Empty source returns one false flag.
  */
-export function codeLineFlags(source: string, parsed?: ParsedScript): boolean[] {
-  const characters = source.split("");
-  for (const comment of commentRecords(source)) {
-    blankRange(characters, comment.startIndex, comment.kind === "block" ? Math.min(source.length, comment.endIndex + 1) : comment.endIndex);
+export function codeLineFlags(source: string, parsed?: ParsedScript): readonly boolean[] {
+  const cached = parsed ? codeLineFlagsByParse.get(parsed) : undefined;
+  if (cached?.source === source) {
+    return cached.flags;
   }
-  const withoutComments = characters.join("");
-  const code = parsed ? maskDecorators(withoutComments, parsed) : withoutComments;
-  return code.split(/\r?\n/).map((line) => line.trim() !== "");
+  const ranges: BlankRange[] = commentRecords(source).map((comment) => ({
+    start: comment.startIndex,
+    end: comment.kind === "block" ? Math.min(source.length, comment.endIndex + 1) : comment.endIndex,
+  }));
+  if (parsed) {
+    ranges.push(...decoratorRanges(parsed));
+  }
+  const flags = blankRanges(source, ranges).split(/\r?\n/).map((line) => line.trim() !== "");
+  if (parsed) {
+    codeLineFlagsByParse.set(parsed, { source, flags });
+  }
+  return flags;
 }
 
+// The block scans, the line rules and the project index all read one file's flags, so each parse keeps them.
+// Other text under the same parse is computed afresh and replaces them.
+const codeLineFlagsByParse = new WeakMap<ParsedScript, { source: string; flags: readonly boolean[] }>();
+
 /**
- * Replaces non-newline characters in place with spaces across a half-open range.
- * Preserves CR and LF so line numbers stay fixed for LF- and CRLF-delimited text.
+ * Replaces every character inside the ranges with a space, except CR and LF, so offsets and line numbers stay fixed.
+ * Overlapping ranges blank their union, and the parts of a range past the end of text are ignored.
+ * The result is deterministic: it depends on the union of the ranges, not their order, and the caller's list keeps its order.
  *
- * @param characters - mutable character array modified in place
- * @param start - zero-based starting index, inclusive, where blanking begins
- * @param end - zero-based ending index, exclusive, bounded by the array length
- * @returns Nothing. Mutates `characters` in place with spaces from `start` up to `end`, leaving `\n` and `\r` intact.
+ * @param text - text to mask
+ * @param ranges - half-open spans of offsets into text, in any order
+ * @returns Text of the same length with the ranges blanked.
  */
-function blankRange(characters: string[], start: number, end: number): void {
-  for (let index = start; index < end && index < characters.length; index += 1) {
-    if (characters[index] !== "\n" && characters[index] !== "\r") {
-      characters[index] = " ";
+function blankRanges(text: string, ranges: BlankRange[]): string {
+  const pieces: string[] = [];
+  let cursor = 0;
+  for (const range of [...ranges].sort((left, right) => left.start - right.start)) {
+    // An earlier comment or decorator may already cover part of this range. Copy each source position only once.
+    const start = Math.max(range.start, cursor);
+    const end = Math.min(range.end, text.length);
+    if (end > start) {
+      pieces.push(text.slice(cursor, start), text.slice(start, end).replace(/[^\r\n]/g, " "));
+      cursor = end;
     }
   }
+  pieces.push(text.slice(cursor));
+  return pieces.join("");
 }
 
 /**

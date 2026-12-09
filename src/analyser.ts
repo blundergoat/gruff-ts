@@ -8,6 +8,7 @@ import { cwd } from "node:process";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { recordHistory, sortedUniqueFindings } from "./baseline.ts";
 import { declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
+import { scanFilesWithWorkers, type FileScanMessage } from "./file-scan-workers.ts";
 import { applyBaselineOptions, type BaselineApplication } from "./baseline-options.ts";
 import { CHANGED_REGION_DIAGNOSTIC_TYPE, ChangedRegionError, changedRegionScope, filterChangedFindings, filterScopedDiagnostics, type ChangedRegionScope } from "./changed-regions.ts";
 import { defaultConfigPath, loadConfig, optionBoolean, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
@@ -19,7 +20,7 @@ import { makeFinding } from "./findings.ts";
 import { applyConfiguredSeverity, finding, parameterNames } from "./findings-helpers.ts";
 import { commentRecords, type CommentRecord } from "./comment-scanner.ts";
 import { catalogueConfidence } from "./rules.ts";
-import { analyseArchitectureRules, analyseCircularImportRule, buildProjectIndex, CIRCULAR_IMPORT_RULE_ID, extractImportStatements, isProductionSourcePath, isTestPath, type ProjectSource } from "./project-rules.ts";
+import { analyseArchitectureRules, analyseCircularImportRule, buildProjectIndex, CIRCULAR_IMPORT_RULE_ID, extractImportStatements, importEdgesForSource, isProductionSourcePath, isTestPath, type ProjectSource } from "./project-rules.ts";
 import { analyseBlockMeasures, analyseBlockRules, type BlockRuleContext, blockRuleContext, type FunctionBlock, functionBlocks, measuredOnlyFunctionBlocks } from "./blocks.ts";
 import { bandedFields, LOWER_BAND_FILE, SPLIT_FILE } from "./limit-band.ts";
 import { analyseClassRules } from "./class-rules.ts";
@@ -28,6 +29,9 @@ import { analyseCommentQualityRules } from "./comment-rules.ts";
 import { analyseDocRules, analyseFileOverviewDoc, analyseInterfaceDocs } from "./doc-rules.ts";
 import { analyseLineRules } from "./line-rules.ts";
 import { analyseSecurityFlow } from "./security-flow-rules.ts";
+import { analyseJwtVerifyBypass } from "./security-jwt-rule.ts";
+import { analysePlaintextTransport } from "./security-plaintext-rule.ts";
+import { analyseTimingSafeComparison } from "./security-timing-rule.ts";
 import { pushIdentifierQualityAt, pushShortVariableAt } from "./naming-pushers.ts";
 import { analyseTestBlock, analyseVitestRegistrations } from "./test-block-rules.ts";
 import { analyseDuplicateTestGroups } from "./duplicate-test-group-rules.ts";
@@ -72,7 +76,7 @@ export function analyse(requestedOptions: AnalysisOptions): AnalysisReport {
     }
     return failedRunReport(preparation.projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, error.message);
   }
-  const run = completeAnalysis(preparation, options, "diagnose", changedScope);
+  const run = completeAnalysis(preparation, options, "diagnose", changedScope, true);
   const changedResult = filterChangedFindings(run.baselineResult.findings, changedScope, run.scanned.sources);
 
   // Generation uses the full scan, so errors anywhere in that scan must stay visible.
@@ -156,9 +160,10 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
 /**
  * Choose the directory that owns the user's scan configuration, Git diff, and report paths.
  * Project markers keep the same files relative to the same directory across launches.
+ * In an unmarked tree, local targets use the launch directory and external targets use their common directory.
  *
  * @param paths - Scan targets resolved from the launch directory. An empty list scans that directory.
- * @returns The marked launch project for local targets, otherwise the target project. For unmarked trees, the launch directory for local targets and the common directory for external ones.
+ * @returns The launch project's root for local targets, or the target project's root for external targets.
  * @throws When targets cannot share a filesystem root.
  */
 export function projectRootFromTargets(paths: string[]): string {
@@ -249,7 +254,7 @@ function hasProjectMarker(directory: string): boolean {
  * @param options - Scan options with paths from the command line. Omitted baseline and history options stay omitted.
  * @returns The original options for a local scan, or a copy with absolute targets and baseline and history paths pointing to the same files.
  */
-function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOptions {
+export function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOptions {
   const launchDirectory = cwd();
   const projectRoot = projectRootFromTargets(options.paths);
   // At the project root, relative options and operands already name the intended files.
@@ -326,6 +331,7 @@ function withCatalogueConfidence(finding: Finding): Finding {
  * @param options - scope and baseline choices. An unset baseline path lets the scan use the project's default when enabled.
  * @param unusableBaseline - `throw` lets the hook report a refusal. `diagnose` keeps findings and adds a fatal baseline diagnostic.
  * @param changedScope - optional changed-region scope indicating which files need retained source and AST snapshots for symbol expansion
+ * @param mayUseWorkers - true lets an unscoped scan use worker threads; the hook leaves it false and scans on the main thread
  * @returns Findings, diagnostics, and suppression counts for rendering. An empty findings list can still have diagnostics.
  * @throws {BaselineFileError} - a baseline file failure in throw mode.
  */
@@ -334,11 +340,12 @@ function completeAnalysis(
   options: AnalysisOptions,
   unusableBaseline: "throw" | "diagnose" = "throw",
   changedScope?: ChangedRegionScope,
+  mayUseWorkers = false,
 ): AnalysisRun {
   const { projectRoot, config, diagnostics, discovery } = preparation;
   pushMissingPathDiagnostics(discovery.missingPaths, diagnostics);
 
-  const scanned = scanDiscoveredSources(discovery.files, config, diagnostics, changedScope);
+  const scanned = scanDiscoveredSources(discovery.files, config, diagnostics, changedScope, mayUseWorkers);
   const allFindings = sortedUniqueFindings([
     ...scanned.findings,
     ...analyseProjectIndex(projectRoot, options, discovery.files, scanned.projectSources, config).filter((finding) => ruleEnabled(config, finding.ruleId)),
@@ -473,6 +480,25 @@ interface DiscoverySummary {
   notes: ScanSurfaceNote[];
 }
 
+// Everything the run keeps from one file, in the order the per-file steps produced it.
+// Invariant: apart from a parsed tree, which only a changed-region scan keeps and which never leaves its thread, it holds
+// plain data, because a worker thread sends it to the main thread by structured clone.
+export interface FileScan {
+  diagnostics: RunDiagnostic[];
+  notes: ScanSurfaceNote[];
+  findings: Finding[];
+  // True when the file is skipped as non-text, or could not be read or finish its analysis.
+  isUnreadable: boolean;
+  // True when a script finished its scan and counts toward the analysed-file total.
+  isEvaluated: boolean;
+  // True when a caught error ended the scan; a worker's scan of such a file is repeated on the main thread.
+  isInterrupted: boolean;
+  projectSource?: ProjectSource;
+  declarationSpans?: DeclarationSpan[];
+  // Source kept for inline suppression, with the parsed tree only when changed-region expansion needs it.
+  retained?: { source: string; parsed?: ParsedScript };
+}
+
 // Output of the per-file scan pass - both the findings produced and the cached source bodies that
 // later project-level rules need to operate against the deterministic stable shape used by baselines.
 // Contract invariant: `notes` records non-text scan-surface changes without changing finding order.
@@ -534,13 +560,14 @@ function pushMissingPathDiagnostics(missingPaths: string[], diagnostics: RunDiag
 /**
  * Read and scan inputs in stable discovery order so that project-index snapshots keep their graph anchors.
  *
- * A file that overflows the stack gets a parse-error diagnostic and any other caught failure a read-error; the remaining files are still scanned.
- * Computes declaration spans per file so parsed syntax trees can be garbage-collected immediately on large repositories.
+ * Per-file failures become diagnostics so the remaining files can still be scanned.
+ * Declaration spans keep baseline matching independent of retained syntax trees. Worker results merge in discovery order.
  *
  * @param files - discovered inputs in a stable order. An empty list leaves the scan with no files to score.
  * @param config - scan budget, rule settings and project-source selection settings
  * @param diagnostics - caller's array for budget, parser, NUL-byte, unknown-suppression and caught file-scan diagnostics
  * @param changedScope - optional changed-region scope naming files that must retain source and parsed ASTs after per-file analysis
+ * @param mayUseWorkers - true lets a scan with no changed-region scope use worker threads; false keeps every file on the main thread
  * @returns Findings, evaluated and unreadable file counts, project snapshots, minimal retained sources, declaration spans, and non-text skip notes.
  */
 function scanDiscoveredSources(
@@ -548,65 +575,132 @@ function scanDiscoveredSources(
   config: Config,
   diagnostics: RunDiagnostic[],
   changedScope?: ChangedRegionScope,
+  mayUseWorkers = false,
 ): SourceScanResult {
-  const findings: Finding[] = [];
-  let evaluatedFiles = 0;
-  let unreadableFiles = 0;
-  const projectSources: ProjectSource[] = [];
-  const sources = new Map<string, { file: SourceFile; source: string; parsed?: ParsedScript }>();
-  const spansByFile = new Map<string, DeclarationSpan[]>();
-  const notes: ScanSurfaceNote[] = [];
-  // Check each supported input so one unreadable file can be diagnosed without discarding the other files' findings.
-  for (const file of files) {
-    let phase: "read" | "parse" | "analyse" = "read";
-    try {
-      const fileBytes = readFileSync(file.absolutePath);
-      if (unreadableSource(file, fileBytes, diagnostics, notes)) {
-        unreadableFiles += 1;
-        continue;
-      }
-      const source = fileBytes.toString("utf8");
-      const budgetDiagnostic = deepScanBudgetDiagnostic(file, source, config);
-      // Warn about misspelled suppression IDs even when the file exceeds the structural scan budget.
-      for (const diagnostic of unknownGruffSuppressions(file, source)) diagnostics.push(diagnostic);
-      // Over-budget scripts skip parsing and project snapshots but still get enabled text checks. Other scripts share one parse.
-      phase = "parse";
-      const parsed = budgetDiagnostic ? undefined : parseScript(file, source);
-      phase = "analyse";
-      // The user can still see text findings from a script that exceeds the deep-scan budget.
-      if (budgetDiagnostic) {
-        diagnostics.push(budgetDiagnostic);
-      } else {
-        // Retain files that can contribute to cross-file findings such as import cycles.
-        if (shouldRetainProjectSource(file, source)) {
-          projectSources.push(projectSource(file, source, parsed));
-        }
-        if (parsed) {
-          spansByFile.set(file.displayPath, fileDeclarationSpans(source, parsed));
-        }
-        diagnostics.push(...(parsed?.diagnostics ?? []));
-      }
-      const fileFindings = analyseSource(file, source, config, budgetDiagnostic === undefined, parsed);
-      findings.push(...fileFindings);
-      // Retain full AST snapshots only for files needed by changed-region symbol expansion, and raw text only when inline suppression applies.
-      if (shouldRetainParsedForChangedScope(file.displayPath, changedScope)) {
-        sources.set(file.displayPath, { file, source, ...(parsed ? { parsed } : {}) });
-      } else if (fileFindings.some((entry) => isInlineSuppressionRelevantRule(entry.ruleId))) {
-        sources.set(file.displayPath, { file, source });
-      }
-      // Text assets can produce findings, but only evaluated scripts contribute to the file count used for scoring.
-      if (file.isScript) {
-        evaluatedFiles += 1;
-      }
-    } catch (error) {
-      // For example, deeply nested source can exhaust the parser stack. Report the file and the phase that failed.
-      const diagnostic = interruptedScanDiagnostic(file, phase, error);
-      diagnostics.push(diagnostic);
-      // Count files the scan could not read or finish analysing separately from syntax errors.
-      if (diagnostic.diagnosticType === "read-error") unreadableFiles += 1;
-    }
+  const result: SourceScanResult = {
+    findings: [],
+    evaluatedFiles: 0,
+    unreadableFiles: 0,
+    projectSources: [],
+    sources: new Map(),
+    declarationSpans: new Map(),
+    notes: [],
+  };
+  // A changed-region scan keeps parsed trees, which cannot leave the thread that built them.
+  const workerScans = mayUseWorkers && changedScope === undefined ? scanFilesWithWorkers(files, config, (file) => scanSourceFile(file, config)) : [];
+  for (const [index, file] of files.entries()) {
+    // A file a worker did not finish, or whose worker scan stopped on an error, is scanned here, so the main thread decides its diagnostic.
+    mergeFileScan(result, diagnostics, file, workerScans[index] ?? scanSourceFile(file, config, changedScope));
   }
-  return { findings, evaluatedFiles, unreadableFiles, projectSources, sources, declarationSpans: spansByFile, notes };
+  return result;
+}
+
+/**
+ * Build the message a worker thread sends for one file: its scan, or only its index when the scan stopped on an error.
+ * A worker's stack is a third of the main thread's, so a scan that ran out of stack there is left for the main thread to repeat.
+ *
+ * @param index - the file's position in the run's input order
+ * @param file - the discovered file to scan
+ * @param config - the run's scan budget, rule settings and project-source selection settings
+ * @returns The index with the file's scan, or the index alone when the main thread must scan the file itself.
+ */
+export function workerFileScanMessage(index: number, file: SourceFile, config: Config): FileScanMessage {
+  const scan = scanSourceFile(file, config);
+  return scan.isInterrupted ? { index } : { index, scan };
+}
+
+/**
+ * Append one file's scan to the run's result in the order the per-file steps produced it.
+ * Invariant: merging a file does not depend on the runtime's function argument limit.
+ *
+ * @param result - the run's accumulated scan result, extended in place
+ * @param diagnostics - caller's diagnostic array, extended with the file's diagnostics in their original order
+ * @param file - the discovered file the scan belongs to; retained records and project snapshots point at this object
+ * @param scan - the file's scan from the main thread or a worker
+ * @returns Nothing. Extends result and diagnostics with the file's contributions.
+ */
+function mergeFileScan(result: SourceScanResult, diagnostics: RunDiagnostic[], file: SourceFile, scan: FileScan): void {
+  for (const diagnostic of scan.diagnostics) {
+    diagnostics.push(diagnostic);
+  }
+  result.notes.push(...scan.notes);
+  for (const finding of scan.findings) {
+    result.findings.push(finding);
+  }
+  if (scan.isUnreadable) {
+    result.unreadableFiles += 1;
+  }
+  if (scan.projectSource) {
+    result.projectSources.push({ ...scan.projectSource, file });
+  }
+  if (scan.declarationSpans) {
+    result.declarationSpans.set(file.displayPath, scan.declarationSpans);
+  }
+  if (scan.retained) {
+    result.sources.set(file.displayPath, { file, ...scan.retained });
+  }
+  if (scan.isEvaluated) {
+    result.evaluatedFiles += 1;
+  }
+}
+
+/**
+ * Read, parse and analyse one discovered file, collecting everything the run keeps from it.
+ * A caught failure ends the file's scan with a diagnostic, and the parts produced before it stay in the result.
+ *
+ * @param file - discovered input to scan
+ * @param config - scan budget, rule settings and project-source selection settings
+ * @param changedScope - optional changed-region scope; a file it names keeps its source and parsed tree
+ * @returns The file's diagnostics, notes, findings, project snapshot, declaration spans, retained source and counts.
+ */
+export function scanSourceFile(file: SourceFile, config: Config, changedScope?: ChangedRegionScope): FileScan {
+  const scan: FileScan = { diagnostics: [], notes: [], findings: [], isUnreadable: false, isEvaluated: false, isInterrupted: false };
+  let phase: "read" | "parse" | "analyse" = "read";
+  try {
+    const fileBytes = readFileSync(file.absolutePath);
+    if (unreadableSource(file, fileBytes, scan.diagnostics, scan.notes)) {
+      scan.isUnreadable = true;
+      return scan;
+    }
+    const source = fileBytes.toString("utf8");
+    const budgetDiagnostic = deepScanBudgetDiagnostic(file, source, config);
+    // Warn about misspelled suppression IDs even when the file exceeds the structural scan budget.
+    for (const diagnostic of unknownGruffSuppressions(file, source)) scan.diagnostics.push(diagnostic);
+    // Over-budget scripts skip parsing and project snapshots but still get enabled text checks. Other scripts share one parse.
+    phase = "parse";
+    const parsed = budgetDiagnostic ? undefined : parseScript(file, source);
+    phase = "analyse";
+    // The user can still see text findings from a script that exceeds the deep-scan budget.
+    if (budgetDiagnostic) {
+      scan.diagnostics.push(budgetDiagnostic);
+    } else {
+      // Retain files that can contribute to cross-file findings such as import cycles.
+      if (shouldRetainProjectSource(file, source)) {
+        scan.projectSource = projectSource(file, source, parsed);
+      }
+      if (parsed) {
+        scan.declarationSpans = fileDeclarationSpans(source, parsed);
+      }
+      scan.diagnostics.push(...(parsed?.diagnostics ?? []));
+    }
+    scan.findings = analyseSource(file, source, config, budgetDiagnostic === undefined, parsed);
+    // Retain full AST snapshots only for files needed by changed-region symbol expansion, and raw text only when inline suppression applies.
+    if (shouldRetainParsedForChangedScope(file.displayPath, changedScope)) {
+      scan.retained = { source, ...(parsed ? { parsed } : {}) };
+    } else if (scan.findings.some((entry) => isInlineSuppressionRelevantRule(entry.ruleId))) {
+      scan.retained = { source };
+    }
+    // Text assets can produce findings, but only evaluated scripts contribute to the file count used for scoring.
+    scan.isEvaluated = file.isScript;
+  } catch (error) {
+    // For example, deeply nested source can exhaust the parser stack. Report the file and the phase that failed.
+    const diagnostic = interruptedScanDiagnostic(file, phase, error);
+    scan.diagnostics.push(diagnostic);
+    // Count files the scan could not read or finish analysing separately from syntax errors.
+    scan.isUnreadable = diagnostic.diagnosticType === "read-error";
+    scan.isInterrupted = true;
+  }
+  return scan;
 }
 
 /**
@@ -940,33 +1034,97 @@ function shouldBuildRootCircularContext(projectRoot: string, options: AnalysisOp
 function rootCircularImportFindings(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[], config: Config): Finding[] {
   const requestedFiles = new Set(scopedFiles.map((file) => file.displayPath));
   const rootDiscovery = discoverSources(projectRoot, { ...options, paths: [] }, config);
-  const rootProjectSources = graphProjectSources(rootDiscovery.files, config);
+  const rootProjectSources = reachableGraphProjectSources(rootDiscovery.files, requestedFiles, config);
   const findings: Finding[] = [];
   analyseCircularImportRule(buildProjectIndex(rootProjectSources), findings);
   return findings.filter((finding) => circularImportFindingTouchesRequestedFile(finding, requestedFiles));
 }
 
+// Root scripts and cached candidate lookups, both keyed by display path.
+// An undefined cache entry means a path was checked and supplied no usable project snapshot.
+interface GraphSourceReader {
+  scripts: Map<string, SourceFile>;
+  retained: Map<string, ProjectSource | undefined>;
+  config: Config;
+}
+
 /**
- * Read root-context candidates from files and collect retained script snapshots that satisfy the deep-scan budget.
- * Unreadable or unprocessable candidates are skipped; the primary scoped scan owns requested-file diagnostics.
+ * Build the runtime import graph reachable from the requested files. Only that portion can contain cycles through those files.
+ * Probe candidates in the full project's resolution order, so a narrow scan resolves competing imports the same way.
  *
- * @param files - discovered root-level source candidates to read from disk
+ * @param files - root discovery result; only its scripts can be read
+ * @param requestedFiles - display paths of the scoped request, where the walk starts
  * @param config - scan configuration supplying deep-scan budget limits
- * @returns Retained project-index snapshots for readable, within-budget scripts.
+ * @returns Retained project-index snapshots for the requested scripts and every script their runtime imports reach.
  */
-function graphProjectSources(files: SourceFile[], config: Config): ProjectSource[] {
-  const projectSources: ProjectSource[] = [];
-  for (const file of files) {
-    try {
-      const source = readFileSync(file.absolutePath, "utf8");
-      if (!deepScanBudgetDiagnostic(file, source, config) && shouldRetainProjectSource(file, source)) {
-        projectSources.push(projectSource(file, source));
+function reachableGraphProjectSources(files: SourceFile[], requestedFiles: Set<string>, config: Config): ProjectSource[] {
+  const reader: GraphSourceReader = {
+    scripts: new Map(files.filter((file) => file.isScript).map((file) => [file.displayPath, file])),
+    retained: new Map(),
+    config,
+  };
+  const retainedPaths = { has: (path: string): boolean => readGraphSource(reader, path) !== undefined };
+  const reached = [...requestedFiles].filter((path) => retainedPaths.has(path));
+  const reachedPaths = new Set(reached);
+  // New runtime dependencies extend the queue. Each path is visited once, even when its imports lead back to the request.
+  for (let next = 0; next < reached.length; next += 1) {
+    const source = readGraphSource(reader, reached[next] ?? "");
+    for (const edge of source ? importEdgesForSource(source, retainedPaths) : []) {
+      // Type-only imports are erased at compile time, so the cycle rule never follows them either.
+      if (!edge.isTypeOnly && edge.targetPath !== undefined && !reachedPaths.has(edge.targetPath)) {
+        reachedPaths.add(edge.targetPath);
+        reached.push(edge.targetPath);
       }
-    } catch {
-      // Root context is supplemental; the primary scan reports requested-file failures, so this pass adds no duplicate diagnostic.
     }
   }
-  return projectSources;
+  return reached.flatMap((path) => reader.retained.get(path) ?? []);
+}
+
+/**
+ * Read one root script for the graph walk on first request and remember the result for every later import that names it.
+ * Unreadable or unprocessable scripts count as not retained; the primary scoped scan owns requested-file diagnostics.
+ *
+ * @param reader - the walk's discovered scripts and the results read so far
+ * @param path - display path an import or the request names
+ * @returns The script's project-index snapshot when it is a readable, within-budget script the index retains; otherwise undefined.
+ */
+function readGraphSource(reader: GraphSourceReader, path: string): ProjectSource | undefined {
+  if (!reader.retained.has(path)) {
+    const file = reader.scripts.get(path);
+    reader.retained.set(path, file ? graphProjectSource(file, reader.config) : undefined);
+  }
+  return reader.retained.get(path);
+}
+
+/**
+ * Read one root script and keep its project-index snapshot when it is within the deep-scan budget and the index retains it.
+ *
+ * @param file - discovered root script to read from disk
+ * @param config - scan configuration supplying deep-scan budget limits
+ * @returns The script's snapshot, or undefined when it cannot be read, exceeds the budget, or the index does not retain it.
+ */
+function graphProjectSource(file: SourceFile, config: Config): ProjectSource | undefined {
+  rootGraphSourceReads += 1;
+  try {
+    const source = readFileSync(file.absolutePath, "utf8");
+    return !deepScanBudgetDiagnostic(file, source, config) && shouldRetainProjectSource(file, source) ? projectSource(file, source) : undefined;
+  } catch {
+    // Root context is supplemental; the primary scan reports requested-file failures, so this pass adds no duplicate diagnostic.
+    return undefined;
+  }
+}
+
+// Test-visible read counter backing the reachable-files assertion; never drives behavior.
+let rootGraphSourceReads = 0;
+
+/**
+ * Reads how many root scripts the cycle-context walk has read in this process; tests subtract before/after
+ * snapshots to assert that a narrow run reads only the scripts its requested files reach.
+ *
+ * @returns Total number of files read by the root graph walk in this process.
+ */
+export function rootGraphSourceReadCount(): number {
+  return rootGraphSourceReads;
 }
 
 /**
@@ -1274,6 +1432,12 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   runRulePass(config, "waste.unused-import", () => analyseUnusedImports(file, codeSource, source, findings, parsed, comments));
   runRuleGroupPass(config, LINE_RULE_IDS, () => analyseLineRules(file, source, codeSource, config, findings, parsed));
   runRuleGroupPass(config, SECURITY_FLOW_RULE_IDS, () => analyseSecurityFlow(file, source, findings, parsed?.sourceFile));
+  // The rubric rules need reliable AST positions. Errors on a clean parse reach the file scan so workers can retry.
+  if (parsed && parsed.diagnostics.length === 0) {
+    runRulePass(config, "security.jwt-verify-bypass", () => analyseJwtVerifyBypass(file, parsed.sourceFile, findings));
+    runRulePass(config, "security.plaintext-transport-literal", () => analysePlaintextTransport(file, parsed.sourceFile, findings));
+    runRulePass(config, "security.timing-safe-comparison", () => analyseTimingSafeComparison(file, parsed.sourceFile, findings));
+  }
   runRulePass(config, "waste.unreachable-code", () => analyseUnreachable(file, codeSource, findings));
   // Without a parse, skip docblock checks because they need reliable callable signatures.
   runRuleGroupPass(config, DOCBLOCK_RULE_IDS, () => {

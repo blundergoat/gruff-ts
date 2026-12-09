@@ -27,7 +27,7 @@ Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than 
 | Runtime dependencies | `commander`, `tsx`, and `typescript` |
 | Package | `@blundergoat/gruff-ts` |
 | Binary | `gruff-ts` |
-| Rule catalogue | 81 rules across 11 pillars |
+| Rule catalogue | 84 rules across 11 pillars |
 | Primary config | `.gruff-ts.yaml`; `.gruff.json`, `.gruff.yaml`, and `.gruff.yml` are fallback files |
 | Analysis schema | `gruff.analysis.v3` |
 | Summary schema | `gruff.summary.v3` |
@@ -236,7 +236,7 @@ Semantics:
 
 ## Rules And Pillars
 
-The current catalogue contains 81 rules:
+The current catalogue contains 84 rules:
 
 | Pillar | Rules |
 | --- | ---: |
@@ -247,7 +247,7 @@ The current catalogue contains 81 rules:
 | `maintainability` | 8 |
 | `modernisation` | 9 |
 | `naming` | 3 |
-| `security` | 23 |
+| `security` | 26 |
 | `sensitive-data` | 8 |
 | `size` | 3 |
 | `test-quality` | 6 |
