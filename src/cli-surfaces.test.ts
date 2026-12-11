@@ -105,7 +105,7 @@ test("list-rules <ruleId> renders JSON envelope with tool + rule + configKeys", 
 // A rule that ships off by default (ADR-021) says so on both detail surfaces. Spawns the built binary three times.
 // Stable contract: the JSON enabled key's default agrees with `defaultEnabled`, and the text card names the default.
 test("list-rules <ruleId> shows an off-by-default rule as off in both formats", () => {
-  const offRule = "security.open-redirect-candidate";
+  const offRule = "waste.swallowed-catch";
   const payload = JSON.parse(execFileSync("./bin/gruff-ts", ["list-rules", offRule, "--format=json"], { encoding: "utf8" }));
   assert.equal(payload.rule?.defaultEnabled, false);
   const enabledKey = payload.rule.configKeys.find((entry: { key: string }) => entry.key === `rules.${offRule}.enabled`);
@@ -689,6 +689,7 @@ test("the launcher finds a hoisted tsx for a scoped install run from another dir
     mkdirSync(join(packageDir, "bin"), { recursive: true });
     mkdirSync(join(packageDir, "src"), { recursive: true });
     copyFileSync(join(REPO_ROOT, "bin/gruff-ts"), join(packageDir, "bin", "gruff-ts"));
+    copyFileSync(join(REPO_ROOT, "bin/gruff-ts.mjs"), join(packageDir, "bin", "gruff-ts.mjs"));
     writeFileSync(join(packageDir, "src", "cli.ts"), "const marker: string = \"scoped-launch-ok\";\nconsole.log(marker);\n");
     symlinkSync(join(REPO_ROOT, "node_modules", "tsx"), join(root, "node_modules", "tsx"));
 

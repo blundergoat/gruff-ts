@@ -11,7 +11,7 @@ import { pushIdentifierQualityAt, pushShortVariableAt } from "./naming-pushers.t
 import { codeLineFlags, type ParsedScript } from "./parsed-script.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { analyseReliabilityLine, analyseSwallowedCatches, analyseDoubleCasts, analyseTypeSafetyLine, analyseUselessCatches } from "./safety-rules.ts";
-import { analyseSecurityFlowLine } from "./security-flow-rules.ts";
+import { analyseSecurityFlowLine, fixedRedirectLines, isImportedCalleeShadowed } from "./security-flow-rules.ts";
 import { codeLineForMatching } from "./source-text.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
 
@@ -21,6 +21,8 @@ const typescriptSyntax = require("typescript") as typeof import("typescript");
 
 type TsSourceFile = import("typescript").SourceFile;
 type TsNode = import("typescript").Node;
+type TsExpression = import("typescript").Expression;
+type MarkupDefinition = import("typescript").VariableDeclaration | import("typescript").ParameterDeclaration | import("typescript").FunctionDeclaration;
 
 // Descriptor for one regex-backed line rule. `pattern` is the cheap test and `globalPattern`
 // (optional) is used when the rule needs all matches for emission, not just the first hit.
@@ -52,8 +54,9 @@ interface LineRuleContext {
   lineNumber: number;
   config: Config;
   findings: Finding[];
-  // 1-based lines whose only `.innerHTML =` assignments take a plain string or a template without substitutions.
+  // 1-based lines whose only `.innerHTML =` assignments have local evidence for safe markup.
   fixedInnerHtmlLines: ReadonlySet<number>;
+  localRedirectLines: ReadonlySet<number> | undefined;
   // 1-based lines whose eval calls all take one fixed string or substitution-free template.
   fixedEvalLines: ReadonlySet<number>;
   // Facts from one syntax walk: weak-crypto hashes to exempt, and the document.write and string-timer lines that replace those line patterns.
@@ -139,6 +142,8 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
     config,
     findings,
     fixedInnerHtmlLines: ruleEnabled(config, "security.inner-html") ? fixedInnerHtmlAssignmentLines(sourceLines, syntax) : new Set(),
+    localRedirectLines: syntax && ruleEnabled(config, "security.open-redirect-candidate") && /\.(?:redirect|assign|replace|href)\b/.test(source)
+      && !/\r(?!\n)|[\u2028\u2029]/.test(source) ? fixedRedirectLines(syntax) : undefined,
     fixedEvalLines: ruleEnabled(config, "security.eval-call") ? fixedEvalCallLines(syntax) : new Set(),
     sinkFacts: securitySinkFacts(syntax, config),
     codeChecks: CODE_LINE_CHECKS.filter((check) => ruleEnabled(config, check.ruleId)),
@@ -182,7 +187,7 @@ function analyseLineRuleContext(context: LineRuleContext): void {
     pushStringTimerFinding(context);
   }
   if (context.gates.shouldRunSecurityFlow) {
-    analyseSecurityFlowLine(context.file, context.codeLine, context.lineNumber, context.findings);
+    analyseSecurityFlowLine(context.file, context.codeLine, context.lineNumber, context.findings, context.localRedirectLines);
   }
   pushPatternCheckFindings(context);
   if (context.gates.shouldRunVariableNaming) {
@@ -202,7 +207,7 @@ function codeLineChecks(): LineRuleCheck[] {
   return [
     { ruleId: "security.eval-call", pattern: /\beval\s*\(/, message: "eval() executes dynamic code.", severity: "error", pillar: "security" },
     { ruleId: "security.new-function", pattern: /\bnew\s+Function\s*\(|(?:^|[=(:,])\s*Function\s*\(/, message: "Function constructor executes dynamic code.", severity: "error", pillar: "security" },
-    { ruleId: "security.inner-html", pattern: /\.innerHTML\s*=(?!\s*(?:""|''))|\bdangerouslySetInnerHTML\b/, message: "HTML injection sink can introduce XSS.", severity: "warning", pillar: "security" },
+    { ruleId: "security.inner-html", pattern: /\.innerHTML\s*=(?!=)(?!\s*(?:""|''))|\bdangerouslySetInnerHTML\b/, message: "HTML injection sink can introduce XSS.", severity: "warning", pillar: "security" },
     { ruleId: "security.document-write", pattern: /\bdocument\.write\s*\(/, message: "document.write() can introduce injection risks.", severity: "warning", pillar: "security" },
   ];
 }
@@ -377,12 +382,12 @@ function isFixedInnerHtmlLine(context: LineRuleContext): boolean {
 }
 
 /**
- * Finds 1-based lines of fixed innerHTML writes using plain equals and a string or substitution-free template literal.
+ * Finds 1-based lines whose innerHTML assignments have local evidence for fixed or reviewed markup.
  * Compound writes prevent the exemption; without syntax, falls back to sourceLines because masking would hide the literal text.
  *
  * @param sourceLines - Raw source lines inspected when no clean syntax tree is available.
  * @param syntax - Clean TypeScript syntax tree, or undefined when falling back to single-line literal matching.
- * @returns 1-based line numbers whose only recognized innerHTML writes assign fixed literals.
+ * @returns 1-based line numbers whose only recognized innerHTML writes qualify for an exemption.
  */
 function fixedInnerHtmlAssignmentLines(sourceLines: readonly string[], syntax: TsSourceFile | undefined): Set<number> {
   const fixed = new Set<number>();
@@ -412,14 +417,229 @@ function fixedInnerHtmlAssignmentLines(sourceLines: readonly string[], syntax: T
     if (isAssignment && typescriptSyntax.isBinaryExpression(node)
       && typescriptSyntax.isPropertyAccessExpression(node.left) && node.left.name.text === "innerHTML") {
       const line = syntax.getLineAndCharacterOfPosition(node.left.name.getStart(syntax)).line + 1;
-      const isFixed = operator === EqualsToken
-        && (typescriptSyntax.isStringLiteral(node.right) || typescriptSyntax.isNoSubstitutionTemplateLiteral(node.right));
+      const isFixed = operator === EqualsToken && (isFixedMarkup(node.right, 3) || returnsInertTemplate(node, node.left));
       (isFixed ? fixed : dynamic).add(line);
     }
     node.forEachChild(visit);
   };
   syntax.forEachChild(visit);
   return new Set([...fixed].filter((line) => !dynamic.has(line)));
+}
+
+/**
+ * Find a uniquely declared markup value through enclosing blocks in this file.
+ * Walk inward to outward so a declaration in an outer block cannot vouch for a shadowing local.
+ * @param use - The identifier or call site that reads the name.
+ * @param name - Simple name to resolve.
+ * @returns The declaration if its binding has no visible reassignment, or undefined.
+ */
+function markupDefinition(use: TsNode, name: string): MarkupDefinition | undefined {
+  for (let scope = use.parent; scope; scope = scope.parent) {
+    if (typescriptSyntax.isFunctionLike(scope)) {
+      const parameter = scope.parameters.find((entry) => entry.name.getText() === name);
+      if (parameter) return stableMarkupBinding(use, scope, name, parameter) ? parameter : undefined;
+    }
+    if (!typescriptSyntax.isBlock(scope) && !typescriptSyntax.isSourceFile(scope)) continue;
+    const definitions = scope.statements.flatMap((statement) => markupStatementDefinitions(statement, name));
+    const definition = definitions[0];
+    if (!definition) continue;
+    const visible = typescriptSyntax.isFunctionDeclaration(definition) || definition.getEnd() <= use.getStart();
+    return definitions.length === 1 && visible && stableMarkupBinding(use, scope, name, definition) ? definition : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Check whether a same-file binding can supply evidence at this use site.
+ * @param use - Node reading the binding.
+ * @param scope - Block or function that introduces the binding.
+ * @param name - Name of the binding under review.
+ * @param definition - The unique declaration found at the use site.
+ * @returns True when no inner scope hides the name and no write replaces the value.
+ */
+function stableMarkupBinding(use: TsNode, scope: TsNode, name: string, definition: MarkupDefinition): boolean {
+  return !isImportedCalleeShadowed(use, name, scope) && !markupNameIsWritten(scope, name, definition);
+}
+
+/**
+ * Read a block statement for declarations of a markup producer.
+ * @param statement - Direct statement in the block containing the candidate.
+ * @param name - Simple binding name the consumer reads.
+ * @returns Matching local definitions in declaration order.
+ */
+function markupStatementDefinitions(statement: import("typescript").Statement, name: string): MarkupDefinition[] {
+  if (typescriptSyntax.isFunctionDeclaration(statement) && statement.name?.text === name) return [statement];
+  if (!typescriptSyntax.isVariableStatement(statement)) return [];
+  return statement.declarationList.declarations.filter((entry) => entry.name.getText() === name);
+}
+
+/**
+ * Check a scope for writes that invalidate a markup binding.
+ * @param scope - Syntax subtree containing the binding and its uses.
+ * @param name - Bound name to look for.
+ * @param definition - Declaration already accounted for by the binding search.
+ * @returns True when the subtree contains an assignment or update to the name.
+ */
+function markupNameIsWritten(scope: TsNode, name: string, definition: MarkupDefinition): boolean {
+  const { FirstAssignment, LastAssignment, PlusPlusToken, MinusMinusToken } = typescriptSyntax.SyntaxKind;
+  /**
+   * Check this node's write, then search its descendants.
+   * @param node - Syntax node to inspect.
+   * @returns True when a write to the target name is found.
+   */
+  const writes = (node: TsNode): boolean => {
+    if (node !== definition && typescriptSyntax.isVariableDeclaration(node) && mentionsMarkupBinding(node.name, name)) return true;
+    if (typescriptSyntax.isBinaryExpression(node) && node.operatorToken.kind >= FirstAssignment
+      && node.operatorToken.kind <= LastAssignment && mentionsMarkupBinding(node.left, name)) return true;
+    if ((typescriptSyntax.isPostfixUnaryExpression(node) || typescriptSyntax.isPrefixUnaryExpression(node))
+      && (node.operator === PlusPlusToken || node.operator === MinusMinusToken) && node.operand.getText() === name) return true;
+    return node.forEachChild((child) => writes(child) || undefined) === true;
+  };
+  return writes(scope);
+}
+
+/**
+ * Check whether an assignment target or pattern mentions the binding, including destructuring.
+ * @param target - Syntax of the target being written.
+ * @param name - Name whose earlier evidence would be invalidated.
+ * @returns True if the name occurs in the target.
+ */
+function mentionsMarkupBinding(target: TsNode, name: string): boolean {
+  if (typescriptSyntax.isIdentifier(target)) return target.text === name;
+  if (typescriptSyntax.isPropertyAccessExpression(target) || typescriptSyntax.isElementAccessExpression(target)) return false;
+  return target.forEachChild((child) => mentionsMarkupBinding(child, name) || undefined) === true;
+}
+
+/**
+ * Read a visible local's initializer.
+ * @param expression - Identifier used in the markup expression or as a DOM receiver.
+ * @returns Its single initializer, if the binding can be resolved.
+ */
+function markupInitializer(expression: TsNode): TsExpression | undefined {
+  if (!typescriptSyntax.isIdentifier(expression)) return undefined;
+  const definition = markupDefinition(expression, expression.text);
+  return definition && typescriptSyntax.isVariableDeclaration(definition) ? definition.initializer : undefined;
+}
+
+/**
+ * Check local evidence for a fixed string, numeric text, a DOM copy or sanitized HTML.
+ * Treat unknown producers as dynamic because fixed-looking names alone provide no evidence about the markup.
+ * @param expression - Expression written to an innerHTML property.
+ * @param depth - Remaining aliases and expression nodes the rule can follow.
+ * @returns True when a supported safe shape accounts for the markup.
+ */
+function isFixedMarkup(expression: TsExpression, depth: number): boolean {
+  if (depth < 0) return false;
+  if (isStaticText(expression)) return true;
+  if (typescriptSyntax.isParenthesizedExpression(expression)) return isFixedMarkup(expression.expression, depth - 1);
+  const { MinusToken, PlusToken } = typescriptSyntax.SyntaxKind;
+  if (typescriptSyntax.isBinaryExpression(expression)) {
+    return expression.operatorToken.kind === MinusToken || expression.operatorToken.kind === PlusToken
+      && isFixedMarkup(expression.left, depth - 1) && isFixedMarkup(expression.right, depth - 1);
+  }
+  const init = markupInitializer(expression);
+  if (init) return isFixedMarkup(init, depth - 1);
+  if (typescriptSyntax.isPropertyAccessExpression(expression) && expression.name.text === "innerHTML") {
+    const receiver = expression.expression;
+    if (!typescriptSyntax.isIdentifier(receiver)) return false;
+    const definition = markupDefinition(receiver, receiver.text);
+    return definition !== undefined && (typescriptSyntax.isParameter(definition)
+      ? /^HTML[A-Z][a-zA-Z]*Element$/.test(definition.type?.getText() ?? "")
+      : typescriptSyntax.isVariableDeclaration(definition) && isElementCreation(definition.initializer));
+  }
+  return isLocalAngularSanitizerResult(expression);
+}
+
+/**
+ * Check a DOM element creation with a literal HTML tag.
+ * @param expression - Creation expression from a local declaration, if present.
+ * @param tag - Exact tag required when checking an inert template.
+ * @returns True when a supported document receiver creates that literal element.
+ */
+function isElementCreation(expression: TsExpression | undefined, tag?: string): boolean {
+  if (!expression || !typescriptSyntax.isCallExpression(expression)) return false;
+  const receiver = expression.expression.getText();
+  if (receiver !== "document.createElement" && (tag !== "template"
+    || receiver !== "this.inertDocument.createElement" && receiver !== "getDOM().getDefaultDocument().createElement")) return false;
+  const name = expression.arguments[0];
+  return expression.arguments.length === 1 && name !== undefined && typescriptSyntax.isStringLiteral(name)
+    && (tag === undefined || name.text === tag);
+}
+
+/**
+ * Recognize HTML parsed into a newly created template and returned before use in the live DOM.
+ * @param assignment - The innerHTML assignment.
+ * @param target - Property being assigned, whose receiver should be a template binding.
+ * @returns True for a returned inert template with no intervening statement after the assignment.
+ */
+function returnsInertTemplate(assignment: TsNode, target: import("typescript").PropertyAccessExpression): boolean {
+  const receiver = target.expression;
+  const statement = assignment.parent;
+  if (!typescriptSyntax.isIdentifier(receiver) || !typescriptSyntax.isExpressionStatement(statement)
+    || !typescriptSyntax.isBlock(statement.parent)) return false;
+  const statements = statement.parent.statements;
+  const position = statements.indexOf(statement);
+  const declared = statements[position - 1];
+  const returned = statements[position + 1];
+  if (!declared || !typescriptSyntax.isVariableStatement(declared)) return false;
+  const template = declared.declarationList.declarations[0];
+  return returned !== undefined && typescriptSyntax.isReturnStatement(returned) && returned.expression?.getText() === receiver.text
+    && declared.declarationList.declarations.length === 1 && template?.name.getText() === receiver.text
+    && isElementCreation(template.initializer, "template");
+}
+
+/**
+ * Check a local helper's return for Angular's HTML sanitizer and an optional fixed fallback.
+ * Read only straight-line helpers so an alternate return cannot bypass the sanitizer.
+ * @param expression - Call assigned to the markup sink.
+ * @returns True when the local helper returns the recognized sanitizer result.
+ */
+function isLocalAngularSanitizerResult(expression: TsExpression): boolean {
+  if (!typescriptSyntax.isCallExpression(expression) || !typescriptSyntax.isIdentifier(expression.expression)) return false;
+  const helper = markupDefinition(expression.expression, expression.expression.text);
+  if (!helper || !typescriptSyntax.isFunctionDeclaration(helper) || !helper.body) return false;
+  const { statements } = helper.body;
+  const returned = statements.at(-1);
+  if (!returned || !typescriptSyntax.isReturnStatement(returned) || !returned.expression
+    || !statements.slice(0, -1).every(typescriptSyntax.isVariableStatement)) return false;
+  let sanitized = markupInitializer(returned.expression) ?? returned.expression;
+  if (typescriptSyntax.isBinaryExpression(sanitized) && sanitized.operatorToken.kind === typescriptSyntax.SyntaxKind.QuestionQuestionToken
+    && isStaticText(sanitized.right)) sanitized = sanitized.left;
+  return isAngularHtmlSanitizerCall(sanitized);
+}
+
+/**
+ * Verify that a call selects the HTML context of Angular's imported sanitizer.
+ * @param expression - Candidate expression returned from a same-file helper.
+ * @returns True for a sanitize call on a parameter typed with Angular's DomSanitizer.
+ */
+function isAngularHtmlSanitizerCall(expression: TsExpression): boolean {
+  if (!typescriptSyntax.isCallExpression(expression) || !typescriptSyntax.isPropertyAccessExpression(expression.expression)
+    || expression.expression.name.text !== "sanitize" || expression.arguments[0]?.getText() !== "SecurityContext.HTML") return false;
+  const receiver = expression.expression.expression;
+  const context = expression.arguments[0];
+  if (!context || isImportedCalleeShadowed(context, "SecurityContext")) return false;
+  const binding = markupDefinition(receiver, receiver.getText());
+  const syntax = expression.getSourceFile();
+  return binding !== undefined && typescriptSyntax.isParameter(binding) && binding.type?.getText() === "DomSanitizer"
+    && hasMarkupImport(syntax, "@angular/platform-browser", "DomSanitizer") && hasMarkupImport(syntax, "@angular/core", "SecurityContext");
+}
+
+/**
+ * Check a source file for a same-name import from the framework module.
+ * @param syntax - Source file containing the candidate call.
+ * @param moduleName - Exact framework module path.
+ * @param name - Named import required by the evidence check.
+ * @returns True when the known import is present without renaming.
+ */
+function hasMarkupImport(syntax: TsSourceFile, moduleName: string, name: string): boolean {
+  return syntax.statements.some((statement) => {
+    if (!typescriptSyntax.isImportDeclaration(statement) || !typescriptSyntax.isStringLiteral(statement.moduleSpecifier)
+      || statement.moduleSpecifier.text !== moduleName) return false;
+    const imports = statement.importClause?.namedBindings;
+    return imports !== undefined && typescriptSyntax.isNamedImports(imports)
+      && imports.elements.some((entry) => !entry.propertyName && entry.name.text === name);
+  });
 }
 
 // Deep-equality assertions whose arguments are expected values: chai's `.to.deep.equal`, jest and vitest's `toEqual`,
@@ -999,11 +1219,109 @@ function documentWriteCall(call: import("typescript").CallExpression): string | 
   }
   const target = callee.expression;
   if (typescriptSyntax.isIdentifier(target) && target.text === "document") {
+    const argument = call.arguments[0];
+    if (call.arguments.length === 1 && argument && isCurrentScriptClone(argument)) return undefined;
     return "document";
   }
   if (!typescriptSyntax.isPropertyAccessExpression(target) || target.name.text !== "document") return undefined;
   const receiver = target.expression;
   return typescriptSyntax.isIdentifier(receiver) && GLOBAL_OBJECTS.has(receiver.text) ? receiver.text : "";
+}
+
+/**
+ * Check a document.write argument made by a local rewrite of the page's own current script.
+ * Unknown producers stay reportable because a helper can add input beyond the script it receives.
+ * @param argument - Markup passed to the browser document writer.
+ * @returns True when the assignment and same-file helper prove the supported clone shape.
+ */
+function isCurrentScriptClone(argument: TsExpression): boolean {
+  const init = markupInitializer(argument);
+  if (!init || !typescriptSyntax.isBinaryExpression(init)
+    || init.operatorToken.kind !== typescriptSyntax.SyntaxKind.AmpersandAmpersandToken
+    || init.left.getText() !== "document.currentScript" || !typescriptSyntax.isCallExpression(init.right)) return false;
+  const call = init.right;
+  if (!typescriptSyntax.isIdentifier(call.expression) || call.arguments.length !== 1
+    || call.arguments[0]?.getText() !== "document.currentScript.outerHTML") return false;
+  const helper = markupDefinition(call.expression, call.expression.text);
+  return helper !== undefined && typescriptSyntax.isFunctionDeclaration(helper) && isScriptCloneHelper(helper);
+}
+
+/**
+ * Read a clone helper that checks and rewrites its input with one fixed regex. Requiring the same input and regex
+ * in both calls keeps an unrelated test from supplying evidence for the rewrite.
+ * @param helper - Same-file function declaration called with the current script markup.
+ * @returns True when a regex and a fixed rewrite determine the returned markup.
+ */
+function isScriptCloneHelper(helper: import("typescript").FunctionDeclaration): boolean {
+  const parameter = helper.parameters[0];
+  const expression = helper.body && soleReturnExpression(helper.body);
+  if (helper.parameters.length !== 1 || !parameter || !expression) return false;
+  if (!typescriptSyntax.isBinaryExpression(expression) || expression.operatorToken.kind !== typescriptSyntax.SyntaxKind.AmpersandAmpersandToken
+    || !typescriptSyntax.isCallExpression(expression.left) || !typescriptSyntax.isCallExpression(expression.right)) return false;
+  const check = expression.left;
+  const rewrite = expression.right;
+  const pattern = rewrite.arguments[0];
+  return pattern !== undefined && typescriptSyntax.isIdentifier(pattern)
+    && checksScriptCloneInput(check, pattern.text, parameter.name.getText())
+    && rewrite.expression.getText() === `${parameter.name.getText()}.replace` && rewrite.arguments.length === 2
+    && fixedCloneReplacement(pattern, rewrite.arguments[1]);
+}
+
+/**
+ * Check the guard before the script rewrite against the same regex and input.
+ * @param call - Guard call found on the left of the helper's short-circuit return.
+ * @param pattern - Variable that holds the rewrite regex.
+ * @param input - Helper parameter that holds the script markup.
+ * @returns True when the call tests exactly that input on that regex.
+ */
+function checksScriptCloneInput(call: import("typescript").CallExpression, pattern: string, input: string): boolean {
+  return call.expression.getText() === `${pattern}.test` && call.arguments.length === 1 && call.arguments[0]?.getText() === input;
+}
+
+/**
+ * Read the expression returned by a function whose only statement is a return.
+ * @param body - Function block under inspection.
+ * @returns Return expression without grouping parentheses, if the body has exactly one return.
+ */
+function soleReturnExpression(body: import("typescript").Block): TsExpression | undefined {
+  const statement = body.statements[0];
+  if (body.statements.length !== 1 || !statement || !typescriptSyntax.isReturnStatement(statement)) return undefined;
+  let expression = statement.expression;
+  while (expression && typescriptSyntax.isParenthesizedExpression(expression)) expression = expression.expression;
+  return expression;
+}
+
+/**
+ * Check a fixed script rewrite pattern and a callback that uses its captured path.
+ * @param pattern - Identifier bound to the regex.
+ * @param replacement - Substitution callback passed to String.replace.
+ * @returns True when the callback has just one return using fixed text and its capture.
+ */
+function fixedCloneReplacement(pattern: TsExpression, replacement: TsExpression | undefined): boolean {
+  const fixedPattern = markupInitializer(pattern);
+  if (!fixedPattern || !typescriptSyntax.isRegularExpressionLiteral(fixedPattern)
+    || !replacement || !typescriptSyntax.isFunctionExpression(replacement)) return false;
+  const capture = replacement.parameters[1]?.name;
+  const returned = soleReturnExpression(replacement.body);
+  return capture !== undefined && typescriptSyntax.isIdentifier(capture) && replacement.parameters.length === 2
+    && returned !== undefined && isFixedCaptureRewrite(returned, capture.text, 5);
+}
+
+/**
+ * Check each part of a replacement expression, allowing only text and a literal rewrite of the capture.
+ * @param expression - Return expression or a component joined to its result.
+ * @param capture - Name of the callback's capture parameter.
+ * @param depth - Remaining levels of concatenation.
+ * @returns True when the expression does not read outside the clone callback.
+ */
+function isFixedCaptureRewrite(expression: TsExpression, capture: string, depth: number): boolean {
+  if (depth < 0) return false;
+  if (typescriptSyntax.isStringLiteralLike(expression)) return true;
+  if (typescriptSyntax.isBinaryExpression(expression) && expression.operatorToken.kind === typescriptSyntax.SyntaxKind.PlusToken) {
+    return isFixedCaptureRewrite(expression.left, capture, depth - 1) && isFixedCaptureRewrite(expression.right, capture, depth - 1);
+  }
+  return typescriptSyntax.isCallExpression(expression) && expression.expression.getText() === `${capture}.replace`
+    && expression.arguments.length === 2 && expression.arguments.every(typescriptSyntax.isStringLiteral);
 }
 
 /**

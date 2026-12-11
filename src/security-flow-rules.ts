@@ -132,18 +132,91 @@ const SECURITY_FLOW_RULES: readonly SecurityFlowRule[] = [
  * @param codeLine - single source line checked for the first catalogue source pattern and matching sink calls
  * @param lineNumber - one-based line number assigned to appended findings
  * @param findings - accumulator that receives matching candidate findings
+ * @param localRedirectLines - lines whose redirect destinations have already been checked in the syntax tree
  * @returns Nothing. Appends to findings at lineNumber in file for matching sinks, leaving matchers and findings untouched if no source matches.
  */
-export function analyseSecurityFlowLine(file: SourceFile, codeLine: string, lineNumber: number, findings: Finding[]): void {
+export function analyseSecurityFlowLine(file: SourceFile, codeLine: string, lineNumber: number, findings: Finding[], localRedirectLines?: ReadonlySet<number>): void {
   const source = sourceToken(codeLine);
   if (!source) {
     return;
   }
   for (const rule of SECURITY_FLOW_RULES) {
+    if (rule.ruleId === "security.open-redirect-candidate" && localRedirectLines?.has(lineNumber)) {
+      continue;
+    }
     if (sourceAppearsInSink(codeLine, source.pattern, rule.callPattern)) {
       findings.push(securityFlowFinding(file, lineNumber, rule, source.kind));
     }
   }
+}
+
+/**
+ * Find lines whose direct redirect sinks all have a fixed local path or deployment base path.
+ * @param syntax - The clean source tree using the same line boundaries as the fallback matcher.
+ * @returns One-based lines where the text matcher can skip redirect candidates.
+ */
+export function fixedRedirectLines(syntax: TsSourceFile): ReadonlySet<number> {
+  const lines = new Map<number, boolean>();
+  walk(syntax, (node) => {
+    const destination = directRedirectDestination(node, syntax);
+    if (!destination) return;
+    const line = lineIndexOf(syntax, node) + 1;
+    lines.set(line, lines.get(line) !== false && fixedRedirectDestination(destination));
+  });
+  return new Set([...lines].filter(([, fixed]) => fixed).map(([line]) => line));
+}
+
+/**
+ * Read the destination of the redirect calls and assignments that the text matcher covers.
+ * @param node - Candidate call or assignment in the tree.
+ * @param syntax - Source tree for reading the sink's spelling.
+ * @returns The destination, or undefined when the node is outside the fallback redirect grammar.
+ */
+function directRedirectDestination(node: TsNode, syntax: TsSourceFile): TsNode | undefined {
+  if (typescriptSyntax.isCallExpression(node)
+    && /\b(?:(?:res|reply|response)\.redirect|(?:location|window\.location)\.(?:assign|replace))$/.test(node.expression.getText(syntax))) {
+    return node.arguments.length === 1 ? node.arguments[0] : node;
+  }
+  if (typescriptSyntax.isBinaryExpression(node) && node.operatorToken.kind === typescriptSyntax.SyntaxKind.EqualsToken
+    && /\b(?:location|window\.location)\.href$/.test(node.left.getText(syntax))) {
+    return node.right;
+  }
+  return undefined;
+}
+
+/**
+ * Check whether a redirect has a fixed local path prefix, or joins the deployment's base path to one.
+ * @param destination - Value passed to the redirect sink.
+ * @returns True when the expression fits one of the supported destination shapes.
+ */
+function fixedRedirectDestination(destination: TsNode): boolean {
+  const { PlusToken } = typescriptSyntax.SyntaxKind;
+  let prefix = destination;
+  while (typescriptSyntax.isParenthesizedExpression(prefix) || typescriptSyntax.isBinaryExpression(prefix) && prefix.operatorToken.kind === PlusToken) {
+    if (typescriptSyntax.isParenthesizedExpression(prefix)) {
+      prefix = prefix.expression;
+    } else {
+      const { left, right } = prefix;
+      // An operator-configured base path and a literal route do not take a destination from a request.
+      if (prefix === destination && typescriptSyntax.isStringLiteral(right) && hasLocalPathPrefix(right.text)
+        && left.getText() === "process.env.BASE_PATH" && !isImportedCalleeShadowed(left, "process")
+        && !left.getSourceFile().statements.some((statement) => statementBindsName(statement, "process"))) {
+        return true;
+      }
+      prefix = left;
+    }
+  }
+  if (typescriptSyntax.isTemplateExpression(prefix)) return hasLocalPathPrefix(prefix.head.text);
+  return typescriptSyntax.isStringLiteralLike(prefix) && hasLocalPathPrefix(prefix.text);
+}
+
+/**
+ * Check the literal start of a destination before any caller-selected text.
+ * @param text - Literal initial segment of the destination.
+ * @returns True when the fixed part already begins a path, query, or fragment on this origin.
+ */
+function hasLocalPathPrefix(text: string): boolean {
+  return /^\/[a-z\d._~?#-]/i.test(text) && !/[\\\t\n\r]/.test(text);
 }
 
 /**
@@ -805,6 +878,8 @@ function recordUnsafeXmlParser(parsedSource: TsSourceFile, node: TsNode, unsafeX
 /**
  * Check redirect assignments and sink calls for request-derived input.
  * Same-line invariant: legacy scanners own these cases except for opted-in sink rules and unshadowed imported framework redirects.
+ * Check the redirect's destination before following its inputs because a fixed local path can contain request data
+ * without letting that data choose the site. Keep the other sinks on their own input rules.
  *
  * @param parsedSource - parsed file used to read expressions and locate them in source
  * @param node - source node checked for an assignment or call
@@ -833,6 +908,10 @@ function reportSink(
   const isFrameworkRedirectCallee = frameworkRedirectCallees.has(callee) && !isImportedCalleeShadowed(call, callee);
   const sink = AST_FLOW_SINKS.find((candidate) => candidate.isSink({ callee, call, sourceFile: parsedSource, unsafeXmlParsers, isFrameworkRedirectCallee }));
   if (!sink) {
+    return;
+  }
+  const destination = call.arguments?.length === 1 ? call.arguments[0] : undefined;
+  if (sink.ruleId === "security.open-redirect-candidate" && destination && fixedRedirectDestination(destination)) {
     return;
   }
   // A request-controlled filename proves path influence, not control of the bytes read.
@@ -1028,6 +1107,7 @@ function reportRedirectAssignmentSink(parsedSource: TsSourceFile, node: TsNode, 
   if (!/^(?:location|window\.location)\.href$/.test(left)) {
     return;
   }
+  if (fixedRedirectDestination(node.right)) return;
   const hit = taintedExpression(node.right, parsedSource, tainted);
   if (!hit) {
     return;

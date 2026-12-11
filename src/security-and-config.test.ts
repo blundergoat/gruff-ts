@@ -550,11 +550,7 @@ function safe(req: any, res: any): void {
   void docs;
 }
 `;
-  // Open-redirect ships off by default (ADR-021): a default run stays silent on it, and a project that enables it
-  // gets all four rules.
-  const defaultReport = analyseFixture(source);
-  assert.equal(defaultReport.findings.some((finding) => finding.ruleId === "security.open-redirect-candidate"), false);
-  const report = analyseFixture(source, withDefaultOffRulesOn({ config: { rules: { "security.open-redirect-candidate": { enabled: true } } } }));
+  const report = analyseFixture(source);
   const ruleIds = new Set(report.findings.map((finding) => finding.ruleId));
   SOURCE_TO_SINK_RULE_IDS.forEach((ruleId) => {
     assert.equal(ruleIds.has(ruleId), true, `expected ${ruleId}`);
@@ -817,6 +813,89 @@ test("security.inner-html skips fixed literals and security.javascript-url skips
   const javascriptUrlLines = report.findings.filter((finding) => finding.ruleId === "security.javascript-url").map((finding) => finding.line);
   assert.deepEqual(innerHtmlLines, [7, 8, 9]);
   assert.deepEqual(javascriptUrlLines, [11]);
+});
+
+// Invariant: local evidence must account for the value. Reassignments, input and imported producers remain reportable.
+test("markup exemptions use local evidence and retain unknown HTML producers", () => {
+  const source = [
+    'import { SecurityContext } from "@angular/core";',
+    'import { DomSanitizer } from "@angular/platform-browser";',
+    'import { importedMarkup } from "./markup";',
+    'function clean(markup: string, sanitizer: DomSanitizer) {',
+    '  const safeMarkup = sanitizer.sanitize(SecurityContext.HTML, markup) ?? "";',
+    '  return safeMarkup;',
+    '}',
+    'function parse(markup: string) {',
+    '  const template = document.createElement("template");',
+    '  template.innerHTML = markup;',
+    '  return template;',
+    '}',
+    'function render(target: HTMLElement, heading: HTMLHeadingElement, input: string, sanitizer: DomSanitizer) {',
+    '  const fixedShell = "<span>Ready</span>";',
+    '  target.innerHTML = fixedShell;',
+    '  target.innerHTML = "+" + (input.length - 2);',
+    '  target.innerHTML = heading.innerHTML;',
+    '  target.innerHTML = clean(input, sanitizer);',
+    '  const rendered = document.createElement("div");',
+    '  rendered.textContent = input;',
+    '  target.innerHTML = rendered.innerHTML;',
+    '  target.innerHTML === input;',
+    '  target.innerHTML = input; // reports',
+    '  target.innerHTML = importedMarkup(false); // reports',
+    '  let updated = "initial";',
+    '  updated = input;',
+    '  target.innerHTML = updated; // reports',
+    '  let destructured = "initial";',
+    '  [destructured] = [input];',
+    '  target.innerHTML = destructured; // reports',
+    '}',
+  ].join("\n");
+  const report = analyseFixture(source);
+  const expected = source.split("\n").flatMap((line, index) => line.endsWith("// reports") ? [index + 1] : []);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.inner-html").map((finding) => finding.line), expected);
+});
+
+// Invariant: a local rewrite of the current script stays quiet. The popup still reports caller-supplied markup.
+test("document.write skips a fixed local script rewrite and still reports popup markup", () => {
+  const source = [
+    'const scriptPattern = /src="([^"]+)"/;',
+    'function cloneScript(markup: string) {',
+    '  return (scriptPattern.test(markup) && markup.replace(scriptPattern, function (_match, pathname) {',
+    '    return \'src="\' + pathname.replace("/old/", "/new/") + \'"\';',
+    '  }));',
+    '}',
+    'const cloned = document.currentScript && cloneScript(document.currentScript.outerHTML);',
+    'if (cloned) document.write(cloned);',
+    'function renderExport(content: string) {',
+    '  window.open("", "_blank")?.document.write(content); // reports',
+    '}',
+  ].join("\n");
+  const report = analyseFixture(source);
+  const expected = source.split("\n").flatMap((line, index) => line.endsWith("// reports") ? [index + 1] : []);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.document-write").map((finding) => finding.line), expected);
+});
+
+// Invariant: a fixed path keeps its destination, even when request text follows it. A second unsafe call still reports.
+test("open redirects distinguish fixed paths and deployment routes from caller-selected destinations", () => {
+  const source = [
+    'function redirectToProduct(req, res) {',
+    '  res.redirect("/products/" + req.params.id);',
+    '  res.redirect("/login?return=" +',
+    '    encodeURIComponent(req.query.next));',
+    '  res.redirect(process.env.BASE_PATH + "/profile");',
+    '  res.redirect(req.query.next); // reports',
+    '  const destination = req.query.next ?? "/";',
+    '  res.redirect(destination); // reports',
+    '  res.redirect("/" + req.query.next); // reports',
+    '  res.redirect("/products/" + req.params.id); res.redirect(req.query.next); // reports',
+    '}',
+    'function configuredByCaller(process, res) {',
+    '  res.redirect(process.env.BASE_PATH + "/profile"); // reports',
+    '}',
+  ].join("\n");
+  const report = analyseFixture(source);
+  const expected = source.split("\n").flatMap((line, index) => line.endsWith("// reports") ? [index + 1] : []);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.open-redirect-candidate").map((finding) => finding.line), expected);
 });
 
 test("security.url-dependency reports the entry that declares the URL spec, not the first key sharing its name", () => {

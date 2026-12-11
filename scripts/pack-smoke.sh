@@ -8,7 +8,8 @@ SCRIPT_DIRECTORY="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPOSITORY_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIRECTORY/.." && pwd)"
 TEMPORARY_SMOKE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gruff-ts-pack-smoke.XXXXXX")"
 PACKAGE_OUTPUT_DIRECTORY="$TEMPORARY_SMOKE_ROOT/package-output"
-CONSUMER_PROJECT_DIRECTORY="$TEMPORARY_SMOKE_ROOT/consumer"
+CONSUMER_PROJECT_DIRECTORY="$TEMPORARY_SMOKE_ROOT/consumer # project"
+CALLER_DIRECTORY="$TEMPORARY_SMOKE_ROOT/unrelated caller"
 PACKAGE_CONTENTS_FILE="$TEMPORARY_SMOKE_ROOT/package-contents.txt"
 SUCCESS_REPORT_FILE="$TEMPORARY_SMOKE_ROOT/success-report.json"
 FAILURE_REPORT_FILE="$TEMPORARY_SMOKE_ROOT/failure-report.json"
@@ -70,7 +71,7 @@ require_report_text() {
 
 trap remove_temporary_smoke_workspace EXIT
 
-mkdir -p "$PACKAGE_OUTPUT_DIRECTORY" "$CONSUMER_PROJECT_DIRECTORY/src"
+mkdir -p "$PACKAGE_OUTPUT_DIRECTORY" "$CONSUMER_PROJECT_DIRECTORY/src" "$CALLER_DIRECTORY"
 
 (
   cd "$REPOSITORY_ROOT"
@@ -91,6 +92,7 @@ tar -tzf "$PACKAGE_TARBALL_PATH" > "$PACKAGE_CONTENTS_FILE"
 
 require_package_entry "package.json"
 require_package_entry "bin/gruff-ts"
+require_package_entry "bin/gruff-ts.mjs"
 require_package_entry "src/cli.ts"
 reject_package_pattern '^package/src/.*\.test\.ts$' "TypeScript test files"
 reject_package_pattern '^package/src/fixtures(/|$)' "source fixture directories"
@@ -99,11 +101,12 @@ reject_package_pattern '^package/(\.agents|\.goat-flow|\.github)(/|$)' "agent or
 
 (
   cd "$CONSUMER_PROJECT_DIRECTORY"
-  npm init --yes --loglevel=error >/dev/null
+  printf '%s\n' '{"name":"gruff-ts-pack-smoke","private":true}' > package.json
   npm install "$PACKAGE_TARBALL_PATH" --ignore-scripts --no-audit --no-fund --loglevel=error >/dev/null
 )
 
 PACKAGED_BINARY="$CONSUMER_PROJECT_DIRECTORY/node_modules/.bin/gruff-ts"
+INSTALLED_PACKAGE="$CONSUMER_PROJECT_DIRECTORY/node_modules/@blundergoat/gruff-ts"
 GENERATED_FIXTURE_PATH="$CONSUMER_PROJECT_DIRECTORY/src/release-smoke.ts"
 SECURITY_SINK_NAME='ev''al'
 
@@ -120,7 +123,7 @@ printf '%s\n' \
   '}' > "$GENERATED_FIXTURE_PATH"
 
 (
-  cd "$CONSUMER_PROJECT_DIRECTORY"
+  cd "$CALLER_DIRECTORY"
   "$PACKAGED_BINARY" analyse "$GENERATED_FIXTURE_PATH" --format=json --fail-on=none --no-config --no-baseline > "$SUCCESS_REPORT_FILE"
 )
 
@@ -143,4 +146,21 @@ if ((FINDING_EXIT_STATUS != 1)); then
   stop_pack_smoke "installed binary returned $FINDING_EXIT_STATUS instead of one for a gated finding"
 fi
 
-printf 'Pack smoke passed: tarball contents, installed scan output, and finding exit semantics verified.\n'
+mkdir -p "$INSTALLED_PACKAGE/node_modules"
+mv -- "$CONSUMER_PROJECT_DIRECTORY/node_modules/tsx" "$INSTALLED_PACKAGE/node_modules/tsx"
+(
+  cd "$CALLER_DIRECTORY"
+  "$PACKAGED_BINARY" analyse "$GENERATED_FIXTURE_PATH" --format=json --fail-on=none --no-config --no-baseline > "$SUCCESS_REPORT_FILE"
+)
+require_report_text '"analysedFiles": 1' "single-file scan with nested tsx"
+
+mkdir -p "$CALLER_DIRECTORY/node_modules"
+mv -- "$INSTALLED_PACKAGE/node_modules/tsx" "$CALLER_DIRECTORY/node_modules/tsx"
+ln -s -- "$CONSUMER_PROJECT_DIRECTORY/node_modules/esbuild" "$CALLER_DIRECTORY/node_modules/esbuild"
+(
+  cd "$CALLER_DIRECTORY"
+  "$PACKAGED_BINARY" analyse "$GENERATED_FIXTURE_PATH" --format=json --fail-on=none --no-config --no-baseline > "$SUCCESS_REPORT_FILE"
+)
+require_report_text '"analysedFiles": 1' "single-file scan with caller-provided tsx"
+
+printf 'Pack smoke passed: hoisted, nested, and caller-provided tsx, installed scan output, and finding exit semantics verified.\n'

@@ -54,7 +54,7 @@
     "SECURITY.md"
   ],
   "bin": {
-    "gruff-ts": "bin/gruff-ts"
+    "gruff-ts": "bin/gruff-ts.mjs"
   },
   "scripts": {
     "check": "tsc --noEmit && npm test",

@@ -143,15 +143,13 @@ test("profile summaries report all three built-ins with monotonic enabled counts
   // Rules that ship off by default run under no preset until a config enables them, so they are not counted: two from
   // ADR-021, the side-effect and invariant rules, whose keyword lists cannot accept a comment written in other words,
   // waste.swallowed-catch, whose measured precision stayed below the waste floor after its repair,
-  // complexity.cyclomatic, below the 0.60 floor after calibration, and four whose 0.6.0 precision
+  // complexity.cyclomatic, below the 0.60 floor after calibration, and three whose 0.6.0 precision
   // samples did not establish the floor.
   const offByDefault = ruleDescriptors().filter((descriptor) => descriptor.isEnabledByDefault === false).map((descriptor) => descriptor.ruleId);
   assert.deepEqual(offByDefault.sort(), [
     "complexity.cyclomatic",
     "docs.missing-invariant-doc",
     "docs.missing-side-effect-doc",
-    "security.inner-html",
-    "security.open-redirect-candidate",
     "sensitive-data.aws-access-key",
     "sensitive-data.database-url-password",
     "sensitive-data.jwt-token",

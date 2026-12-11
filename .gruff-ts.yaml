@@ -210,7 +210,7 @@ rules:
   # security/warning: Flags third-party GitHub Actions that are not pinned to a full commit SHA.
   security.github-actions-unpinned-action:
     enabled: true
-  # security/warning: Flags innerHTML assignment.
+  # security/warning: Flags HTML assignments without local evidence of fixed, sanitized, or inert markup.
   security.inner-html:
     enabled: true
   # security/error: Flags javascript: URL literals that execute script.
@@ -222,9 +222,9 @@ rules:
   # security/error: Flags Function constructor dynamic code execution.
   security.new-function:
     enabled: true
-  # security/warning: Flags external input sent to redirect or navigation sinks.
+  # security/warning: Flags external input that can choose a redirect or browser navigation destination.
   security.open-redirect-candidate:
-    enabled: false
+    enabled: true
   # security/warning: Flags external input sent to filesystem path sinks.
   security.path-traversal-candidate:
     enabled: true

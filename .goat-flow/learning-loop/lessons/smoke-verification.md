@@ -1,9 +1,19 @@
 ---
 category: smoke-verification
-last_reviewed: 2026-11-23
+last_reviewed: 2026-12-11
 ---
 
 # Smoke verification lessons
+
+## Lesson: exercise process shutdown after changing a launcher
+
+**Created:** 2026-12-11
+**Decision changed:** Run the dashboard shutdown test before relying on an installed launcher smoke test.
+**Trigger phase:** VERIFY
+
+**Prevention:** Check that stopping the launcher also stops any server it starts. Run `src/dashboard-surfaces.test.ts` after editing either launcher.
+
+**What happened:** The first Node launcher started a second Node process. The installed one-file scan passed, but stopping the launcher in `src/test-fixtures.ts` (search: `function withDashboard`) left the dashboard alive with its output pipes open. The dashboard tests completed after `bin/gruff-ts.mjs` loaded the CLI in the same process (search: `await import(cli.href)`).
 
 ## Lesson: performance-plan commands must exercise the helper's comparison mode
 

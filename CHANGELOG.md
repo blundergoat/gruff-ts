@@ -14,6 +14,7 @@
   - The root is the project you run in: the nearest directory at or above it that holds `package.json`, `tsconfig.json`, `.git` or a gruff config file such as `.gruff-ts.yaml`. For files outside that project, or when you run outside any project, it is the nearest such directory above the files. A directory tree with none of these files keeps the previous root.
   - A baseline generated from a subdirectory with 0.6.0 no longer matches. Keep the old baseline for comparison and use `analyse . --no-baseline` from the project root to review current findings before generating a replacement. Paths given to `--config` and `--baseline` still resolve from the directory you run in.
 - **`security.path-traversal-candidate` and `security.unsafe-deserialization` are on by default** - They report without a config change, and a baseline generated while they were off does not cover their findings. On zod, nest and typeorm they add 2 findings, both `security.path-traversal-candidate` in a zod maintenance script that writes to a folder named on its command line. Set `rules.<id>.enabled: false` to turn one off.
+- **`security.inner-html` and `security.open-redirect-candidate` are on by default** - The HTML check skips comparisons and assignments with local evidence of fixed, sanitized, or inert markup. The redirect check skips a fixed local route with input appended and the deployment's `BASE_PATH` joined to such a route. Set `rules.<id>.enabled: false` to turn one off.
 - `docs.missing-public-doc` now reports undocumented named default and abstract class exports.
 - **Checking one file or folder no longer reads every file in the project** - When `analyse` and `hook` look for import cycles, they now read only the files the checked files import, directly or through other files. Reports are unchanged. In medians of five runs, one zod file took 0.68 s instead of 1.16 s, and one file in a generated project of 5,000 TypeScript files with 125 `.gitignore` rules took 0.72 s instead of 5.70 s.
 - Whole-project scans take 27% to 35% less time; typeorm's 3,646 analysed files took 8.2 s instead of 13.0 s, with identical reports.
@@ -21,6 +22,7 @@
 
 ### Fixed
 
+- `security.document-write` skips a same-file rewrite of the page's current script when a fixed regex and literal replacement account for the markup. A popup given dynamic markup still reports.
 - In symbol scope, editing a method no longer reports findings on untouched class fields. Editing an interface member selects that member's findings, including those on a multiline signature.
 - Exported overloads share the first signature’s documentation. On 536 Zod files, `docs.missing-exported-function-doc` fell from 557 to 519 findings. JSDoc links now keep imports in use, and decorators keep private methods out of the unused-method check. Both rules stayed at zero on Zod.
 - Arrow-function class fields follow the method tag settings. Zod stayed at 376 `docs.missing-param-tag`, 392 `docs.missing-return-tag` and one `docs.stale-param-tag` finding. Reference and lint directives no longer satisfy `docs.missing-file-overview`, which stayed at 400.
