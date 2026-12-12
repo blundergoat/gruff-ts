@@ -5,7 +5,7 @@
 import { commentTextAtLine, hasLeadingCommentBeforeLine } from "./comment-scanner.ts";
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
-import { type DestructuredParameterSlot, documentedDefaultAndLaterExports, documentedExportConstants, documentedExportFunctions, documentedMethods, documentedPrivateCallables, type DocumentedExportFunction, type ParsedScript } from "./parsed-script.ts";
+import { type DestructuredParameterSlot, directivePrologueEnd, documentedDefaultAndLaterExports, documentedExportConstants, documentedExportFunctions, documentedMethods, documentedPrivateCallables, type DocumentedExportFunction, type ParsedScript } from "./parsed-script.ts";
 import { isTestPath } from "./project-rules.ts";
 import { byteLine } from "./text-scans.ts";
 import type { Finding } from "./types.ts";
@@ -64,16 +64,17 @@ interface DocParamTagOccurrence extends DocTagOccurrence {
 }
 
 /**
- * Extracts source-ordered export matches for `class`, `interface`, `type`, `enum`, or `function` followed directly by a simple name.
+ * Extracts source-ordered exports of a named `class`, `interface`, `type`, `enum`, or `function` for the public-doc and class/file rules.
+ * A class may follow `export default` or `abstract`; an anonymous `export default class extends Base` has no name, so it is skipped.
  *
  * @param source - Original source text supplying one-based line numbers for each match.
  * @param codeSource - Masked text aligned with `source` searched for export declarations.
  * @returns Source-ordered export declaration records, or an empty list when nothing matches.
  */
 export function exportedDeclarations(source: string, codeSource: string): ExportedDeclaration[] {
-  return [...codeSource.matchAll(/\bexport\s+(class|interface|type|enum|function)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)].map((match) => ({
-    kind: match[1] ?? "",
-    name: match[2] ?? "",
+  return [...codeSource.matchAll(/\bexport\s+(?:(?:default\s+)?(?:abstract\s+)?(class)(?!\s+(?:extends|implements)\b)|(interface|type|enum|function))\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)].map((match) => ({
+    kind: match[1] ?? match[2] ?? "",
+    name: match[3] ?? "",
     line: byteLine(source, match.index ?? 0),
   }));
 }
@@ -111,16 +112,18 @@ export function pushMissingPublicDocFinding(file: SourceFile, source: string, de
 }
 
 /**
- * Examines source for a top-of-file overview at the first meaningful line after allowing for an optional shebang.
+ * Examines source for a top-of-file overview after allowing an optional shebang and directive prologue.
  * Anchors the report at line 1 because the overview belongs at the top of the file.
  *
  * @param file - Source file whose display path anchors the finding.
  * @param source - File content inspected for a leading overview comment.
  * @param findings - Accumulator receiving the stable `docs.missing-file-overview` finding when absent.
+ * @param parsed - Shared syntax for recognizing leading string directives; without it, the overview must come before any directive.
  * @returns Nothing. Appends a stable `docs.missing-file-overview` finding to `findings` when the overview is absent.
  */
-export function analyseFileOverviewDoc(file: SourceFile, source: string, findings: Finding[]): void {
-  if (hasFileOverviewComment(source)) {
+export function analyseFileOverviewDoc(file: SourceFile, source: string, findings: Finding[], parsed?: ParsedScript): void {
+  const prologueEnd = parsed ? directivePrologueEnd(parsed) : 0;
+  if (hasFileOverviewComment(source) || (prologueEnd > 0 && hasFileOverviewComment(source.slice(prologueEnd)))) {
     return;
   }
   findings.push(
@@ -784,30 +787,9 @@ function isDocCommentSearchBoundary(trimmedLine: string): boolean {
  * @returns True when overview comment text is found at the first meaningful line after any shebang.
  */
 function hasFileOverviewComment(source: string): boolean {
-  const lines = source.split(/\r?\n/);
-  let index = firstMeaningfulLineIndex(lines);
-  if (index === undefined) {
-    return false;
-  }
-  if (lines[index]?.startsWith("#!")) {
-    index = firstMeaningfulLineIndex(lines, index + 1);
-  }
-  return index !== undefined && commentTextAtLine(lines, index) !== undefined;
-}
-
-/**
- * Finds the first non-blank line index at or after `start`.
- * Comments count as meaningful so file-overview detection can inspect the comment itself.
- *
- * @param lines - Source lines split on line breaks.
- * @param start - Zero-based starting index in `lines` (defaults to `0`).
- * @returns Index of the first non-blank line at or after `start`, or `undefined` when none remains.
- */
-function firstMeaningfulLineIndex(lines: string[], start = 0): number | undefined {
-  for (let index = start; index < lines.length; index += 1) {
-    if ((lines[index] ?? "").trim() !== "") {
-      return index;
-    }
-  }
-  return undefined;
+  let leading = source.trimStart().replace(/^#![^\r\n]*/, "").trimStart();
+  const directive = /^(?:\/\/\/[ \t]*<reference\b[^\r\n]*\/>[ \t]*(?=[\r\n]|$)|\/\/[ \t]*(?:eslint-(?:disable(?:-next-line|-line)?|enable)|tslint:(?:disable|enable)(?:-next-line|-line)?|biome-ignore)\b[^\r\n]*|\/\*\s*(?:eslint(?:-(?:disable(?:-next-line|-line)?|enable|env))?|tslint:(?:disable|enable)|biome-ignore)(?=[\s*]|$)[\s\S]*?\*\/)/;
+  let match;
+  while ((match = directive.exec(leading))) leading = leading.slice(match[0].length).trimStart();
+  return commentTextAtLine(leading.split(/\r?\n/), 0) !== undefined;
 }

@@ -339,7 +339,7 @@ ${routingBranches}
   assert.deepEqual(symbols, ["unexplainedRouting"]);
 });
 
-// M22 brief shape (10 findings downstream; 3 of 3 sampled had real rationale): a docblock that states a constraint or a contrast explains the control
+// A docblock that states a constraint or a contrast explains the control
 // flow.
 // The two sampled docblocks are verbatim from the brief.
 //

@@ -1,9 +1,31 @@
 ---
 category: smoke-verification
-last_reviewed: 2026-11-23
+last_reviewed: 2026-12-12
 ---
 
 # Smoke verification lessons
+
+## Lesson: exercise npm's Windows batch shim from a path with spaces
+
+**Created:** 2026-12-12
+**Decision changed:** Run the packed CLI through `cmd.exe` when checking the `.cmd` shim from Git Bash.
+**Trigger phase:** VERIFY
+
+**Prevention:** Pass the same tarball to `scripts/pack-smoke.sh` on Linux and Windows. Compare the reported SHA-256 digests and check for `Hook smoke passed: gruff-ts.cmd` on Windows.
+
+**What happened:** The extensionless npm shim worked, but invoking the quoted `.cmd` path directly from Git Bash split `consumer # project` at the first space. The `cmd.exe //d //c call` invocation in `scripts/pack-smoke.sh` preserved the path and ran the hook from the unrelated caller directory.
+
+The 0.6.0 candidate from `5492a99` also passed the 0.7.0 smoke check because its CLI agreed with its own manifest. `scripts/pack-smoke.sh` now compares `packed.version` with `checkout.version` before installation.
+
+## Lesson: exercise process shutdown after changing a launcher
+
+**Created:** 2026-12-11
+**Decision changed:** Run the dashboard shutdown test before relying on an installed launcher smoke test.
+**Trigger phase:** VERIFY
+
+**Prevention:** Check that stopping the launcher also stops any server it starts. Run `src/dashboard-surfaces.test.ts` after editing either launcher.
+
+**What happened:** The first Node launcher started a second Node process. The installed one-file scan passed, but stopping the launcher in `src/test-fixtures.ts` (search: `function withDashboard`) left the dashboard alive with its output pipes open. The dashboard tests completed after `bin/gruff-ts.mjs` loaded the CLI in the same process (search: `await import(cli.href)`).
 
 ## Lesson: performance-plan commands must exercise the helper's comparison mode
 
@@ -49,7 +71,7 @@ last_reviewed: 2026-11-23
 
 **Created:** 2026-05-16
 
-**What happened:** During the related-projects intake work, the clone inventory command originally listed every directory under `.goat-flow/scratchpad/related-projects`, but the task itself created `.goat-flow/scratchpad/related-projects/study`, so the command no longer proved "exactly the ten cloned projects" after the first artifact write.
+**What happened:** During the related-projects intake work, the clone inventory command originally listed every directory under the scratchpad's related-projects folder. The task itself created a `study` folder there, so after the first artifact write the command no longer proved "exactly the ten cloned projects".
 
 **Evidence:** The verified command now excludes `study`; commands that grep ignored `.goat-flow` artifacts use `rg -uuu`.
 

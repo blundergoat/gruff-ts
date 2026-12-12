@@ -82,7 +82,7 @@ function analyseSensitiveData(file: SensitiveSourceFile, source: string, finding
 /**
  * Recognizes a URL credential in type position where the password is wholly `${string}` or `${number}`.
  * Only an interpolated type-keyword password straight after the user qualifies; literal passwords or runtime variables still report.
- * The match stops at `@` because extending it to the host would silence hosts containing "example" (M22 activation bundle, decision 4).
+ * The match stops at `@` because extending it to the host would silence hosts containing "example".
  *
  * @param matchedSensitiveText - Matched scheme-and-userinfo substring ending at `@`.
  * @returns True when `matchedSensitiveText` ends with a type-only `${string}` or `${number}` password interpolation.

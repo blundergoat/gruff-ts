@@ -1,6 +1,6 @@
 ---
 category: verification
-last_reviewed: 2026-11-23
+last_reviewed: 2026-12-09
 ---
 
 # Verification lessons
@@ -47,7 +47,7 @@ last_reviewed: 2026-11-23
 
 **What happened:** After finishing M06 verification, I answered "next best step: commit this verified work" from stale context instead of checking the current repository state. The user challenged it, and `git status --short --untracked-files=all` returned no output, proving the working tree was already clean and there was nothing to commit.
 
-**Evidence:** `git status --short --untracked-files=all` run in `/home/devgoat/projects/gruff-workspace/gruff-ts` returned no output immediately after the bad recommendation. The stale recommendation contradicted the actual repository state.
+**Evidence:** `git status --short --untracked-files=all` run in the gruff-ts checkout returned no output immediately after the bad recommendation. The stale recommendation contradicted the actual repository state.
 
 **Prevention:** Before recommending `git add`, `git commit`, `git push`, PR creation, or saying "nothing left but commit", run `git status --short --untracked-files=all` in the target repo in the same turn. Base the next step on that output, not on remembered dirty state from earlier work.
 
@@ -57,9 +57,11 @@ last_reviewed: 2026-11-23
 
 **What happened:** During the M06 rubric calibration pass, other agent work was active in the same checkout. The scoring implementation was briefly reverted by concurrent edits after tests had already exercised the intended clustered-penalty behaviour, and a stale source comment still claimed composite score values stayed byte-stable after the code intentionally clustered correlated penalties. A normal "tests passed" check was not enough to prove the final tree and its contract wording still matched the intended code.
 
-**Evidence:** `src/scoring.ts` + `(search: "function scoringPenaltyMap")` and `(search: "correlated complexity clustering must not add")`; `src/m06-rubric-refinements.test.ts` + `(search: "clusters correlated complexity penalties by symbol")`; `.goat-flow/learning-loop/decisions/ADR-009-cluster-correlated-complexity-score-penalties.md` + `(search: "score field names and detailed finding array stay unchanged")`; `scripts/preflight-checks.sh` + `(search: "Gruff full-project scan")`.
+**Evidence:** `src/scoring.ts` + `(search: "function scoringPenaltyMap")` and `(search: "correlated complexity clustering must not add")`; `src/double-cast-and-complexity-scoring.test.ts` + `(search: "clusters correlated complexity penalties by symbol")`; `.goat-flow/learning-loop/decisions/ADR-009-cluster-correlated-complexity-score-penalties.md` + `(search: "score field names and detailed finding array stay unchanged")`; `scripts/preflight-checks.sh` + `(search: "Gruff full-project scan")`.
 
 **Prevention:** In a dirty or multi-agent workspace, finish verification by re-reading the specific edited files and grepping for old contract phrases after the final test run. Pair the normal check command with a final `git status --short` / `git diff -- <files>` review so overwritten code, stale comments, changelog drift, or interleaved changes are caught before close-out.
+
+**Recurrence 2026-12-09:** An in-flight test suite launched the CLI while the security rules were switching from `lineOf` to `findingLocation`. The CLI read a mix of old imports and new exports. Complete related edits before starting the check and discard results from a tree that changed during the run.
 
 ## Lesson: broadening scope can invalidate old suppression-count assertions
 
@@ -263,7 +265,7 @@ The pre-1.14 policy blocked every pipe into `python3 -c` or `node -e`, so local-
 
 **Created:** 2026-05-13
 
-**What happened:** The determinism smoke was first run in parallel with baseline generation. The baseline command created `.goat-flow/scratchpad/gruff-ts-expanded-baseline.json` between the two `analyse .` runs, so the comparison reported one extra finding even though the analyzer output was deterministic for a stable tree.
+**What happened:** The determinism smoke was first run in parallel with baseline generation. The baseline command created an expanded-baseline JSON file in the scratchpad between the two `analyse .` runs, so the comparison reported one extra finding even though the analyzer output was deterministic for a stable tree.
 
 **Evidence:** Determinism verification commands; rerunning `./bin/gruff-ts analyse . --format=json --fail-on=none --no-config` twice after baseline generation completed produced identical reports after ignoring `run.generatedAt`.
 

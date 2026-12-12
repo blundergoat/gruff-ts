@@ -1,6 +1,8 @@
 # Rules
 
-`gruff-ts` exposes 81 rules across 11 pillars. This list is maintained by hand
+TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
+
+`gruff-ts` exposes 84 rules across 11 pillars. This list is maintained by hand
 against the public rule catalogue used by `gruff-ts list-rules`; severity,
 confidence, thresholds, and option names are the defaults before project config
 overrides.
@@ -52,9 +54,14 @@ A rule's confidence follows its measured precision: high at an error-adjusted sc
 | `security.github-actions-pull-request-target` | medium | too-few |
 | `security.github-actions-remote-shell` | medium | too-few |
 | `security.github-actions-secrets-in-pr` | medium | too-few |
+| `security.jwt-verify-bypass` | medium | unmeasured |
+| `security.path-traversal-candidate` | medium | insufficient |
+| `security.plaintext-transport-literal` | medium | unmeasured |
 | `security.remote-install-script` | medium | unmeasured |
 | `security.ssrf-candidate` | medium | too-few |
 | `security.string-timer` | high | unmeasured |
+| `security.timing-safe-comparison` | medium | unmeasured |
+| `security.unsafe-deserialization` | medium | unmeasured |
 | `security.weak-crypto` | high | too-few |
 | `security.xxe-candidate` | medium | unmeasured |
 | `sensitive-data.api-key-pattern` | high | unmeasured |
@@ -88,7 +95,7 @@ security and sensitive-data rules skip test, fixture, and example paths (`test`,
 - maintainability: 8
 - modernisation: 9
 - naming: 3
-- security: 23
+- security: 26
 - sensitive-data: 8
 - size: 3
 - test-quality: 6
@@ -112,7 +119,7 @@ a different bound (see [Configuration](configuration.md)).
 
 ## Dead Code
 
-- `dead-code.unused-private-method` (advisory; low confidence): Flags private methods without an apparent same-file call site. Bare method references (`items.map(this.double)`, `onClick={this.handler}`) count as usage. Low confidence by design - tests, decorators, framework hooks, and reflection can still reach a method invisibly. Pre-existing scope boundary: `private async`/`private static` declarations and `#name` ECMAScript-private members are not matched by the declaration scan.
+- `dead-code.unused-private-method` (advisory; low confidence): Flags private methods without an apparent same-file call site. Bare method references (`items.map(this.double)`, `onClick={this.handler}`) count as usage. Low confidence by design - tests, framework hooks, and reflection can still reach a method invisibly. Pre-existing scope boundary: `private async`/`private static` declarations and `#name` ECMAScript-private members are not matched by the declaration scan. Decorated methods and private constructors are exempt.
 
 ## Design
 
@@ -124,19 +131,19 @@ a different bound (see [Configuration](configuration.md)).
 ## Documentation
 
 - `docs.fixture-purpose-missing` (advisory; medium confidence): Flags large or scanner-relevant fixtures without a nearby purpose comment. A comment on or directly above the fixture (or above the test declaration for setup findings) clears it when it uses the purpose vocabulary or is a substantive explanation of eight or more words; stacked `//` headers count as one comment.
-- `docs.missing-error-behavior-doc` (advisory; medium confidence): Flags commented functions whose body contains `throw` and whose comment has no `@throws` tag. Describing the error in other words does not stand in for the tag.
-- `docs.missing-exported-function-doc` (warning; medium confidence): Flags exported functions without a leading maintainer comment; with `everyCallable` on either JSDoc tag rule, also public methods of exported classes.
-- `docs.missing-file-overview` (advisory; medium confidence): Flags source files without a top-of-file purpose comment.
+- `docs.missing-error-behavior-doc` (advisory; medium confidence): Flags commented functions that contain a `throw` in their own callable scope and whose comment has no `@throws` tag. Describing the error in other words does not stand in for the tag.
+- `docs.missing-exported-function-doc` (warning; medium confidence): Flags exported functions without a leading maintainer comment; with `everyCallable` on either JSDoc tag rule, also public methods of exported classes. A function overload group shares the first signature’s comment and finding location.
+- `docs.missing-file-overview` (advisory; medium confidence): Flags source files without a top-of-file purpose comment. A leading directive prologue may precede the overview. A shebang, reference directives and lint-control comments can precede the overview.
 - `docs.missing-interface-doc` (advisory; medium confidence): Flags interfaces without a leading maintainer comment.
 - `docs.missing-internal-function-doc` (advisory; medium confidence): Flags internal helper functions without a leading maintainer comment.
 - `docs.missing-invariant-doc` (advisory; medium confidence): Flags commented declarations that own schema, fingerprint, baseline, or determinism contracts without saying so. Off by default, because its keyword list cannot accept an accurate comment written in other words: enable it with `rules.docs.missing-invariant-doc.enabled: true`.
-- `docs.missing-param-tag` (advisory; medium confidence; options: everyCallable): Flags non-test documented exports with parameters missing `@param` tags; with `everyCallable`, requires `/** ... */` JSDoc blocks with described `@param` tags across all non-test callables (private and nested functions, class and object methods, default and later exports, single `const` function values, and slash- or block-commented helpers), skipping test files while keeping fixture directories checked.
-- `docs.missing-public-doc` (advisory; medium confidence): Flags exported class, type, and enum APIs without a nearby doc comment.
-- `docs.missing-return-tag` (advisory; medium confidence; options: everyCallable): Flags non-test documented callables without a described `@returns` tag, including `void`, `Promise<void>`, `asserts`, `never`, and `undefined` (excluding constructors and setters); with `everyCallable`, requires `/** ... */` JSDoc blocks across all non-test callables including slash- and block-commented helpers, skipping test files while keeping fixture directories checked.
+- `docs.missing-param-tag` (advisory; medium confidence; options: everyCallable): Flags non-test documented exports with parameters missing `@param` tags; with `everyCallable`, requires `/** ... */` JSDoc blocks with described `@param` tags across all non-test callables (private and nested functions, class and object methods, default and later exports, single `const` function values, and slash- or block-commented helpers), skipping test files while keeping fixture directories checked. The `everyCallable` option includes arrow-function class fields.
+- `docs.missing-public-doc` (advisory; medium confidence): Flags exported class, type, and enum APIs without a nearby doc comment. Named default and abstract class exports are included.
+- `docs.missing-return-tag` (advisory; medium confidence; options: everyCallable): Flags non-test documented callables without a described `@returns` tag, including `void`, `Promise<void>`, `asserts`, `never`, and `undefined` (excluding constructors and setters); with `everyCallable`, requires `/** ... */` JSDoc blocks across all non-test callables including slash- and block-commented helpers, skipping test files while keeping fixture directories checked. The `everyCallable` option includes arrow-function class fields.
 - `docs.missing-side-effect-doc` (advisory; medium confidence): Flags commented functions that perform observable side effects without naming them. Off by default, because its keyword list cannot accept an accurate comment written in other words: enable it with `rules.docs.missing-side-effect-doc.enabled: true`.
 - `docs.missing-why-for-complex-code` (advisory; low confidence): Flags comments on complex non-test functions that do not explain why the shape exists (`it`/`test` callbacks are skipped). Accepted rationale vocabulary includes `because`, `why`, `intentional`, `tradeoff`/`trade-off`, `compat`/`compatible`/`compatibility`, `avoid`, and `preserve`, plus the phrases `due to`, `so that`, `in order to`, and `required by`. A contiguous run of leading `//` lines is evaluated as one comment; block comments are already evaluated as one body.
-- `docs.stale-param-tag` (advisory; medium confidence): Flags `@param` tags for parameters or destructured property keys no longer in the signature (accepting JSDoc object and matching dotted property tags for destructured parameters); with `everyCallable` on `docs.missing-param-tag`, covers all non-test documented callables.
-- `docs.suppression-without-rationale` (advisory; low confidence): Flags lint, formatter, coverage, or tool suppressions without a maintainer rationale; the rationale may sit on the directive or in the comment lines directly above it.
+- `docs.stale-param-tag` (advisory; medium confidence): Flags `@param` tags for parameters or destructured property keys no longer in the signature (accepting JSDoc object and matching dotted property tags for destructured parameters); with `everyCallable` on `docs.missing-param-tag`, covers all non-test documented callables. This includes arrow-function class fields when `everyCallable` is enabled on `docs.missing-param-tag`.
+- `docs.suppression-without-rationale` (advisory; low confidence): Flags lint, formatter, coverage, or tool suppressions without a maintainer rationale; the rationale may sit on the directive or in the comment lines directly above it. Three or more words after a standalone `--` count as rationale on the directive.
 - `docs.todo-without-tracking` (advisory; medium confidence): Flags comments introduced by a TODO, FIXME, HACK, or XXX marker without tracking context. The marker must start a comment body line (followed by `:`, `(`, `-`, whitespace, or end of line); quoted, backticked, mid-sentence, and fenced-example mentions are prose and stay quiet. A project's own tracking references count when they match a regular expression listed under `allowlists.trackingTokens`; gruff-ts ships no project-specific token.
 
 ## Maintainability
@@ -150,7 +157,7 @@ existing config overrides and baselines keep matching.
 - `waste.exported-any` (warning; medium confidence): Flags exported APIs exposing any.
 - `waste.swallowed-catch` (warning; medium confidence): Flags empty catch blocks with no comment that gives a reason. A comment of two or more words, a rationale or tracking reference (including a match for `allowlists.trackingTokens`), or an intent marker (`ignore`/`ignored`, `no-op`, `cleanup`, `teardown`, `best-effort`, `non-fatal`, `optional`) clears it; a one-word label such as `/* silent */`, or a comment holding `TODO`, `FIXME` or `XXX`, still reports. Off by default, because a measured sample stayed under the waste floor: enable it with `rules.waste.swallowed-catch.enabled: true`.
 - `waste.unreachable-code` (warning; high confidence): Flags statements after terminating statements.
-- `waste.unused-import` (advisory; medium confidence): Flags named imports with no apparent usage, resolving inline `type` modifiers, aliases, and `$`-bearing identifiers through the TypeScript AST.
+- `waste.unused-import` (advisory; medium confidence): Flags named imports with no apparent usage, resolving inline `type` modifiers, aliases, and `$`-bearing identifiers through the TypeScript AST. JSDoc `{@link Name}` and `@see Name` references count as uses of the local binding.
 - `waste.useless-catch` (advisory; high confidence): Flags catch blocks that only rethrow the caught value.
 - `waste.useless-return` (advisory; medium confidence): Flags terminal bare return statements in void functions. A bare `return;` that is the only statement of a `catch` block is not reported. Off by default since 0.6.0, because its 0.6.0 precision sample did not establish the floor: enable it with `rules.waste.useless-return.enabled: true`.
 
@@ -176,27 +183,30 @@ existing config overrides and baselines keep matching.
 
 - `security.async-foreach` (warning; medium confidence): Flags async callbacks passed to forEach.
 - `security.disabled-tls-verification` (error; high confidence): Flags code that disables TLS certificate verification.
-- `security.document-write` (warning; high confidence): Flags document.write usage.
+- `security.document-write` (warning; high confidence): Flags dynamic content passed to the browser’s `document.write`. Calls on a locally bound `document`, calls with fixed text, and same-file rewrites of the current script using a fixed regex and literal replacement stay quiet. Unknown producers and popup writes with dynamic markup still report.
 - `security.dynamic-regexp` (warning; medium confidence): Flags external input used to construct regular expressions.
 - `security.eval-call` (error; high confidence): Flags eval() dynamic code execution. An `eval` whose only argument is one fixed string or a template without `${}` is not reported, unless another `eval` on the same line takes other input.
-- `security.github-actions-pull-request-target` (warning; medium confidence): Flags pull_request_target workflows paired with risky execution or trust context.
+- `security.github-actions-pull-request-target` (warning; medium confidence): Flags `pull_request_target` workflows with a job that checks out the pull request's head or merge ref and then runs a command or local action. Label-only jobs, base-branch checkouts, execution before the checkout, and jobs or steps whose `if:` rules out `pull_request_target` stay quiet. YAML the job scan cannot read, such as anchors, is judged on the whole file.
 - `security.github-actions-remote-shell` (warning; medium confidence): Flags workflow run steps that pipe remote downloads to a shell.
 - `security.github-actions-secrets-in-pr` (warning; medium confidence): Flags pull_request_target workflows that reference repository secrets other than GITHUB_TOKEN. The trigger is read from the workflow's `on:` key; a plain `pull_request` run from a fork receives no secrets. An own job or step `if:` guard can silence a secret reference when exact `github.event_name` comparisons prove that scope unreachable for the detected PR event. Comparisons ignore case and support a whole expression wrapper, parentheses, negation, AND and OR. Unknown, malformed or unsupported guards and ambiguous YAML ownership retain warnings; a step guard cannot cover job/workflow env or siblings.
 - `security.github-actions-unpinned-action` (warning; medium confidence): Flags third-party GitHub Actions that are not pinned to a full commit SHA.
-- `security.inner-html` (warning; high confidence): Flags innerHTML assignment unless the value is a plain string or a template without substitutions. Off by default since 0.6.0, because its 0.6.0 precision sample did not establish the floor: enable it with `rules.security.inner-html.enabled: true`.
+- `security.inner-html` (warning; high confidence): Flags HTML assignments that lack local evidence for fixed, sanitized, or inert markup. Fixed text, numeric text, copies from a known DOM element, Angular's HTML sanitizer in a same-file helper, and assignments into a returned inert template stay quiet. Comparisons do not assign HTML. Imported markup helpers still report because the rule reads the assignment's file. On by default. Set `rules.security.inner-html.enabled: false` to turn it off.
 - `security.javascript-url` (error; high confidence): Flags javascript: URL literals that execute script; a literal compared with ==, ===, != or !== stays quiet.
+- `security.jwt-verify-bypass` (warning; medium confidence): Flags use of unverified JWT claims. A `"none"` entry in the `algorithms` option of `jsonwebtoken.verify()` and jose's `UnsecuredJWT.decode()` always report. `jsonwebtoken.decode()` and jose's `decodeJwt()` stay quiet when their claims are unused, logged, or used only to select the verification key for the same token. The rule excludes `decodeProtectedHeader()` and the browser package `jwt-decode`.
 - `security.new-function` (error; high confidence): Flags Function constructor dynamic code execution.
-- `security.open-redirect-candidate` (warning; medium confidence): Flags external input sent to redirect or navigation sinks. Off by default (ADR-021): enable it with `rules.security.open-redirect-candidate.enabled: true`.
-- `security.path-traversal-candidate` (warning; medium confidence): Flags external input sent to filesystem path sinks. Off by default since 0.6.0, because its 0.6.0 precision sample did not establish the floor: enable it with `rules.security.path-traversal-candidate.enabled: true`.
+- `security.open-redirect-candidate` (warning; medium confidence): Flags external input that can choose a redirect or browser navigation destination. A fixed local route with input appended, or the deployment's `process.env.BASE_PATH` joined directly to a fixed local route, stays quiet. A slash-prefix check alone keeps the warning. On by default. Set `rules.security.open-redirect-candidate.enabled: false` to turn it off.
+- `security.path-traversal-candidate` (warning; medium confidence): Flags external input sent to filesystem path sinks. On by default since 0.7.0: turn it off with `rules.security.path-traversal-candidate.enabled: false`.
+- `security.plaintext-transport-literal` (warning; medium confidence): Flags http:// URLs naming a remote host that reach fetch, axios, got, ky, superagent, undici or the http module. The `url`, `baseURL` and `prefixUrl` options count, as do clients from `axios.create()`, `got.extend()`, `ky.create()` and `ky.extend()`. The host must be written in a literal, a name given one value, a `new URL()` or `new Request()` built from one, or the literal start of a template or `+` expression, so `"http://" + host` stays quiet. Loopback, unspecified, link-local and cloud metadata hosts stay quiet, as do URLs never passed to a request.
 - `security.remote-install-script` (error; medium confidence): Flags package scripts that pipe remote content to a shell.
 - `security.sql-concatenation` (warning; low confidence): Flags SQL text composed with runtime interpolation or concatenation in `query`, `execute`, `raw`, or `prepare` calls. Parameterized value placeholders stay quiet, but unknown runtime identifier interpolation such as table prefixes remains visible unless a project proves and documents a trusted source. The scanner is line-local and does not inspect multi-line SQL templates.
 - `security.ssrf-candidate` (warning; medium confidence): Flags external input sent to network request sinks.
-- `security.string-timer` (warning; high confidence): Flags string callbacks passed to timers.
+- `security.string-timer` (warning; high confidence): Flags string callbacks passed to the global `setTimeout`, `setInterval` or `execScript`, bare or on `window`, `self` or `globalThis`. Calls stay quiet when a local binding shadows the global name at the call site.
 - `security.throw-non-error` (warning; medium confidence): Flags thrown non-Error values.
-- `security.unsafe-deserialization` (warning; medium confidence): Flags external input reaching unsafe deserialization or dynamic code-loading sinks. Bytes read by an imported, unshadowed Node `fs` call are not external input even when the input chose the file name. Off by default since 0.6.0, because no finding survived its 0.6.0 repair to measure: enable it with `rules.security.unsafe-deserialization.enabled: true`.
+- `security.timing-safe-comparison` (warning; medium confidence): Flags a computed HMAC, or a computed hash beside a secret name, compared with ===, ==, !== or !=. A `createHmac` digest, a `pbkdf2Sync` or `scryptSync` result, or what a top-level function of the same file returns from one always reports. A `createHash` digest reports only when a compared name carries a secret word such as `signature`, `password` or `session`; string literal text does not count. A comparison with a constant, `null` or `undefined` stays quiet, and `crypto.timingSafeEqual()` never reports. A `process.env` value is read at run time, so it is not a constant.
+- `security.unsafe-deserialization` (warning; medium confidence): Flags external input reaching unsafe deserialization or dynamic code-loading sinks. Bytes read by an imported, unshadowed Node `fs` call are not external input even when the input chose the file name. On by default since 0.7.0: turn it off with `rules.security.unsafe-deserialization.enabled: false`.
 - `security.url-dependency` (warning; medium confidence): Flags dependencies installed from URL, git, or local file specs.
-- `security.weak-crypto` (warning; high confidence): Flags weak crypto primitives such as md5, sha1, or createCipher. An HMAC built on SHA-1, `createHmac("sha1", ...)`, is not reported; an MD5 HMAC and MD5 or SHA-1 hashes still are.
-- `security.xxe-candidate` (warning; medium confidence): Flags external XML reaching parsers configured to expand entities.
+- `security.weak-crypto` (warning; high confidence): Flags `createCipher`, an MD5 HMAC, legacy TLS protocol options, and MD5 or SHA-1 `createHash` calls. A hash stays quiet when its `update` input, the name its result is stored in, or an enclosing function's name shows a checksum, cache key, file, content or generated name, and none mentions a password, secret, token, signature, session, salt, nonce, auth or similar word. A hash whose names show neither, such as a generic `hash(data)` helper, still reports, because its callers may pass a password. An HMAC built on SHA-1, `createHmac("sha1", ...)`, is not reported.
+- `security.xxe-candidate` (warning; medium confidence): Flags external XML reaching parsers configured to expand entities. A `resolveEntity` set to `false`, `null`, `undefined`, or an inline resolver that returns nothing or an empty string counts as hardened; a named resolver function still reports.
 
 ## Sensitive Data
 
@@ -221,9 +231,9 @@ Every sensitive-data rule skips test, fixture, and example paths (`test`, `tests
 
 - `test-quality.duplicate-test-body` (advisory; low confidence; default-on): Flags groups of three or more tests in one container whose normalized bodies match and have at least three statements, recommending labelled table-driven rows (disable with `rules.test-quality.duplicate-test-body.enabled: false`). Identifiers, operations, modifier/options values, whitespace-bearing strings, key/index literals, decorator arguments, and nested type/function/class declarations stay exact while `const` bindings normalize; separate suites, shorter bodies, pairs, and existing table tests stay quiet. Review each member before consolidating.
 - `test-quality.global-state-mutation` (warning; high confidence): Flags tests mutating process or global runtime state.
-- `test-quality.loop-in-test` (advisory; medium confidence): Flags test-body loops whose assertions do not identify the failing iteration.
+- `test-quality.loop-in-test` (advisory; medium confidence): Flags test-body loops whose assertions do not identify the failing iteration. This includes Vitest tests registered through `test.extend` or `test.for`.
 - `test-quality.static-analysis-redundant-test` (advisory; high confidence): Flags tests that primarily assert code shape rather than behavior, with review guidance for importability sentinels.
-- `test-quality.trivial-assertion` (warning; high confidence): Flags tautological assertions.
+- `test-quality.trivial-assertion` (warning; high confidence): Flags tautological assertions. Equality matchers on a named Vitest `expect` alias also detect self-comparisons.
 - `test-quality.unused-mock` (advisory; medium confidence): Flags mocks created but not used.
 
 Loop assertions identify a failing iteration either through a message referencing the loop binding or by asserting directly against that binding (including `for...of`, `for...in`, and C-style loops).

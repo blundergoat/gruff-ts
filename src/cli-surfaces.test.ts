@@ -67,7 +67,7 @@ test("list-rules JSON publishes every rule's default-enabled flag from the regis
 });
 
 test("list-rules <ruleId> prints labelled per-rule detail in text mode", () => {
-  // M08: positional argument switches to single-rule explain mode. The text section carries every
+  // A positional argument switches to single-rule explain mode. The text section carries every
   // populated descriptor field plus the config-key list so an operator can see knobs without
   // grepping `src/config.ts`.
   const output = execFileSync("./bin/gruff-ts", ["list-rules", "complexity.cyclomatic"], { encoding: "utf8" });
@@ -105,7 +105,7 @@ test("list-rules <ruleId> renders JSON envelope with tool + rule + configKeys", 
 // A rule that ships off by default (ADR-021) says so on both detail surfaces. Spawns the built binary three times.
 // Stable contract: the JSON enabled key's default agrees with `defaultEnabled`, and the text card names the default.
 test("list-rules <ruleId> shows an off-by-default rule as off in both formats", () => {
-  const offRule = "security.open-redirect-candidate";
+  const offRule = "waste.swallowed-catch";
   const payload = JSON.parse(execFileSync("./bin/gruff-ts", ["list-rules", offRule, "--format=json"], { encoding: "utf8" }));
   assert.equal(payload.rule?.defaultEnabled, false);
   const enabledKey = payload.rule.configKeys.find((entry: { key: string }) => entry.key === `rules.${offRule}.enabled`);
@@ -115,7 +115,7 @@ test("list-rules <ruleId> shows an off-by-default rule as off in both formats", 
 });
 
 test("list-rules <ruleId> prints reviewed false-positive guidance in both formats", () => {
-  // M04: guidance reaches users only if the surfaces carry it. The JSON branch spreads the
+  // Guidance reaches users only if the surfaces carry it. The JSON branch spreads the
   // descriptor so it gains the field for free, but both text renderers hand-format each field and
   // would drop it silently, which is what this guard exists to catch.
   const text = execFileSync("./bin/gruff-ts", ["list-rules", "security.async-foreach"], { encoding: "utf8" });
@@ -570,6 +570,32 @@ test("an explicit relative config is read from the launch directory", () => {
   }
 });
 
+// A different launch directory must preserve reviewed findings without including an unreviewed sibling file.
+// Starts the CLI in a temporary project and removes the project after both baseline replays.
+test("a marked project keeps its reviewed findings across launch directories", () => {
+  const parent = mkdtempSync(join(tmpdir(), "gruff-ts-reviewed-"));
+  try {
+    const project = join(parent, "sample");
+    const source = join(project, "src");
+    mkdirSync(join(source, ".git"), { recursive: true });
+    writeFileSync(join(project, "package.json"), '{"name":"local-sample","private":true}');
+    writeFileSync(join(source, "sample.ts"), "export function example() { return 1; }\n");
+    const analyse = [join(REPO_ROOT, "bin/gruff-ts"), "analyse", "--format", "json", "--fail-on", "none"];
+    execFileSync("bash", [...analyse, "--generate-baseline", "reviewed.json", "src/sample.ts"], { cwd: project });
+    writeFileSync(join(project, "sibling.ts"), "export function sibling() { return 2; }\n");
+    for (const [cwd, ...operands] of [[parent, "sample/reviewed.json", "sample/src/sample.ts"], [source, "../reviewed.json"]] as const) {
+      const stdout = execFileSync("bash", [...analyse, "--baseline", ...operands], { cwd, encoding: "utf8" });
+      const { baseline } = JSON.parse(stdout) as { baseline: { path: string; entries: number; unchangedFindings: number; newFindings: number } };
+      assert.equal(baseline.path, "reviewed.json");
+      assert.ok(baseline.entries > 0);
+      assert.equal(baseline.unchangedFindings, baseline.entries);
+      assert.equal(baseline.newFindings, 0);
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 // A baseline path typed two levels inside the project names the project's own file, for writing and for reading. Read
 // against the project root it named a file above the project: the write landed there and the read never found it.
 // Stable contract: the launch directory never changes which baseline file a run writes or reads.
@@ -663,6 +689,7 @@ test("the launcher finds a hoisted tsx for a scoped install run from another dir
     mkdirSync(join(packageDir, "bin"), { recursive: true });
     mkdirSync(join(packageDir, "src"), { recursive: true });
     copyFileSync(join(REPO_ROOT, "bin/gruff-ts"), join(packageDir, "bin", "gruff-ts"));
+    copyFileSync(join(REPO_ROOT, "bin/gruff-ts.mjs"), join(packageDir, "bin", "gruff-ts.mjs"));
     writeFileSync(join(packageDir, "src", "cli.ts"), "const marker: string = \"scoped-launch-ok\";\nconsole.log(marker);\n");
     symlinkSync(join(REPO_ROOT, "node_modules", "tsx"), join(root, "node_modules", "tsx"));
 
@@ -1228,7 +1255,7 @@ test("every registered command appears in the catalogue and in every completion 
     .filter((name) => name !== undefined && name.length > 0)
     .sort() ?? [];
 
-  // check-ignore was registered and absent from this list until M08 task 9, so nothing surfaced it to a user.
+  // check-ignore was registered and absent from this list, so nothing surfaced it to a user.
   assert.deepEqual(listed, registered);
 
   for (const shell of ["bash", "zsh", "fish"]) {

@@ -3,7 +3,7 @@
 **Status:** Implemented
 **Date:** 2026-05-18
 **Author(s):** Codex, user
-**Ticket/Context:** User correction during rubric configuration work; reference implementation in `/home/devgoat/projects/gruff-workspace/gruff-php`
+**Ticket/Context:** User correction during rubric configuration work; reference implementation in gruff-php
 
 ## Decision
 

@@ -1,7 +1,7 @@
 {
   "name": "@blundergoat/gruff-ts",
-  "version": "0.6.0",
-  "description": "Governs AI-generated code so a human can verify it: a TypeScript/JavaScript static analyzer - 81 rules across 11 quality pillars, SARIF output, baselines, and a local dashboard.",
+  "version": "0.7.0",
+  "description": "Governs AI-generated code so a human can verify it: a TypeScript/JavaScript static analyzer - 84 rules across 11 quality pillars, SARIF output, baselines, and a local dashboard.",
   "license": "MIT",
   "author": "Matthew Hansen (https://www.blundergoat.com/about)",
   "homepage": "https://github.com/blundergoat/gruff-ts#readme",
@@ -54,11 +54,11 @@
     "SECURITY.md"
   ],
   "bin": {
-    "gruff-ts": "bin/gruff-ts"
+    "gruff-ts": "bin/gruff-ts.mjs"
   },
   "scripts": {
     "check": "tsc --noEmit && npm test",
-    "test": "node --import tsx --test src/**/*.test.ts",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
     "start-dev": "tsx src/cli.ts dashboard"
   },
   "dependencies": {

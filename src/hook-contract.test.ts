@@ -327,7 +327,7 @@ test("hook refuses a 0.5 baseline and names the migration command", () => {
 });
 
 test("hook stableIdentity uses the canonical circular-import SCC symbol", () => {
-  // The SCC has two simple cycles through `a.ts`, but M09 reports one project finding keyed by the
+  // The SCC has two simple cycles through `a.ts`, but the analyser reports one project finding keyed by the
   // canonical sorted member list. Baselining that component should suppress the whole SCC.
   const cycleProject = {
     "src/cycle/a.ts": ['import { fromB } from "./b";', 'import { fromC } from "./c";', "export function fromA(): string {", "  return fromB() + fromC();", "}", ""].join("\n"),

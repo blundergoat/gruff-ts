@@ -248,7 +248,7 @@ function hasTodoTracking(text: string, trackingTokens: readonly RegExp[] = []): 
  */
 function pushSuppressionWithoutRationaleFinding(file: SourceFile, comment: CommentRecord, hasAttachedRationale: boolean, findings: Finding[], trackingTokens: readonly RegExp[]): void {
   const suppression = suppressionDirective(comment.text);
-  if (!suppression || hasAttachedRationale || hasSuppressionRationale(comment.text, trackingTokens)) {
+  if (!suppression || hasAttachedRationale || hasSuppressionRationale(comment.text, trackingTokens) || hasProseAfterSuppressionSeparator(comment.text)) {
     return;
   }
   findings.push(
@@ -264,6 +264,18 @@ function pushSuppressionWithoutRationaleFinding(file: SourceFile, comment: Comme
       metadata: { suppression },
     }),
   );
+}
+
+/**
+ * Checks whether a suppression directive carries its own rationale in a description after a standalone `--` separator.
+ * Three or more words there count as a maintainer rationale, so the directive gets no docs.suppression-without-rationale finding.
+ *
+ * @param text - Recognized suppression directive and any trailing description.
+ * @returns True when the description contains at least three words.
+ */
+function hasProseAfterSuppressionSeparator(text: string): boolean {
+  const description = text.match(/\s--\s+([\s\S]*)/)?.[1];
+  return description !== undefined && (description.match(/\p{L}+(?:[-'’]\p{L}+)*/gu)?.length ?? 0) >= 3;
 }
 
 /**

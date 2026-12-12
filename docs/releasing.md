@@ -5,16 +5,10 @@ Publishing, git tags, and public release creation are maintainer-owned actions.
 
 ## Bump The Version
 
-Run the coordinated bump only after the release version is approved:
-
-```bash
-scripts/bump-version.sh 0.6.0
-scripts/bump-version.sh --check
-```
-
-The script updates `package.json`, `package-lock.json`, and `src/constants.ts`
-together. It does not commit, tag, or publish. The dated `CHANGELOG.md` header
-must already match the requested version.
+After approval, set the dated `CHANGELOG.md` header to the release version.
+Run `scripts/bump-version.sh <new-version>` with that version to update
+`package.json`, `package-lock.json`, and `src/constants.ts` together.
+Verify the result with `scripts/bump-version.sh --check`.
 
 ## Required Release Gates
 
@@ -28,8 +22,8 @@ must already match the requested version.
 - [ ] `npm run check` passes.
 - [ ] `scripts/preflight-checks.sh` passes all gates (version lockstep, npm audit, TypeScript + tests, self-scan, documentation drift + fixtures, ShellCheck, and safety hook self-tests).
 - [ ] `npm pack --dry-run` contains only the reviewed package surface.
-- [ ] `bash scripts/pack-smoke.sh` passes. This installed-tarball gate is
-      mandatory and deliberately separate from the fast unit-test path.
+- [ ] `bash scripts/pack-smoke.sh` passes. See [Installed Package Smoke](#installed-package-smoke)
+      for the Windows `.cmd` check using the same tarball.
 - [ ] Repository CI passes on Node.js 22, 24, and 26. Node 22.12 is the package
       minimum; check the
       [Node.js release table](https://nodejs.org/en/about/previous-releases)
@@ -45,7 +39,7 @@ npm pack --dry-run
 
 The package should include:
 
-- `bin/gruff-ts`
+- `bin/gruff-ts.mjs` (the npm `gruff-ts` entry point) and `bin/gruff-ts` (the shell wrapper)
 - runtime `src/*.ts` modules
 - public docs under `docs/`, except the maintainer-only release checklist and
   coding standards
@@ -67,16 +61,27 @@ tarball rather than inferring package contents from ignore rules.
 
 ## Installed Package Smoke
 
-Run the maintained consumer-path check:
+Run `bash scripts/pack-smoke.sh` for a local check. To test the same tarball
+on Linux and Windows, pack it once on Linux and keep the printed path.
 
 ```bash
-bash scripts/pack-smoke.sh
+artifact_dir=$(mktemp -d)
+package_name=$(npm pack --ignore-scripts --pack-destination "$artifact_dir" --silent)
+printf '%s\n' "$artifact_dir/$package_name"
+bash scripts/pack-smoke.sh "$artifact_dir/$package_name"
 ```
 
-It packs into a temporary directory, checks the tar manifest, installs the
-tarball into a fresh project, runs the installed binary against a generated
-known finding, and verifies JSON output plus finding exit status. It must not
-import runtime files from the development checkout.
+On Windows, use Git Bash with native Windows Node.js. From the same release
+checkout, run `bash scripts/pack-smoke.sh "<path-to-tarball>"` with the Windows
+copy of that file. The script checks the package name and version against
+the checkout before installing. Confirm both runs print the same SHA-256
+digest and the Windows run prints `Hook smoke passed: gruff-ts.cmd`.
+
+The script installs the tarball in a fresh project whose path contains spaces
+and `#`. From a separate directory it checks the installed version, hook
+capabilities, a finding with the project's configured severity and a clean
+scan. It also checks the package contents, loader resolution and the exit
+status of `analyse --fail-on=error`.
 
 ## Publish And Verify
 

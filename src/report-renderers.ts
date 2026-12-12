@@ -903,13 +903,16 @@ function truncateDescription(text: string): string {
 
 /**
  * Returns the supplied analysis report as newline-terminated terminal text.
- * Lists full finding messages in the supplied stable order so that grep sees consistent rows.
- * A finding with no source line is displayed at line 1.
+ *
+ * - Lists full finding messages in the supplied stable order so that grep sees consistent rows; a finding with no source line shows at line 1.
+ * - Adds a `Skipped files: N` line after `Analysed files:` only when the scan skipped non-text files.
  *
  * @param report - Native analysis report supplying scores, diagnostics, notes, findings, suppressions, and baseline metadata.
  * @returns Complete terminal report text ending with a newline.
  */
 function renderText(report: AnalysisReport): string {
+  // Ignore-rule matches can be whole directories, so only files skipped as non-text count here.
+  const skippedFiles = report.notes?.filter((note) => note.noteType === "non-text-file").length ?? 0;
   const breakdown = severityGradeBreakdown(report.findings);
   const lines = [
     `gruff-ts ${report.tool.version} analyse`,
@@ -920,6 +923,7 @@ function renderText(report: AnalysisReport): string {
     `  Advisory: ${breakdown.advisory.grade} (${breakdown.advisory.count})`,
     ...renderComplexityClusterLines(report.findings),
     `Analysed files: ${report.paths.analysedFiles}`,
+    ...(skippedFiles > 0 ? [`Skipped files: ${skippedFiles}`] : []),
   ];
   if (report.diagnostics.length > 0) {
     lines.push("", "Diagnostics:", ...report.diagnostics.map(summaryDiagnosticLine));

@@ -104,6 +104,13 @@ test("profile with an unknown rule id errors clearly", () => {
   );
 });
 
+test("a retired profile rule points to config migration", () => {
+  assert.throws(
+    () => resolveProfile({ rules: { "waste.unused-parameter": { enabled: false } } }, cwd()),
+    (error: unknown) => error instanceof Error && "suggestion" in error && String(error.suggestion).includes("migrate-config"),
+  );
+});
+
 test("profile strict makes its tighter parameter-count threshold reachable", () => {
   // Six parameters sit under the recommended limit of 7 and over the strict limit of 4.
   const source = { "wide.ts": "export function wide(a: number, b: number, c: number, d: number, e: number, f: number): number {\n  return a + b + c + d + e + f;\n}\n" };
@@ -136,18 +143,13 @@ test("profile summaries report all three built-ins with monotonic enabled counts
   // Rules that ship off by default run under no preset until a config enables them, so they are not counted: two from
   // ADR-021, the side-effect and invariant rules, whose keyword lists cannot accept a comment written in other words,
   // waste.swallowed-catch, whose measured precision stayed below the waste floor after its repair,
-  // complexity.cyclomatic, below the 0.60 floor after its precision-floor M14 repair, five whose 0.6.0 precision
-  // samples did not establish the floor (precision-floor M02), and security.unsafe-deserialization, which no
-  // finding survived its precision-floor M02 repair to measure.
+  // complexity.cyclomatic, below the 0.60 floor after calibration, and three whose 0.6.0 precision
+  // samples did not establish the floor.
   const offByDefault = ruleDescriptors().filter((descriptor) => descriptor.isEnabledByDefault === false).map((descriptor) => descriptor.ruleId);
   assert.deepEqual(offByDefault.sort(), [
     "complexity.cyclomatic",
     "docs.missing-invariant-doc",
     "docs.missing-side-effect-doc",
-    "security.inner-html",
-    "security.open-redirect-candidate",
-    "security.path-traversal-candidate",
-    "security.unsafe-deserialization",
     "sensitive-data.aws-access-key",
     "sensitive-data.database-url-password",
     "sensitive-data.jwt-token",

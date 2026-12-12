@@ -10,7 +10,7 @@ import { makeFinding } from "./findings.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { lineOffset, parameterNames } from "./findings-helpers.ts";
 import { bandedFields, GROUP_PARAMETERS, LOWER_BAND_FUNCTION, LOWER_BAND_PARAMETER, SIMPLIFY_PATH, SPLIT_FUNCTION } from "./limit-band.ts";
-import { callableMatchPoints, codeLineFlags, isCallableReturningValue, isPublicExportedClassMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript } from "./parsed-script.ts";
+import { callableHasOwnThrow, callableMatchPoints, codeLineFlags, isCallableReturningValue, isOverloadContinuation, isPublicExportedClassMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript } from "./parsed-script.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
 
 // Describe one callable that block rules can locate in a developer's scan report.
@@ -54,7 +54,7 @@ interface FunctionBlockScan {
   lines: string[];
   codeLines: string[];
   // One flag per line, true where the line carries code (`codeLineFlags` in parsed-script.ts).
-  isCodeLine: boolean[];
+  isCodeLine: readonly boolean[];
   patterns: RegExp[];
   reExportedNames: ReadonlySet<string>;
 }
@@ -97,7 +97,7 @@ export interface BlockFindingArgs {
   ruleId: string;
   message: string;
   file: SourceFile;
-  block: FunctionBlock;
+  block: Pick<FunctionBlock, "startLine" | "lineCount" | "name">;
   severity: Severity;
   pillar: Pillar;
 }
@@ -284,6 +284,7 @@ function pushMissingFunctionDocFinding(context: BlockRuleContext): void {
     return;
   }
   const isExportedApi = context.block.isExported || isEveryCallablePublicMethod(context);
+  if (isExportedApi && isOverloadContinuation(context.block.callableNode)) return;
   const ruleId = isExportedApi ? "docs.missing-exported-function-doc" : "docs.missing-internal-function-doc";
   const severity = isExportedApi ? "warning" : "advisory";
   context.findings.push(blockFinding({ ruleId, message: missingFunctionDocMessage(context.block, isExportedApi ? "Exported" : "Internal"), file: context.file, block: context.block, severity, pillar: "documentation" }));
@@ -291,7 +292,7 @@ function pushMissingFunctionDocFinding(context: BlockRuleContext): void {
 
 /**
  * Formats a missing-documentation message for a callable, requesting descriptions for non-this parameters, return values, and throws.
- * A throw token in the masked body triggers the failure prompt under the docs.missing-error-behavior-doc criterion.
+ * A throw in the callable's own scope triggers the failure prompt under the docs.missing-error-behavior-doc criterion.
  *
  * @param block - Callable block supplying name, parameter text, masked body, and optional syntax node.
  * @param audience - Label prefix indicating whether the callable is Exported or Internal.
@@ -306,7 +307,7 @@ function missingFunctionDocMessage(block: FunctionBlock, audience: "Exported" | 
   if (block.callableNode !== undefined && isCallableReturningValue(block.callableNode)) {
     asks.push("describe the return value");
   }
-  if (/\bthrow\b/.test(block.codeBody)) {
+  if (callableHasOwnThrow(block.callableNode, block.codeBody)) {
     asks.push("say when it throws");
   }
   const suffix = asks.length > 0 ? `; ${asks.join("; ")}` : "";
@@ -489,6 +490,7 @@ export function measuredOnlyFunctionBlocks(source: string, codeSource: string, p
 /**
  * Prepares the line arrays, code-line flags, regex patterns, and local export names used by block builders.
  * Without parsed, comments and blank lines are excluded from code-line flags, but decorator lines remain countable.
+ * A shared parse lets callers reuse the same scan for matching raw and masked text. Callers must treat that state as immutable.
  *
  * @param source - Raw script text split into lines and inspected for code-line flags.
  * @param codeSource - Masked script text split into code lines and scanned for local re-exports.
@@ -496,13 +498,41 @@ export function measuredOnlyFunctionBlocks(source: string, codeSource: string, p
  * @returns Scan state holding raw lines, masked lines, code-line flags, callable patterns, and re-exported names.
  */
 function functionBlockScan(source: string, codeSource: string, parsed: ParsedScript | undefined): FunctionBlockScan {
-  return {
+  const scans = parsed ? functionBlockScansByParse.get(parsed) ?? new Map<string, { source: string; scan: FunctionBlockScan }>() : undefined;
+  const cached = scans?.get(codeSource);
+  if (cached?.source === source) {
+    return cached.scan;
+  }
+  functionBlockScanBuilds += 1;
+  const scan: FunctionBlockScan = {
     lines: source.split(/\r?\n/),
     codeLines: codeSource.split(/\r?\n/),
     isCodeLine: codeLineFlags(source, parsed),
     patterns: FUNCTION_BLOCK_PATTERNS,
     reExportedNames: collectReExportedNames(codeSource),
   };
+  if (parsed && scans) {
+    scans.set(codeSource, { source, scan });
+    functionBlockScansByParse.set(parsed, scans);
+  }
+  return scan;
+}
+
+// The rule pass, the baseline's declaration spans and changed-region scoping each ask for the same file's scans,
+// keyed by parse and then by the code-source text, so each parse builds one scan per code-source variant.
+const functionBlockScansByParse = new WeakMap<ParsedScript, Map<string, { source: string; scan: FunctionBlockScan }>>();
+
+// Test-visible scan counter backing the scans-per-file assertion; never drives behavior.
+let functionBlockScanBuilds = 0;
+
+/**
+ * Reads how many block scans have been built in this process; tests subtract before/after
+ * snapshots to assert that each analysed file is scanned at most once per code-source variant.
+ *
+ * @returns Total number of scans built by `functionBlockScan` in this process.
+ */
+export function functionBlockScanCount(): number {
+  return functionBlockScanBuilds;
 }
 
 /**

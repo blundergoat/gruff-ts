@@ -10,6 +10,103 @@ import { analyseTestBlock } from "./test-block-rules.ts";
 import { analyseFixture } from "./test-fixtures.ts";
 import type { Finding } from "./types.ts";
 
+test("loops in Vitest extensions and parameterized tests retain their registration lines", () => {
+  const report = analyseFixture(`import { test, expect, bench } from "vitest";
+const withRows = test.extend({});
+withRows("rows", () => { for (const row of rows) expect(row.id).toBe(1); });
+test.for(rows)("row", () => { for (const row of rows) expect(row.id).toBe(1); });
+bench("speed", () => { for (const row of rows) expect(row.id).toBe(1); });
+other.for(rows)("other", () => { for (const row of rows) expect(row.id).toBe(1); });
+describe("local fixture", () => {
+  const nested = withRows.extend({});
+  nested("inner", () => { for (const row of rows) expect(row.id).toBe(1); });
+});
+nested("outside", () => { for (const row of rows) expect(row.id).toBe(1); });
+`, { fileName: "rows.test.ts" });
+  assert.deepEqual(report.findings.filter((row) => row.ruleId === "test-quality.loop-in-test").map((row) => row.line), [3, 4, 9]);
+});
+
+test("fixture registrations can use a later declaration and an aliased assertion", () => {
+  const report = analyseFixture([
+    'import { test, expect as check } from "vitest";',
+    'function register() {',
+    '  withRows("unlabeled", () => { for (const row of rows) check(row.id).toBe(1); });',
+    '  withRows("shadowed", (check) => { for (const row of rows) check(row.id).toBe(1); });',
+    '}',
+    'const withRows = test.extend({});',
+    'register();',
+  ].join("\n"), { fileName: "rows.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.loop-in-test").map(row => row.line), [3]);
+});
+
+test("trivial assertions follow the Vitest expect binding", () => {
+  const report = analyseFixture(`import { it, expect as check } from "vitest";
+import { verify } from "./other";
+it("same", () => { check(total).toBe(total); });
+it("different", () => { check(total).toBe(limit); });
+it("member", () => { other.check(total).toBe(total); });
+it("foreign", () => { verify(total).toBe(total); });
+it("shadow", (check) => { check(total).toBe(total); });
+it("both", () => { expect(total).toBe(total); check(total).toBe(total); });
+it("separate evaluations", () => { check(Math.random()).toBe(Math.random()); });
+it("distinct strings", () => { check("left").toBe("rght"); });
+it("distinct keys", () => { check(obj["left"]).toBe(obj["rght"]); });
+`, { fileName: "sum.test.ts" });
+  assert.deepEqual(report.findings.filter((row) => row.ruleId === "test-quality.trivial-assertion").map((row) => row.line), [3, 8]);
+});
+
+// A comment's carriage return was masked to a space, so with Windows line endings every operand after a comment was
+// read one character late: two different operands both became `.x)` and looked identical.
+test("trivial assertions read the right operands after a comment in a CRLF file", () => {
+  const source = [
+    "import { expect, test } from \"vitest\";",
+    "test(\"compares fields\", () => {",
+    "  // compare the copies",
+    "  expect(a.x).toBe(b.x);",
+    "});",
+    "test(\"same value\", () => {",
+    "  // compare to itself",
+    "  expect(total).toBe(total);",
+    "});",
+    "",
+  ].join("\r\n");
+  const report = analyseFixture(source, { fileName: "fields.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion").map(row => row.line), [6]);
+});
+
+test("ordinary assertions compare the original strings and property keys", () => {
+  const report = analyseFixture(`import { test, expect } from "vitest";
+import assert from "node:assert/strict";
+test("different strings", () => { expect("left").toBe("rght"); });
+test("different keys", () => { assert.equal(obj["left"], obj["rght"]); });
+test("identical key", () => { expect(obj["left"]).toBe(obj["left"]); });
+test("identical literal", () => { assert.equal("left", "left"); });
+test("sample text", () => { log("expect(x).toBe(x)"); });
+test("comment on actual", () => { expect(total /* measured */).toBe(total); });
+test("comment on expected", () => { assert.equal("left", /* expected */ "left"); });
+test("different commented keys", () => { expect(obj["left"] /* measured */).toBe(obj["rght"]); });
+`, { fileName: "values.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion").map(row => row.line), [5, 6, 8, 9]);
+});
+
+test("Vitest fixture registrations compare actual operands for direct and aliased assertions", () => {
+  // Fixture purpose: Exercise direct and imported expect calls in a test.extend callback, including separate reads and shadowed names.
+  const report = analyseFixture(`import { test, expect, expect as check } from "vitest";
+const withRows = test.extend({});
+withRows("different strings", () => { expect("left").toBe("rght"); });
+withRows("different keys", () => { expect(obj["left"]).toBe(obj["rght"]); });
+withRows("aliased keys", () => { check(obj["left"]).toBe(obj["rght"]); });
+withRows("same key", () => { expect(obj["left"]).toBe(obj["left"]); });
+withRows("same aliased key", () => { check(obj["left"]).toBe(obj["left"]); });
+withRows("separate calls", () => { expect(Math.random()).toBe(Math.random()); });
+withRows("shadow", (expect) => { expect(total).toBe(total); });
+withRows("literal assert", () => { assert.ok(true); });
+withRows("message and separate reads", () => { check(index++, "context").toBe(index++); });
+withRows("extra matcher argument", () => { expect(index++).toBe(index++, "context"); });
+`, { fileName: "rows.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion").map(row => row.line), [6, 7, 10]);
+});
+
 const SOURCE_FILE: SourceFile = {
   absolutePath: "/tmp/test-block-rules.test.ts",
   displayPath: "src/test-block-rules.test.ts",
@@ -366,11 +463,11 @@ function ruleIds(findings: Finding[]): string[] {
   return findings.map((finding) => finding.ruleId);
 }
 
-// M22 brief shape (`test-quality.loop-in-test`, 18 of 18 on the reporting repository): a prettier-wrapped per-case message and a message built from a
+// Regression (`test-quality.loop-in-test`, 18 of 18 on the reporting repository): a prettier-wrapped per-case message and a message built from a
 //
 // loop-derived local both identify the failing row.
 // A looped assertion with no message, and one whose message names no loop binding, still fire: the rule's contract is an identifiable row.
-test("M22 loop-in-test reads wrapped and derived-local per-case messages", () => {
+test("loop-in-test reads wrapped and derived-local per-case messages", () => {
   const report = analyseFixture([
     "/** Overview: repro for loop-in-test line-wrapping blindness. */",
     "import assert from \"node:assert/strict\";",
@@ -416,7 +513,7 @@ test("M22 loop-in-test reads wrapped and derived-local per-case messages", () =>
 });
 
 // Each case distinguishes a supported label or guard from the nearest unsafe mutation.
-const M15_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; rule: string; reports: boolean }> = [
+const TEST_BLOCK_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; rule: string; reports: boolean }> = [
   { name: "bare case message", body: "for (const item of items) { assert.ok(valid(item), item); }", rule: "loop-in-test", reports: false },
   { name: "concatenated case message", body: "for (const item of items) { assert.ok(valid(item), 'case: ' + item); }", rule: "loop-in-test", reports: false },
   { name: "call-built case message", body: "for (const item of items) { assert.ok(valid(item), describeCase(item)); }", rule: "loop-in-test", reports: false },
@@ -430,9 +527,9 @@ const M15_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; rule: str
 ];
 
 // Full analysis covers masking and shared-node ownership as well as each detector predicate.
-for (const { name, body, rule, reports } of M15_STRUCTURE_CASES) {
-  test(`M15 structure: ${name}`, () => {
-    const report = analyseFixture(`import assert from "node:assert/strict";\nimport { it } from "node:test";\nit("${name}", async (t) => { ${body} });`, { fileName: "m15-structure.test.ts" });
+for (const { name, body, rule, reports } of TEST_BLOCK_STRUCTURE_CASES) {
+  test(`test block structure: ${name}`, () => {
+    const report = analyseFixture(`import assert from "node:assert/strict";\nimport { it } from "node:test";\nit("${name}", async (t) => { ${body} });`, { fileName: "test-block-structure.test.ts" });
     const actual = report.findings.some((finding) => finding.ruleId === `test-quality.${rule}`);
     assert.equal(actual, reports, name);
   });

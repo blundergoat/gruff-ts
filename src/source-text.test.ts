@@ -36,6 +36,15 @@ test("masking keeps interpolation braces balanced across object literals, string
   assert.doesNotMatch(lines[0] ?? "", /\/\*|\ba b\b/);
 });
 
+// Splitting on CRLF must give masked lines the same lengths as the original lines, or offsets drift after a comment.
+test("masking keeps CRLF endings inside comments and strings", () => {
+  const source = "const a = 1; // note\r\n/* block\r\n */ const b = `x\r\ny`;\r\n";
+  const masked = maskNonCode(source);
+
+  assert.equal(masked.length, source.length);
+  assert.deepEqual(masked.split(/\r?\n/u).map(line => line.length), source.split(/\r?\n/u).map(line => line.length));
+});
+
 test("parse diagnostics accept valid TSX text delimiters", () => {
   const diagnostics = parseDiagnostics(scriptFile("src/Badge.tsx"), `export function Badge(): JSX.Element {
   return <span>)</span>;
@@ -106,7 +115,7 @@ function scriptFile(displayPath: string): { displayPath: string; isScript: boole
   return { displayPath, isScript: true };
 }
 
-// M22 external report fixtures. The sources are the appendix files of the gruff-ts false-positive report, and each
+// The fixtures are the appendix files of the gruff-ts false-positive report, and each
 // reproduction is checked beside its control, because a control that changes is as informative as a repro that does.
 const REPORT_NESTED_LABEL = [
   "/**",
@@ -167,7 +176,7 @@ function reportModule(header: string, ...blocks: string[][]): string {
   return [header, "", ...blocks.flatMap((block) => [...block, ""])].join("\n");
 }
 
-test("M22 report repro A: a nested template literal leaves the next function analysed, like its flattened control", () => {
+test("A nested template literal leaves the next function analysed, like its flattened control", () => {
   const nestedSource = reportModule("/** Repro A: a template literal nested inside an interpolation of another template literal. */", REPORT_NESTED_LABEL, REPORT_GRADE_FOR);
   const controlSource = reportModule("/** Repro A control: identical to repro-a-nested-template.ts, with the nested template flattened. */", REPORT_FLAT_LABEL, REPORT_GRADE_FOR);
   // The waste-pillar rule ids one module reports, in report order.
@@ -178,7 +187,7 @@ test("M22 report repro A: a nested template literal leaves the next function ana
   assert.equal(maskNonCode(nestedSource).split("\n").includes("export function gradeFor(pct: number): string {"), true);
 });
 
-test("M22 report repro E: the swallowed catch below a nested template is still reported, like its control", () => {
+test("The swallowed catch below a nested template is still reported, like its control", () => {
   const nestedSource = reportModule("/** Repro E: the same desync also SUPPRESSES real findings after the nested template. */", REPORT_NESTED_LABEL, REPORT_SWALLOW_SILENTLY);
   const controlSource = reportModule("/** Repro E control: repro-e-false-negative.ts with the nested template flattened. */", REPORT_FLAT_LABEL, REPORT_SWALLOW_SILENTLY);
   // Returns fixture waste rule IDs in stable lexical order with swallowed-catch enabled. Each case expects one swallowed-catch ID.

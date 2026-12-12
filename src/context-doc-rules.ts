@@ -7,6 +7,7 @@ import { baseComplexityMetrics } from "./complexity-metrics.ts";
 import { threshold } from "./config.ts";
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
+import { callableHasOwnThrow } from "./parsed-script.ts";
 import type { Config, Finding } from "./types.ts";
 
 // Generic declaration shape used by both function and interface comment-quality rules so they can
@@ -87,7 +88,7 @@ function functionContextDocFindings(block: FunctionBlock, commentText: string, c
   const body = block.codeBody;
   const complex = complexFunctionContextDocFinding(block, commentText, config);
   const sideEffect = sideEffectContextDocFinding(block, body, commentText);
-  const errorBehavior = errorBehaviorContextDocFinding(block, body, commentText);
+  const errorBehavior = errorBehaviorContextDocFinding(block, commentText);
   const invariant = invariantContextDocFinding(block, commentText);
   if (complex) {
     details.push(complex);
@@ -136,15 +137,15 @@ function sideEffectContextDocFinding(block: FunctionBlock, body: string, comment
 }
 
 /**
- * Checks whether a function whose body contains a word-boundary `throw` lacks an `@throws` tag in its comment.
+ * Checks whether a function with a throw in its own scope lacks an `@throws` tag in its comment.
+ * A throw inside a nested callback belongs to that callback, so it never asks the outer function for `@throws`.
  *
- * @param block - Function block supplying the symbol name for any emitted finding details.
- * @param body - Function code body tested for `throw` at word boundaries.
+ * @param block - Function block supplying the symbol name for findings, plus the syntax node and body searched for its own throw.
  * @param commentText - Leading comment text inspected for an `@throws` marker.
- * @returns Missing-error-behavior finding details when `body` throws without an `@throws` tag, or `undefined` otherwise.
+ * @returns Missing-error-behavior finding details for an undocumented throw, or `undefined` otherwise.
  */
-function errorBehaviorContextDocFinding(block: FunctionBlock, body: string, commentText: string): ContextDocFindingDetails | undefined {
-  if (!/\bthrow\b/.test(body) || /@throws\b/.test(commentText)) {
+function errorBehaviorContextDocFinding(block: FunctionBlock, commentText: string): ContextDocFindingDetails | undefined {
+  if (/@throws\b/.test(commentText) || !callableHasOwnThrow(block.callableNode, block.codeBody)) {
     return undefined;
   }
   return contextDocDetails(block.name, "docs.missing-error-behavior-doc", `Function \`${block.name}\` throws, but its comment has no @throws tag.`, "Add an @throws tag that names each error the function throws and when.", "error-behavior");

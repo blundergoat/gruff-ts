@@ -1,12 +1,20 @@
 ---
 category: fixtures
-last_reviewed: 2026-10-18
+last_reviewed: 2026-12-06
 ---
 
 # Fixture and test-data lessons
 
 Lessons about the fixtures, baselines, and scenario files that scanner tests are built on.
 Split out of `verification.md` on 2026-08-11 when that bucket passed the 40000-byte threshold.
+
+## Lesson: replay Git output when tightening patch fixtures
+
+**Created:** 2026-12-06
+
+**What happened:** Validating both sides of a stdin hunk exposed a project-graph fixture whose header promised a deletion that its body never supplied. The first fix also rejected a real Git patch produced with `diff.suppressBlankEmpty=true`, which omits the leading space on empty context lines.
+
+**Prevention:** Pair the truncated-hunk case with a Git-generated patch containing a blank context line. Check the added line number and verify that the final newline alone cannot satisfy a missing body record. See `src/changed-regions.test.ts` (search `Git can suppress the leading space`).
 
 ## Lesson: self-scan new CLI fixtures before settling their test file
 

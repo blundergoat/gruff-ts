@@ -21,11 +21,11 @@ interface SourceDiscovery {
   skipped: Map<string, SkippedPath>;
 }
 
-// Deterministic discovery output returned to the analyser and `check-ignore`:
+// Discovery output used to distinguish a clean scan from skipped or missing input.
 //
-// - `files` are sorted and deduplicated by `displayPath` so reports never depend on filesystem readdir order;
-// - `ignoredPaths` and `skipped` record excluded paths with their ignore source and matched pattern;
-// - `notes` lists existing targets that produced zero analysable files so an all-skipped run never looks silently clean.
+// - `files` are sorted by display path and deduplicated by absolute path so reports do not depend on directory order.
+// - `ignoredPaths` lists excluded paths. Each entry in `skipped` also gives the ignore source and pattern.
+// - `notes` explains existing targets that supplied no analysable files. Missing targets get a separate diagnostic.
 export interface SourceDiscoveryResult {
   files: SourceFile[];
   missingPaths: string[];
@@ -38,6 +38,9 @@ export interface SourceDiscoveryResult {
 interface GitIgnoreRule {
   basePath: string;
   pattern: string;
+  // Compiled on the first path the rule is tested against, then reused for every later path.
+  // A rule no path reaches is never compiled, so its pattern cannot stop the scan.
+  regex?: RegExp;
   isNegated: boolean;
   isDirectoryOnly: boolean;
   isAnchored: boolean;
@@ -63,6 +66,7 @@ export function discoverSources(projectRoot: string, options: AnalysisOptions, c
     const missingBefore = discovery.missingPaths.length;
     const skippedBefore = discovery.skipped.size;
     discoverSourceInput(projectRoot, input, options, config, discovery);
+    // Missing inputs already get a diagnostic. Keep the zero-file note for inputs that existed but supplied no files.
     if (discovery.missingPaths.length === missingBefore && discovery.files.length === filesBefore) {
       notes.push(zeroFileInputNote(input, discovery.skipped.size - skippedBefore));
     }
@@ -186,7 +190,7 @@ function walk(
 }
 
 /** Extensions parsed as code. Widening this reaches every rule that inspects script syntax. */
-export const SCRIPT_FILE_EXTENSIONS: readonly string[] = ["ts", "tsx", "js", "jsx", "mjs", "cjs"];
+export const SCRIPT_FILE_EXTENSIONS: readonly string[] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
 /** Extensions read as config or text assets, which only the text-oriented rules inspect. */
 export const TEXT_FILE_EXTENSIONS: readonly string[] = ["conf", "config", "env", "ini", "json", "toml", "xml", "yaml", "yml"];
@@ -234,7 +238,7 @@ const VCS_DIRECTORIES = [".git", ".hg", ".svn"] as const;
 const FALLBACK_DIRECTORIES = [".fleet", ".idea", ".vscode", "build", "coverage", "node_modules"] as const;
 
 // Third-party copy directories plus `dist`, skipped at any depth under ASCII case folding even when a `.gitignore` governs the directory.
-// `build` and `coverage` stay fallback-only (FAMILY-CONTRACT.md section 7, amended by precision-floor M04).
+// `build` and `coverage` stay fallback-only (FAMILY-CONTRACT.md section 7).
 const THIRD_PARTY_DIRECTORIES: readonly string[] = ["bower_components", "dist", "third-party", "third_party", "vendor", "vendors"];
 
 /** Pattern recorded for a minified file such as `jquery.min.js`, which section 7 skips as generated. */
@@ -305,7 +309,8 @@ function classifyIgnore(input: IgnoreClassificationInput): IgnoreMatch | undefin
   if (configPattern !== undefined) {
     return { source: "config", pattern: configPattern };
   }
-  // Match the absolute path, not the report path: `analyse ../repo/.git/config.ts` roots the run inside `.git`, which drops the component from `display`.
+  // Match the absolute path, not the report path.
+  // `analyse ../repo/.git/config.ts` roots the run inside `.git`, which drops the component from `display`.
   const vcsComponent = matchedDirectoryComponent(absolute.replaceAll("\\", "/"), VCS_DIRECTORIES);
   if (vcsComponent !== undefined) {
     return { source: "default", pattern: `${vcsComponent}/` };
@@ -627,9 +632,9 @@ function gitIgnoreRuleMatches(rule: GitIgnoreRule, display: string, isDirectory:
  */
 function gitIgnoreFileRuleMatches(rule: GitIgnoreRule, relativePath: string, isDirectory: boolean): boolean {
   if (isPathScopedGitIgnoreRule(rule)) {
-    return gitIgnorePathCandidates(relativePath, isDirectory, true).some((candidate) => gitIgnoreGlobMatches(rule.pattern, candidate));
+    return gitIgnorePathCandidates(relativePath, isDirectory, true).some((candidate) => gitIgnoreGlobMatches(rule, candidate));
   }
-  return relativePath.split("/").some((segment) => gitIgnoreGlobMatches(rule.pattern, segment));
+  return relativePath.split("/").some((segment) => gitIgnoreGlobMatches(rule, segment));
 }
 
 /**
@@ -643,11 +648,11 @@ function gitIgnoreFileRuleMatches(rule: GitIgnoreRule, relativePath: string, isD
  */
 function gitIgnoreDirectoryRuleMatches(rule: GitIgnoreRule, relativePath: string, isDirectory: boolean): boolean {
   if (isPathScopedGitIgnoreRule(rule)) {
-    return gitIgnorePathCandidates(relativePath, isDirectory, false).some((candidate) => gitIgnoreGlobMatches(rule.pattern, candidate));
+    return gitIgnorePathCandidates(relativePath, isDirectory, false).some((candidate) => gitIgnoreGlobMatches(rule, candidate));
   }
   const segments = relativePath.split("/");
   const directorySegments = isDirectory ? segments : segments.slice(0, -1);
-  return directorySegments.some((segment) => gitIgnoreGlobMatches(rule.pattern, segment));
+  return directorySegments.some((segment) => gitIgnoreGlobMatches(rule, segment));
 }
 
 /**
@@ -683,12 +688,26 @@ function gitIgnorePathCandidates(relativePath: string, isDirectory: boolean, sho
 /**
  * Reports whether candidatePath matches the complete gitignore pattern.
  *
- * @param pattern - normalized gitignore glob pattern
+ * @param rule - parsed .gitignore rule, which keeps its compiled pattern after the first test
  * @param candidatePath - path prefix or segment tested against the compiled pattern
  * @returns true when the entire candidatePath matches the pattern
  */
-function gitIgnoreGlobMatches(pattern: string, candidatePath: string): boolean {
-  return gitIgnoreGlobRegex(pattern).test(candidatePath);
+function gitIgnoreGlobMatches(rule: GitIgnoreRule, candidatePath: string): boolean {
+  rule.regex ??= gitIgnoreGlobRegex(rule.pattern);
+  return rule.regex.test(candidatePath);
+}
+
+// Test-visible compile counter backing the one-compilation-per-rule assertion; never drives behavior.
+let gitIgnorePatternCompiles = 0;
+
+/**
+ * Reads how many `.gitignore` patterns discovery has compiled in this process; tests subtract before/after
+ * snapshots to assert one compilation per parsed rule, however many paths the walk tests.
+ *
+ * @returns Total number of patterns compiled by `gitIgnoreGlobRegex` in this process.
+ */
+export function gitIgnorePatternCompileCount(): number {
+  return gitIgnorePatternCompiles;
 }
 
 /**
@@ -699,6 +718,7 @@ function gitIgnoreGlobMatches(pattern: string, candidatePath: string): boolean {
  * @returns anchored regular expression matching complete candidate strings
  */
 function gitIgnoreGlobRegex(pattern: string): RegExp {
+  gitIgnorePatternCompiles += 1;
   let source = "^";
   for (let index = 0; index < pattern.length; index += 1) {
     const fragment = gitIgnoreGlobFragment(pattern, index);
@@ -892,11 +912,30 @@ function pathMatches(pattern: string, path: string): boolean {
     return path === prefix || path.startsWith(`${prefix}/`);
   }
   if (pattern.includes("*")) {
-    const regex = new RegExp(`^${escapeRegex(pattern).replaceAll("\\*\\*", ".*").replaceAll("\\*", "[^/]*")}$`);
-    return regex.test(path);
+    return configIgnoreGlobRegex(pattern).test(path);
   }
   const prefix = pattern.replace(/\/$/, "");
   return path === prefix || path.startsWith(`${prefix}/`);
+}
+
+// Config ignore globs are tested against every discovered path, so each distinct pattern is compiled once per process.
+const configIgnoreGlobRegexes = new Map<string, RegExp>();
+
+/**
+ * Compiles a config ignore glob on first use and returns the same expression for every later path.
+ * Two stars cross path segments and one star stays within a segment.
+ *
+ * @param pattern - user config ignore pattern from config.ignoredPaths that contains a star
+ * @returns anchored regular expression matching complete display paths
+ */
+function configIgnoreGlobRegex(pattern: string): RegExp {
+  const cached = configIgnoreGlobRegexes.get(pattern);
+  if (cached) {
+    return cached;
+  }
+  const regex = new RegExp(`^${escapeRegex(pattern).replaceAll("\\*\\*", ".*").replaceAll("\\*", "[^/]*")}$`);
+  configIgnoreGlobRegexes.set(pattern, regex);
+  return regex;
 }
 
 /**

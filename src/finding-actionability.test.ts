@@ -1,13 +1,81 @@
-// Regression suite for the 2026-08 goat-flow false-positive report: prose about task markers
-// must stay quiet, stated remediations must clear their findings, and graded severities must
-// follow the evidence each rule already computes.
+// Regression suite for actionable findings, first built from the goat-flow false-positive report.
+//
+// - Prose about task markers stays quiet, and a stated remediation clears its finding.
+// - Graded severities follow the evidence each rule already computes.
+// - Documentation rules handle default and abstract class exports, directive prologues, callback throws and short suppression rationales.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { makeFinding } from "./findings.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { scoreReport } from "./scoring.ts";
-import { analyseFixture } from "./test-fixtures.ts";
+import { analyseFixture, analyseProject } from "./test-fixtures.ts";
 import type { Finding } from "./types.ts";
+
+test("public documentation includes direct named default and abstract class exports", () => {
+  const report = analyseProject({
+    "shape.ts": "export abstract class Shape {}\n",
+    "anonymous.ts": "interface Local {}\nexport default class implements Local {}\n",
+    "circle.ts": "export default class Circle {}\n",
+    "documented.ts": "// Purpose of the exported fixture.\n\n/** Defines the shared base shape. */\nexport default abstract class Documented {}\n",
+  });
+  const symbols = report.findings
+    .filter((finding) => finding.ruleId === "docs.missing-public-doc")
+    .map((finding) => finding.symbol).sort();
+
+  assert.deepEqual(symbols, ["Circle", "Shape"]);
+});
+
+test("the file overview can follow a directive prologue without moving past ordinary code", () => {
+  const report = analyseProject({
+    "client.ts": "#!/usr/bin/env node\n\"use strict\";\n'use client'\n/**\n * Renders the client view without server dependencies.\n */\n\nexport const view = 1;\n",
+    "missing.ts": "\"use client\";\nexport const view = 1;\n",
+    "late.ts": "const ordinary = 1;\n\"use client\";\n/** A later comment is not a file overview. */\nexport { ordinary };\n",
+  });
+  const paths = report.findings
+    .filter((finding) => finding.ruleId === "docs.missing-file-overview")
+    .map((finding) => finding.filePath).sort();
+
+  assert.deepEqual(paths, ["late.ts", "missing.ts"]);
+});
+
+// Contract: a direct throw must still ask for @throws; a throw inside a callback does not count against the function that registers it.
+test("a throw belongs to its nearest callable", () => {
+  const report = analyseFixture([
+    "// File overview for the callback and direct-call cases.",
+    "/** Registers a handler for later invocation. */",
+    "export function install(register: (handler: () => void) => void): void {",
+    "  register(() => { throw new Error('callback failed'); });",
+    "}",
+    "",
+    "/** Rejects a value that the caller supplied. */",
+    "export function validate(value: number): void {",
+    "  if (value < 0) { throw new Error('negative value'); }",
+    "}",
+  ].join("\n"));
+  const symbols = report.findings
+    .filter((finding) => finding.ruleId === "docs.missing-error-behavior-doc")
+    .map((finding) => finding.symbol);
+
+  assert.deepEqual(symbols, ["validate"]);
+});
+
+// Contract: a suppression rationale must have at least three words after a standalone `--` separator.
+// `upstream types lag` passes; a two-word rationale and a directive with no separator both report.
+test("plain suppression rationale needs three words after the separator", () => {
+  const report = analyseFixture([
+    "// eslint-disable-next-line @typescript-eslint/no-explicit-any -- upstream types lag",
+    "const accepted = input as any;",
+    "// eslint-disable-next-line @typescript-eslint/no-explicit-any -- two words",
+    "const short = input as any;",
+    "// eslint-disable-next-line alpha-beta, gamma-delta",
+    "const unexplained = input as any;",
+  ].join("\n"));
+  const lines = report.findings
+    .filter((finding) => finding.ruleId === "docs.suppression-without-rationale")
+    .map((finding) => finding.line);
+
+  assert.deepEqual(lines, [3, 5]);
+});
 
 // Scans source as fileName and returns only findings for ruleId, or an empty array when none match.
 // Missing or empty fileName selects bad.ts; scanning creates and removes a temporary project and restores the working directory.
@@ -39,10 +107,9 @@ test("composite counts clean pillars as perfect instead of dropping them", () =>
     scoredFinding("docs.missing-file-overview", "documentation", "advisory", 1),
     scoredFinding("security.process-exec", "security", "warning", 2),
   ], 10);
-  // Both findings are medium confidence, which now weighs 0.75x: gruff-ts had no confidence
-  // dimension before M06, so a low-confidence heuristic used to weigh exactly as much as a certain
-  // defect. Over ten evaluated files documentation weighs 0.75 (density 0.075, score 78.57) and
-  // security 3.00 (density 0.30, score 62.50).
+  // Both findings are medium confidence, which weighs 0.75x, so a heuristic finding counts for less than a certain defect.
+  //
+  // Over ten evaluated files documentation weighs 0.75 (density 0.075, score 78.57) and security 3.00 (density 0.30, score 62.50).
   const documentationScore = 78.57;
   const securityScore = 62.5;
   const expectedComposite = (documentationScore + securityScore + 100 * (pillarUniverseCount - 2)) / pillarUniverseCount;
@@ -281,10 +348,12 @@ test("missing-side-effect-doc treats JSDoc and // runs identically", () => {
   assert.deepEqual(enabledRuleFindings(documentedComment.lineRun, "docs.missing-side-effect-doc"), []);
 });
 
-// M22 brief shape (`parseUnderline`, 13 of 13 on the reporting repository): a regular expression's `.exec` is a
-// member call, not process execution. A bare `exec(cmd)`, a child-process module call and `execFileSync(cmd)` still
-// report, and a locally declared function named `spawn` stays a residual this receiver guard cannot see. The receiver
-// contract: a bare call or a call on a child-process module counts as execution, and any other member call does not.
+// Reported shape (`parseUnderline`, 13 of 13 on the reporting repository).
+// A regular expression's `.exec` is a member call, not process execution.
+//
+// A bare `exec(cmd)`, a child-process module call and `execFileSync(cmd)` still report.
+// A locally declared function named `spawn` stays a residual this receiver guard cannot see.
+// Receiver contract: a bare call or a call on a child-process module counts as execution, and any other member call does not.
 test("missing-side-effect-doc does not read a regular expression's exec as process execution", () => {
   const pure = [
     "/** Overview: repro for docs.missing-side-effect-doc on pure functions. */",
@@ -424,7 +493,7 @@ test("fixture-purpose-missing still fires on undocumented and trivially commente
   assert.equal(trivialFindings.length, 1);
 });
 
-// Fixture for the missing-doc message built from the signature (M13-T29, operator decision D3).
+// Fixture for the missing-doc message built from the signature.
 const SIGNATURE_MESSAGE_SOURCE = `export function joinChecked(left: string, right: string): string {
   if (left === "") {
     throw new Error("empty");

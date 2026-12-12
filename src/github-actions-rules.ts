@@ -3,7 +3,7 @@
 // Path-gated to `.github/workflows/*.yml` and `.yaml` so regular YAML config files never emit CI findings.
 // Checks unpinned third-party actions, remote-shell pipes, unsafe `pull_request_target` checkouts, and secret exposure on PR triggers.
 import type { SourceFile } from "./discovery.ts";
-import { unreachableWorkflowSecretLines } from "./github-actions-event-guards.ts";
+import { guardOwnership, guardRejectsEvents, unreachableWorkflowSecretLines, type GuardNode } from "./github-actions-event-guards.ts";
 import { makeFinding } from "./findings.ts";
 import type { Finding } from "./types.ts";
 
@@ -60,6 +60,10 @@ const WRITE_PERMISSION_SCOPES = new Set([
   "security-events",
   "statuses",
 ]);
+
+// A checkout `ref` or `repository` naming the pull request's own head or merge commit rather than the base branch.
+const PULL_REQUEST_CODE_REF = /github\.event\.pull_request\.head\.|github\.event\.pull_request\.merge_commit_sha|github\.head_ref|refs\/pull\//;
+const PULL_REQUEST_TARGET_EVENTS = ["pull_request_target"] as const;
 
 /**
  * Checks YAML workflow source when `file` has a GitHub workflow display path, keeping example YAML outside workflows exempt.
@@ -128,57 +132,202 @@ function leadingSpaceCount(line: string): number {
 }
 
 /**
- * Checks workflow lines for a `pull_request_target` event paired with a trusted-context risk signal anywhere in the workflow.
- * Uses `file` and the first matching event line to emit a stable finding anchor.
+ * Reports when a pull_request_target job checks out pull request code before a command or local action.
+ * This can run that code in the base repository's trust context. Anchor the finding to the trigger so job edits keep its identity stable.
  *
  * @param file - Workflow source file descriptor used for the finding path.
- * @param lines - Normalized workflow lines to scan for the event and risk signals.
- * @param findings - Findings array that receives the warning when both conditions match.
- * @returns Nothing. Appends a `pull_request_target` warning to `findings` when both exist.
+ * @param lines - Normalized workflow lines to read the trigger and jobs from.
+ * @param findings - Findings array that receives the warning when a job runs the pull request's code.
+ * @returns Nothing. Appends at most one `pull_request_target` warning to `findings`.
  */
 function analysePullRequestTarget(file: SourceFile, lines: readonly WorkflowLine[], findings: Finding[]): void {
-  const eventLine = lines.find((line) => hasPullRequestTargetEvent(line));
-  if (!eventLine || !hasPullRequestTargetRiskContext(lines)) {
+  const eventLine = pullRequestTargetTriggerLine(lines);
+  if (!eventLine) {
+    return;
+  }
+  const jobLines = pullRequestCodeJobLines(lines);
+  if (!jobLines) {
     return;
   }
   findings.push(
     workflowFinding(file, {
       ruleId: "security.github-actions-pull-request-target",
-      message: "`pull_request_target` is paired with workflow behavior that can execute or expose trusted context.",
+      message: "A `pull_request_target` job checks out the pull request's code and then runs it with trusted context.",
       line: eventLine.lineNumber,
       symbol: "pull_request_target",
       remediation: "Use `pull_request` for untrusted code, or isolate checkout, secrets, and write permissions behind explicit trust checks.",
-      metadata: { event: "pull_request_target", riskContext: pullRequestTargetRiskContext(lines) },
+      metadata: { event: "pull_request_target", riskContext: pullRequestTargetRiskContext(jobLines) },
     }),
   );
 }
 
 /**
- * Checks whether a nonblank, noncomment workflow line contains the whole `pull_request_target` token using the line's text alone.
+ * Finds the line of the top-level `on:` declaration that adds `pull_request_target`, so an `if:` guard naming the event never counts.
+ * Reuses the trigger parser of the secrets rule one line at a time.
  *
- * @param line - Normalized workflow line to inspect.
- * @returns `true` when `line` is not blank or a comment and matches the `pull_request_target` word token.
+ * @param lines - Normalized workflow lines to scan in order.
+ * @returns The first line after which the declared events include `pull_request_target`, or `undefined` when the workflow never declares it.
  */
-function hasPullRequestTargetEvent(line: WorkflowLine): boolean {
-  return !isCommentOrBlank(line) && /\bpull_request_target\b/.test(line.trimmed);
+function pullRequestTargetTriggerLine(lines: readonly WorkflowLine[]): WorkflowLine | undefined {
+  const events = new Set<string>();
+  const state: OnBlockState = { inOnBlock: false, eventIndent: undefined, flowDepth: 0 };
+  for (const line of lines) {
+    if (isCommentOrBlank(line)) {
+      continue;
+    }
+    consumeWorkflowEventLine(line, events, state);
+    if (events.has("pull_request_target")) {
+      return line;
+    }
+  }
+  return undefined;
 }
 
 /**
- * Checks whether workflow lines contain any recognized risk signal so an event-only workflow produces no `pull_request_target` warning.
+ * Finds the first job that checks out the pull request's own code and then runs a command or local action, skipping jobs whose
+ * `if:` rules out `pull_request_target`. When the YAML is too ambiguous to tell which job owns a line, the whole workflow decides.
  *
- * @param lines - Normalized workflow lines to scan for risk indicators.
- * @returns `true` when at least one risk context label is detected in `lines`.
+ * @param lines - Normalized workflow lines whose raw text is read into the job ownership tree.
+ * @returns The reporting job's lines plus any top-level `permissions` lines, every line for the whole-text fallback,
+ *   or `undefined` when no job runs the pull request's code.
  */
-function hasPullRequestTargetRiskContext(lines: readonly WorkflowLine[]): boolean {
-  return pullRequestTargetRiskContext(lines).length > 0;
+function pullRequestCodeJobLines(lines: readonly WorkflowLine[]): WorkflowLine[] | undefined {
+  const root = guardOwnership(lines.map((line) => line.raw).join("\n"));
+  if (!root) {
+    // Unsupported YAML shapes can hide job boundaries. The text fallback keeps a warning when the relevant signals still appear.
+    return workflowTextRunsPullRequestCode(lines) ? [...lines] : undefined;
+  }
+  const jobs = guardChild(root, "jobs");
+  if (!jobs) {
+    return undefined;
+  }
+  // Jobs written inline as a flow mapping have no job nodes to read, so the whole workflow decides.
+  if (jobs.result !== "") {
+    return workflowTextRunsPullRequestCode(lines) ? [...lines] : undefined;
+  }
+  const permissions = guardChild(root, "permissions");
+  const job = jobs.children.find((candidate) => !candidate.isItem
+    && !guardRejectsEvents(candidate, PULL_REQUEST_TARGET_EVENTS) && jobRunsPullRequestCode(candidate, lines));
+  if (!job) {
+    return undefined;
+  }
+  return lines.filter((line) => nodeHoldsLine(job, line) || (permissions !== undefined && nodeHoldsLine(permissions, line)));
 }
 
 /**
- * Scans workflow lines for checkout steps, `run` steps, secret references, and broad write permissions.
+ * Checks whether a reachable command or local action follows a pull request checkout in the same job.
+ * A preceding command does not establish that it ran from this checkout. Inline YAML falls back to text without proving step order.
+ *
+ * @param job - Job ownership node whose `steps` sequence is read in order.
+ * @param lines - Normalized workflow lines used for inline job, step or checkout configuration.
+ * @returns True for a qualifying step sequence or matching text in the inline fallback.
+ */
+function jobRunsPullRequestCode(job: GuardNode, lines: readonly WorkflowLine[]): boolean {
+  const steps = guardChild(job, "steps");
+  // A job written inline as a flow mapping, or steps written inline as a flow sequence, has no step nodes to read,
+  // so the job's own text decides.
+  if (job.result !== "" || (steps !== undefined && steps.result !== "")) {
+    return workflowTextRunsPullRequestCode(lines.filter((line) => nodeHoldsLine(job, line)));
+  }
+  if (!steps) {
+    return false;
+  }
+  let hasCheckedOut = false;
+  for (const step of steps.children) {
+    if (!step.isItem || guardRejectsEvents(step, PULL_REQUEST_TARGET_EVENTS)) {
+      continue;
+    }
+    if (hasCheckedOut && stepExecutes(step)) {
+      return true;
+    }
+    hasCheckedOut ||= stepChecksOutPullRequestCode(step, lines);
+  }
+  return false;
+}
+
+/**
+ * Checks whether `step` uses `actions/checkout` with a `ref` or `repository` input naming the pull request's code.
+ * Only the `with:` inputs are read, so a step name or `if:` mentioning `github.head_ref` never marks a base-branch checkout.
+ *
+ * @param step - Step sequence-item node to inspect.
+ * @param lines - Normalized workflow lines, searched across the span of a `with:` flow mapping.
+ * @returns `true` for a checkout of the pull request's head or merge ref.
+ */
+function stepChecksOutPullRequestCode(step: GuardNode, lines: readonly WorkflowLine[]): boolean {
+  const uses = guardChild(step, "uses");
+  const inputs = guardChild(step, "with");
+  if (!uses || !unquoted(uses.result).startsWith("actions/checkout") || !inputs) {
+    return false;
+  }
+  if (inputs.result !== "") {
+    return lines.some((line) => nodeHoldsLine(inputs, line) && PULL_REQUEST_CODE_REF.test(line.text));
+  }
+  return ["ref", "repository"].some((key) => PULL_REQUEST_CODE_REF.test(guardChild(inputs, key)?.result ?? ""));
+}
+
+/**
+ * Checks whether `step` runs a shell command or a local action from the checked-out tree, such as `uses: ./.github/actions/build`.
+ *
+ * @param step - Step sequence-item node to inspect.
+ * @returns `true` for a `run` step or a `uses:` path starting with `./`.
+ */
+function stepExecutes(step: GuardNode): boolean {
+  const uses = guardChild(step, "uses");
+  return guardChild(step, "run") !== undefined || (uses !== undefined && unquoted(uses.result).startsWith("./"));
+}
+
+/**
+ * Whole-text fallback for a workflow whose job ownership cannot be read: a checkout, a pull-request ref and an execution step
+ * each appear somewhere, without proof that one job holds all three.
+ *
+ * @param lines - Normalized workflow lines with inline comments stripped.
+ * @returns `true` when all three signals appear in the workflow text.
+ */
+function workflowTextRunsPullRequestCode(lines: readonly WorkflowLine[]): boolean {
+  const code = lines.filter((line) => !isCommentOrBlank(line)).map((line) => line.text);
+  return code.some((text) => text.includes("actions/checkout"))
+    && code.some((text) => PULL_REQUEST_CODE_REF.test(text))
+    && code.some((text) => /(?:^\s*(?:-\s*)?|[{,]\s*)(?:run:|uses:\s*["']?\.\/)/.test(text));
+}
+
+/**
+ * Finds the direct mapping child of `node` with the given key.
+ *
+ * @param node - Ownership node whose children are searched.
+ * @param key - YAML key to find.
+ * @returns The child mapping node, or `undefined` when `node` has no such key.
+ */
+function guardChild(node: GuardNode, key: string): GuardNode | undefined {
+  return node.children.find((child) => !child.isItem && child.key === key);
+}
+
+/**
+ * Checks whether a workflow line falls inside an ownership node's inclusive source range.
+ *
+ * @param node - Ownership node supplying the 1-based start and end lines.
+ * @param line - Normalized workflow line to test.
+ * @returns `true` when `line` lies within `node`'s range.
+ */
+function nodeHoldsLine(node: GuardNode, line: WorkflowLine): boolean {
+  return line.lineNumber >= node.start && line.lineNumber <= node.end;
+}
+
+/**
+ * Strips one pair of surrounding single or double quotes from a YAML scalar.
+ *
+ * @param scalar - Scalar text after its key.
+ * @returns `scalar` without its surrounding quotes.
+ */
+function unquoted(scalar: string): string {
+  return scalar.replace(/^(["'])(.*)\1$/, "$2");
+}
+
+/**
+ * Scans the reporting job's lines for checkout steps, `run` steps, local actions, secret references and broad write permissions.
  * Produces unique risk labels in stable sorted order for finding metadata.
  *
- * @param lines - Normalized workflow lines to inspect.
- * @returns Sorted unique risk context labels; an empty array means no risk signal was recognized.
+ * @param lines - Normalized workflow lines of the reporting job and the workflow's top-level permissions.
+ * @returns Sorted unique risk context labels.
  */
 function pullRequestTargetRiskContext(lines: readonly WorkflowLine[]): string[] {
   const contexts = new Set<string>();
@@ -191,6 +340,9 @@ function pullRequestTargetRiskContext(lines: readonly WorkflowLine[]): string[] 
     }
     if (/^(?:-\s*)?run:\s*/i.test(line.trimmed)) {
       contexts.add("run");
+    }
+    if (/^(?:-\s*)?uses:\s*["']?\.\//.test(line.trimmed)) {
+      contexts.add("local-action");
     }
     if (/\bsecrets\./.test(line.trimmed)) {
       contexts.add("secrets");

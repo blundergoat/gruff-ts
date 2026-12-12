@@ -144,11 +144,13 @@ test("an invalid config rule value exits 2 with a concise error and no stack tra
 });
 
 /*
- * Fixture purpose: a refusal after argument parsing still owes a machine caller an envelope, so a JSON consumer
- * reads the failure from `diagnostics` instead of scraping stderr for it. A human-readable format keeps stdout
- * empty, because the whole reason is already on stderr.
- * Stable contract: only a configuration that failed to load publishes; a refusal the caller asked for by combining
- * flags publishes nothing, whatever format it asked for.
+ * Fixture purpose: a refusal after argument parsing still owes a machine caller an envelope.
+ *
+ * A JSON consumer reads the failure from `diagnostics` instead of scraping stderr for it.
+ * A human-readable format keeps stdout empty, because the whole reason is already on stderr.
+ *
+ * Stable contract: only a configuration that failed to load publishes.
+ * A refusal the caller asked for by combining flags publishes nothing, whatever format it asked for.
  */
 test("a config error publishes the v3 envelope under --format json and leaves text stdout empty", () => {
   const projectRoot = mkdtempSync(join(tmpdir(), "gruff-ts-config-envelope-"));
@@ -175,6 +177,40 @@ test("a config error publishes the v3 envelope under --format json and leaves te
     const flagConflict = spawnSync("bash", [binary, "analyse", ".", "--format", "json", "--fail-on-new", "--no-config", "--no-baseline"], spawnOptions);
     assert.equal(flagConflict.status, 2);
     assert.equal(flagConflict.stdout, "");
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+/*
+ * Fixture purpose: a user upgrading a JSON config needs the command that produces another JSON file.
+ *
+ * Stable contract: analysis diagnostics and hook remediation carry the action on stdout while config refusal still exits 2.
+ * Side effects: writes a disposable project, invokes both CLI commands and removes the fixture.
+ */
+test("legacy JSON config refusals give migration advice to analysis and hook consumers", () => {
+  const projectRoot = mkdtempSync(join(tmpdir(), "gruff-ts-legacy-config-"));
+  try {
+    const configName = "legacy settings.json";
+    writeFileSync(join(projectRoot, "ok.ts"), "// File overview: migration fixture.\nexport const fine = 1;\n");
+    writeFileSync(join(projectRoot, configName), JSON.stringify({
+      schemaVersion: "gruff-ts.config.v0.1",
+      minimumSeverity: { analyse: "warning" },
+    }));
+    const binary = join(REPO_ROOT, "bin/gruff-ts");
+    const options = { cwd: projectRoot, encoding: "utf8" } as const;
+    const args = ["ok.ts", "--config", configName, "--format", "json"];
+    const example = /gruff-ts migrate-config --config '\.gruff\.json' --output 'gruff-ts\.migrated\.json'/;
+    const analysis = spawnSync("bash", [binary, "analyse", ...args], options);
+    assert.equal(analysis.status, 2);
+    const analysisReport = JSON.parse(analysis.stdout);
+    assert.equal(analysisReport.diagnostics[0].type, "config-error");
+    assert.match(analysisReport.diagnostics[0].message, example);
+
+    const hook = spawnSync("bash", [binary, "hook", ...args], options);
+    assert.equal(hook.status, 2);
+    const hookReport = JSON.parse(hook.stdout);
+    assert.match(hookReport.config.error.remediation, example);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
   }
@@ -400,5 +436,30 @@ test("JSON and SARIF error diagnostics keep host absolute paths out of messages"
     assert.equal(baselinePayload.diagnostics[0]?.message.includes(projectRoot), false);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+// `--profile` names a file the way the user typed it. From a subdirectory, the config read that sets the exit gate
+// resolved `./strict.json` against the project root above, found no file there and failed the run with exit 2.
+// Spawns the built binary twice inside a fresh temporary directory, which is removed again whether an assertion threw
+// or not.
+test("a relative profile file is read from the launch directory", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-profile-launch-"));
+  try {
+    mkdirSync(join(root, "project", "src"), { recursive: true });
+    writeFileSync(join(root, "project", "package.json"), '{"name":"profile-sample","private":true}');
+    writeFileSync(join(root, "project", "src", "probe.ts"), "export function probe(rx: number): number {\n  return rx + rx;\n}\n");
+    writeFileSync(join(root, "project", "src", "strict.json"), '{"extends":"gruff.minimal"}');
+    const bin = join(REPO_ROOT, "bin/gruff-ts");
+    const flags = ["--no-config", "--no-baseline", "--fail-on", "none", "--format", "json"];
+
+    const nested = spawnSync("bash", [bin, "analyse", ".", "--profile", "./strict.json", ...flags], { cwd: join(root, "project", "src"), encoding: "utf8" });
+    const inside = spawnSync("bash", [bin, "analyse", "src", "--profile", "src/strict.json", ...flags], { cwd: join(root, "project"), encoding: "utf8" });
+
+    assert.equal(nested.status, 0, nested.stderr);
+    assert.equal(inside.status, 0, inside.stderr);
+    assert.deepEqual(JSON.parse(nested.stdout).findings, JSON.parse(inside.stdout).findings);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,4 +1,7 @@
-// Focused M06 regression coverage for rule-gradient refinements that span multiple rule modules.
+// Check how overlapping findings appear in a TypeScript report.
+//
+// The fixtures cover shared source locations and the effect of a documented trust boundary on cast severity.
+// Report assertions check which findings a developer sees when several rules apply to the same declaration.
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -60,7 +63,7 @@ const COMPLEXITY_CLUSTER_REPORT: AnalysisReport = {
   },
 };
 
-test("M06 modernisation.double-cast marks rationale-backed trust boundaries", () => {
+test("modernisation.double-cast marks rationale-backed trust boundaries", () => {
   const report = analyseFixture(`interface ParsedConfig {
   ok: boolean;
 }
@@ -81,7 +84,62 @@ function parseConfig(input: unknown): ParsedConfig {
   );
 });
 
-test("M06 text reports correlated complexity while v3 preserves its score values", () => {
+test("double casts follow the same assertion chain across spellings", () => {
+  const report = analyseFixture(`const parenthesized = (input as unknown) as Result;
+const angled = <Result><any>input;
+const mixed = (<unknown>input) as Result;
+const multiline = input as unknown as
+  Result; // trust boundary: external input validated
+const separate = [(input as any) as A, (other as any) as B];
+const single = input as Result;
+const constOnly = ([1] as const) as Values;
+const expression = (input as unknown).value as Result;
+const shared = [input as unknown as A, (input as unknown) as B];
+`);
+  const rows = report.findings.filter((entry) => entry.ruleId === "modernisation.double-cast");
+  assert.deepEqual(report.diagnostics, []);
+  assert.deepEqual(rows.map((row) => [row.line, row.endLine ?? row.line, row.metadata.sourceType, row.severity]), [
+    [1, 1, "unknown", "warning"], [2, 2, "any", "warning"], [3, 3, "unknown", "warning"],
+    [4, 5, "unknown", "advisory"], [6, 6, "any", "warning"], [6, 6, "any", "warning"],
+    [10, 10, "unknown", "warning"], [10, 10, "unknown", "warning"],
+  ]);
+  assert.notEqual(rows[4]?.column, rows[5]?.column);
+  assert.equal(rows[6]?.column, undefined);
+  assert.ok(rows[7]?.column);
+  const tsx = analyseFixture("const view = <View data={(input as unknown) as Props} />;", { fileName: "view.tsx" });
+  assert.deepEqual(tsx.diagnostics, []);
+  assert.equal(tsx.findings.filter((entry) => entry.ruleId === "modernisation.double-cast").length, 1);
+  for (const [cast, intermediate] of [["input as (unknown) as Result", "unknown"], ["input as ((any)) as Result", "any"], ["<Result><(unknown)>input", "unknown"]]) {
+    const parsed = analyseFixture(`const output = ${cast};`);
+    assert.deepEqual(parsed.diagnostics, []);
+    assert.deepEqual(parsed.findings.filter(row => row.ruleId === "modernisation.double-cast").map(row => row.metadata.sourceType), [intermediate]);
+  }
+  const broken = analyseFixture("const old = input as unknown as Result;\nconst added = (input as unknown) as Result;\nconst =");
+  assert.equal(broken.diagnostics.length, 1);
+  assert.deepEqual(broken.findings.filter((entry) => entry.ruleId === "modernisation.double-cast").map((entry) => entry.line), [1]);
+});
+
+test("overlapping mixed casts retain both spans and legacy casts credit the final rationale", () => {
+  const report = analyseFixture("const value = (<unknown>(x as any)) as\n Result;\nconst other = x as unknown as Box<\n Result>; // trust boundary: validated\n");
+  const casts = report.findings.filter(row => row.ruleId === "modernisation.double-cast");
+  assert.deepEqual(casts.map(row => [row.endLine, row.severity]).sort(), [[1, "warning"], [2, "warning"], [4, "advisory"]]);
+});
+
+test("non-LF separators keep each legacy double cast alongside new syntax findings", () => {
+  for (const separator of ["\r", "\u2028", "\u2029"]) {
+    const source = ["const first = 1;", "const old = input as unknown as Result;", "const added = (input as any) as Other;"].join(separator);
+    const report = analyseFixture(source);
+    assert.deepEqual(report.diagnostics, []);
+    const rows = report.findings.filter((entry) => entry.ruleId === "modernisation.double-cast");
+    assert.deepEqual(rows.map((row) => [row.line, row.column ?? null, row.metadata.sourceType]), [
+      [1, null, "unknown"], [3, 22, "any"],
+    ]);
+    const explained = analyseFixture(source + " // trust boundary: validated");
+    assert.equal(explained.findings.find((row) => row.ruleId === "modernisation.double-cast" && row.column)?.severity, "advisory");
+  }
+});
+
+test("text reports correlated complexity while v3 preserves its score values", () => {
   const text = renderReport(COMPLEXITY_CLUSTER_REPORT, "text");
   assert.match(text, /Correlated complexity clusters:/);
   assert.match(text, /bad\.ts#tangled: \d linked findings/);
@@ -96,7 +154,7 @@ test("M06 text reports correlated complexity while v3 preserves its score values
 // so the file is scored on a weight of 4.00 rather than 8.00 while every
 // finding stays listed (topOffenders count == CLUSTER_FINDINGS.length). The retired design.god-function (ADR-011)
 // composite is gone, so P5 now rests on this score-clustering invariant alone, not a named rule.
-test("M06 score contract clusters correlated complexity penalties by symbol", () => {
+test("score contract clusters correlated complexity penalties by symbol", () => {
   const score = scoreReport(CLUSTER_FINDINGS, 10);
 
   assert.equal(score.topOffenders[0]?.findings, CLUSTER_FINDINGS.length);
@@ -116,7 +174,7 @@ test("M06 score contract clusters correlated complexity penalties by symbol", ()
   );
 });
 
-test("M06 score contract keeps different-symbol complexity penalties separate", () => {
+test("score contract keeps different-symbol complexity penalties separate", () => {
   const score = scoreReport([
     clusterFinding("complexity.cyclomatic", "complexity", "first"),
     clusterFinding("complexity.cyclomatic", "complexity", "second"),

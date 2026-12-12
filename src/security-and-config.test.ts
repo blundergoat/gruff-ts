@@ -274,6 +274,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: \${{ github.event.pull_request.head.sha }}
       - uses: vendor/deploy-action@v1
       - run: |-
           curl -fsSL https://example.test/install.sh
@@ -419,6 +421,63 @@ function cryptoChecks(data: string, key: string): void {
   );
 });
 
+test("weak-crypto stays quiet only on hashes named as checksums or content identifiers", () => {
+  const report = analyseFixture(`import * as crypto from "node:crypto";
+export function fileChecksum(contents: Buffer): string { return crypto.createHash("md5").update(contents).digest("hex"); }
+export function cacheKeyFor(url: string): string { const cacheKey = crypto.createHash("sha1").update(url).digest("hex"); return cacheKey; }
+export function etagOf(body: string): string { const digest = crypto.createHash("md5"); digest.update(body); return digest.digest("hex"); }
+export function hashPassword(password: string): string { return crypto.createHash("md5").update(password).digest("hex"); }
+export function signRequest(payload: string): string { const signature = crypto.createHash("sha1").update(payload).digest("hex"); return signature; }
+export function issue(userId: string): string { const hasher = crypto.createHash("md5"); hasher.update(userId); const sessionToken = hasher.digest("hex"); return sessionToken; }
+export function legacy(key: string, data: string): unknown { return [crypto.createHmac("md5", key).update(data), crypto.createCipher("aes192", data)]; }
+export const hash = (data: string): string => crypto.createHash("md5").update(data).digest("hex");
+`);
+  assert.deepEqual(
+    report.findings.filter((finding) => finding.ruleId === "security.weak-crypto").map((finding) => finding.line),
+    [5, 6, 7, 8, 9],
+  );
+});
+
+test("document.write and string timers report only the browser globals", () => {
+  // One file uses browser globals and same-named local parameters so the rule must distinguish their scopes.
+  const report = analyseFixture(`declare const userHtml: string;
+declare const popup: Window;
+export function sinks(clock: { setTimeout(code: string, ms: number): void }): void {
+  document.write(userHtml);
+  popup.document.write(userHtml);
+  document.write("<p>Loading</p>" + "<br>");
+  setTimeout("tick()", 10);
+  window.setInterval("refresh(" + userHtml + ")", 50);
+  clock.setTimeout("not the global timer", 10);
+  setTimeout(() => undefined, 10);
+}
+export function localSinks(document: Document, setTimeout: (code: string) => void): void {
+  document.write(userHtml);
+  setTimeout("local");
+}
+`);
+  const shadowed = analyseFixture(`declare const userHtml: string;
+const document = { write(text: string): string { return text; } };
+function execScript(scriptText: string): void { void scriptText; }
+export function local(): void {
+  document.write(userHtml);
+  execScript("window.date = new Date()");
+}
+`);
+  /**
+   * Lists the lines one rule reports in a fixture report.
+   *
+   * @param ruleId - Rule whose findings are read.
+   * @param fixture - Report to read.
+   * @returns The 1-based finding lines in the report's deterministic order; a finding without a line counts as line 0.
+   */
+  const lines = (ruleId: string, fixture: typeof report): number[] => fixture.findings.filter((finding) => finding.ruleId === ruleId).map((finding) => finding.line ?? 0);
+  assert.deepEqual(lines("security.document-write", report), [4, 5]);
+  assert.deepEqual(lines("security.string-timer", report), [7, 8]);
+  assert.deepEqual(lines("security.document-write", shadowed), []);
+  assert.deepEqual(lines("security.string-timer", shadowed), []);
+});
+
 test("sql-concatenation flags query execute and raw attack shapes", () => {
   // This fixture covers SQL sink variants, unknown runtime prefix interpolation, and safe parameterized counterparts.
   const report = analyseFixture(`function unsafe(db: any, client: any, knex: any, name: string, prefix: string, userPrefix: string, id: string): void {
@@ -491,11 +550,7 @@ function safe(req: any, res: any): void {
   void docs;
 }
 `;
-  // Open-redirect ships off by default (ADR-021) and path-traversal since precision-floor M02: a default run stays silent
-  // on open-redirect, and a project that enables them gets both.
-  const defaultReport = analyseFixture(source);
-  assert.equal(defaultReport.findings.some((finding) => finding.ruleId === "security.open-redirect-candidate"), false);
-  const report = analyseFixture(source, withDefaultOffRulesOn({ config: { rules: { "security.open-redirect-candidate": { enabled: true } } } }));
+  const report = analyseFixture(source);
   const ruleIds = new Set(report.findings.map((finding) => finding.ruleId));
   SOURCE_TO_SINK_RULE_IDS.forEach((ruleId) => {
     assert.equal(ruleIds.has(ruleId), true, `expected ${ruleId}`);
@@ -648,10 +703,10 @@ export class PaymentController {
   assert.equal(exitFor(report, "error"), 1);
 });
 
-// M22 hunt shape (axios `http2.smoke.test.cjs`): `rejectUnauthorized: false` as the expected value of a deep-equality
+// Axios regression (`http2.smoke.test.cjs`): `rejectUnauthorized: false` as the expected value of a deep-equality
 // assertion configures nothing. The same test file's real `http2Options` setting, a real agent, and the environment
 // switch all still report at error.
-test("M22 disabled-tls-verification skips expected values in deep-equality assertions only", () => {
+test("disabled-tls-verification skips expected values in deep-equality assertions only", () => {
   // A test file would skip every security rule, so the smoke source sits at a production path (http2-smoke.cjs).
   const report = analyseFixture([
     "const { expect } = require(\"chai\");",
@@ -737,7 +792,7 @@ export function readLabelled(): void {
 });
 
 test("security.inner-html skips fixed literals and security.javascript-url skips comparison operands", () => {
-  // Precision-floor M05: lines 2-6 assign fixed text, including a multi-line static template; line 9's `+=` adds markup;
+  // Lines 2-6 assign fixed text, including a multi-line static template; line 9's `+=` adds markup;
   // line 12 only compares.
   const report = analyseFixture(`function render(target: HTMLElement, message: string, href: string): boolean {
   target.innerHTML = 'Loading, please wait';
@@ -758,6 +813,89 @@ test("security.inner-html skips fixed literals and security.javascript-url skips
   const javascriptUrlLines = report.findings.filter((finding) => finding.ruleId === "security.javascript-url").map((finding) => finding.line);
   assert.deepEqual(innerHtmlLines, [7, 8, 9]);
   assert.deepEqual(javascriptUrlLines, [11]);
+});
+
+// Invariant: local evidence must account for the value. Reassignments, input and imported producers remain reportable.
+test("markup exemptions use local evidence and retain unknown HTML producers", () => {
+  const source = [
+    'import { SecurityContext } from "@angular/core";',
+    'import { DomSanitizer } from "@angular/platform-browser";',
+    'import { importedMarkup } from "./markup";',
+    'function clean(markup: string, sanitizer: DomSanitizer) {',
+    '  const safeMarkup = sanitizer.sanitize(SecurityContext.HTML, markup) ?? "";',
+    '  return safeMarkup;',
+    '}',
+    'function parse(markup: string) {',
+    '  const template = document.createElement("template");',
+    '  template.innerHTML = markup;',
+    '  return template;',
+    '}',
+    'function render(target: HTMLElement, heading: HTMLHeadingElement, input: string, sanitizer: DomSanitizer) {',
+    '  const fixedShell = "<span>Ready</span>";',
+    '  target.innerHTML = fixedShell;',
+    '  target.innerHTML = "+" + (input.length - 2);',
+    '  target.innerHTML = heading.innerHTML;',
+    '  target.innerHTML = clean(input, sanitizer);',
+    '  const rendered = document.createElement("div");',
+    '  rendered.textContent = input;',
+    '  target.innerHTML = rendered.innerHTML;',
+    '  target.innerHTML === input;',
+    '  target.innerHTML = input; // reports',
+    '  target.innerHTML = importedMarkup(false); // reports',
+    '  let updated = "initial";',
+    '  updated = input;',
+    '  target.innerHTML = updated; // reports',
+    '  let destructured = "initial";',
+    '  [destructured] = [input];',
+    '  target.innerHTML = destructured; // reports',
+    '}',
+  ].join("\n");
+  const report = analyseFixture(source);
+  const expected = source.split("\n").flatMap((line, index) => line.endsWith("// reports") ? [index + 1] : []);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.inner-html").map((finding) => finding.line), expected);
+});
+
+// Invariant: a local rewrite of the current script stays quiet. The popup still reports caller-supplied markup.
+test("document.write skips a fixed local script rewrite and still reports popup markup", () => {
+  const source = [
+    'const scriptPattern = /src="([^"]+)"/;',
+    'function cloneScript(markup: string) {',
+    '  return (scriptPattern.test(markup) && markup.replace(scriptPattern, function (_match, pathname) {',
+    '    return \'src="\' + pathname.replace("/old/", "/new/") + \'"\';',
+    '  }));',
+    '}',
+    'const cloned = document.currentScript && cloneScript(document.currentScript.outerHTML);',
+    'if (cloned) document.write(cloned);',
+    'function renderExport(content: string) {',
+    '  window.open("", "_blank")?.document.write(content); // reports',
+    '}',
+  ].join("\n");
+  const report = analyseFixture(source);
+  const expected = source.split("\n").flatMap((line, index) => line.endsWith("// reports") ? [index + 1] : []);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.document-write").map((finding) => finding.line), expected);
+});
+
+// Invariant: a fixed path keeps its destination, even when request text follows it. A second unsafe call still reports.
+test("open redirects distinguish fixed paths and deployment routes from caller-selected destinations", () => {
+  const source = [
+    'function redirectToProduct(req, res) {',
+    '  res.redirect("/products/" + req.params.id);',
+    '  res.redirect("/login?return=" +',
+    '    encodeURIComponent(req.query.next));',
+    '  res.redirect(process.env.BASE_PATH + "/profile");',
+    '  res.redirect(req.query.next); // reports',
+    '  const destination = req.query.next ?? "/";',
+    '  res.redirect(destination); // reports',
+    '  res.redirect("/" + req.query.next); // reports',
+    '  res.redirect("/products/" + req.params.id); res.redirect(req.query.next); // reports',
+    '}',
+    'function configuredByCaller(process, res) {',
+    '  res.redirect(process.env.BASE_PATH + "/profile"); // reports',
+    '}',
+  ].join("\n");
+  const report = analyseFixture(source);
+  const expected = source.split("\n").flatMap((line, index) => line.endsWith("// reports") ? [index + 1] : []);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.open-redirect-candidate").map((finding) => finding.line), expected);
 });
 
 test("security.url-dependency reports the entry that declares the URL spec, not the first key sharing its name", () => {

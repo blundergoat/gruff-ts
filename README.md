@@ -27,7 +27,7 @@ Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than 
 | Runtime dependencies | `commander`, `tsx`, and `typescript` |
 | Package | `@blundergoat/gruff-ts` |
 | Binary | `gruff-ts` |
-| Rule catalogue | 81 rules across 11 pillars |
+| Rule catalogue | 84 rules across 11 pillars |
 | Primary config | `.gruff-ts.yaml`; `.gruff.json`, `.gruff.yaml`, and `.gruff.yml` are fallback files |
 | Analysis schema | `gruff.analysis.v3` |
 | Summary schema | `gruff.summary.v3` |
@@ -52,8 +52,7 @@ Install as a project dev dependency:
 
 ```bash
 npm install --save-dev @blundergoat/gruff-ts
-npx gruff-ts init
-npx gruff-ts summary
+npx gruff-ts summary .
 ```
 
 From this checkout:
@@ -65,12 +64,10 @@ npm install
 
 ## Quick Start
 
-```bash
-# Create the project config.
-npx gruff-ts init
+Run the first scan from your project root. Gruff uses its built-in defaults when the project has no configuration.
 
-# Review the current finding mix.
-npx gruff-ts summary
+```bash
+npx gruff-ts summary .
 
 # Explore without failing because of findings.
 npx gruff-ts analyse . --fail-on=none
@@ -157,6 +154,13 @@ npx gruff-ts analyse . --no-baseline --include-pillar security,sensitive-data --
 
 ## Configuration
 
+To exclude generated files, optionally create `.gruff-ts.yaml` in the project root.
+
+```bash
+npx gruff-ts init
+npx gruff-ts summary .
+```
+
 `analyse`, `summary`, `report`, and `hook` auto-load the first supported config file in the project root:
 
 1. `.gruff-ts.yaml`
@@ -232,7 +236,7 @@ Semantics:
 
 ## Rules And Pillars
 
-The current catalogue contains 81 rules:
+The current catalogue contains 84 rules:
 
 | Pillar | Rules |
 | --- | ---: |
@@ -243,7 +247,7 @@ The current catalogue contains 81 rules:
 | `maintainability` | 8 |
 | `modernisation` | 9 |
 | `naming` | 3 |
-| `security` | 23 |
+| `security` | 26 |
 | `sensitive-data` | 8 |
 | `size` | 3 |
 | `test-quality` | 6 |
@@ -285,6 +289,8 @@ npx gruff-ts analyse --format=json --since HEAD src/foo.ts
 git diff | npx gruff-ts analyse --format=json --diff -
 ```
 
+Piped Git patches use paths relative to the repository root, including when the scan targets a nested package. From a nested directory, `git diff --no-relative` produces those paths.
+
 Use `--changed-scope file` when a CI workflow intentionally wants every finding from touched
 files, including file-wide metrics such as `size.file-length`. The default `symbol` scope keeps
 the coding-agent feedback focused on the changed line or enclosing declaration.
@@ -303,7 +309,7 @@ In polyglot repositories, `gruff-ts` defaults to port `8767`, `gruff-rs` default
 
 ## Trust Boundary
 
-Default scans read local source, config, and package metadata files only. `gruff-ts` does not execute target application code, run tests, type-check or emit through `tsc`, query package registries, or fetch vulnerability feeds. The runtime `typescript` dependency is used for syntax parsing only, `tsx` runs the shipped TypeScript source, and `commander` owns CLI parsing. Git runs only when you pass a diff mode. Sensitive-data findings print fixed category markers rather than matched secret characters or lengths across terminal, JSON, SARIF, GitHub, Markdown, hotspot, and HTML output.
+Default scans read local source, config, and package metadata files only. TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`. `gruff-ts` does not execute target application code, run tests, type-check or emit through `tsc`, query package registries, or fetch vulnerability feeds. The runtime `typescript` dependency is used for syntax parsing only, `tsx` runs the shipped TypeScript source, and `commander` owns CLI parsing. Git runs only when you pass a diff mode. Sensitive-data findings print fixed category markers rather than matched secret characters or lengths across terminal, JSON, SARIF, GitHub, Markdown, hotspot, and HTML output.
 
 ## Stability Contract
 

@@ -37,6 +37,57 @@ const KNOWN_ALLOWLISTS_KEYS: ReadonlySet<string> = new Set([
 const REFUSED_ALLOWLISTS_KEYS: ReadonlySet<string> = new Set(["secretPreviews"]);
 const LEGACY_SECRET_PREVIEWS_ERROR = 'Config key "allowlists.secretPreviews" is removed in 0.6.0: FAMILY-CONTRACT.md section 5 makes category markers unconditional, so the key authorises nothing; delete it from the configuration.';
 const LEGACY_MINIMUM_SEVERITY_ERROR = 'Config key "minimumSeverity" is the display floor in 0.6.0 and takes one severity, not a per-command map; move the per-command exit gate to "failOn", which is the key that gates the exit code.';
+// Suggestion on every legacy-config refusal: the `migrate-config` commands for YAML and JSON configs, then how to retry with the new file.
+const LEGACY_CONFIG_MIGRATION = "For YAML, run `gruff-ts migrate-config --config '.gruff-ts.yaml' --output 'gruff-ts.migrated.yaml'`. "
+  + "For JSON, run `gruff-ts migrate-config --config '.gruff.json' --output 'gruff-ts.migrated.json'`. "
+  + "Use your config path for the input, write the new file beside it, and retry analysis with `--config` pointing to the new file.";
+
+// The 40 rules retired in 0.6.0 under ADR-021 (UPGRADING.md items 21, 24, and 26).
+//
+// A config that names one in `rules:` stops with the `migrate-config` commands instead of the plain unknown-rule advice.
+// Only known retired ids are pruned automatically, so genuine typos in `rules:` or `sensitiveExclusions:` still fail validation loudly.
+const RETIRED_0_5_RULE_IDS: ReadonlySet<string> = new Set([
+  "complexity.cognitive",
+  "design.deep-relative-import",
+  "docs.magic-threshold-without-rationale",
+  "docs.stale-comment",
+  "docs.useless-docblock",
+  "modernisation.loose-equality",
+  "modernisation.nullish-coalescing-candidate",
+  "modernisation.object-spread-candidate",
+  "modernisation.optional-chaining-candidate",
+  "modernisation.public-property",
+  "naming.acronym-case",
+  "naming.boolean-prefix",
+  "naming.generic-function",
+  "naming.generic-parameter",
+  "naming.hungarian-notation",
+  "naming.inconsistent-casing",
+  "naming.negative-boolean",
+  "security.floating-promise",
+  "security.github-actions-broad-permissions",
+  "security.insecure-random",
+  "security.process-exec",
+  "security.proto-access",
+  "security.risky-lifecycle-script",
+  "sensitive-data.hardcoded-env-value",
+  "sensitive-data.high-entropy-string",
+  "test-quality.conditional-logic",
+  "test-quality.exception-type-only",
+  "test-quality.magic-number-assertion",
+  "test-quality.mock-only-test",
+  "test-quality.no-assertions",
+  "test-quality.no-throw-only-test",
+  "test-quality.only-skip",
+  "test-quality.sleep-in-test",
+  "test-quality.snapshot-only-test",
+  "waste.commented-out-code",
+  "waste.console-log",
+  "waste.empty-function",
+  "waste.redundant-boolean-cast",
+  "waste.redundant-variable",
+  "waste.unused-parameter",
+]);
 // Pinned-corpus size and scan-cost measurements set these paired defaults because either line count
 // or byte count can make deep parsing disproportionately expensive while ordinary source stays below both.
 export const DEEP_SCAN_DEFAULT_MAX_LINES = 20_000;
@@ -312,6 +363,10 @@ function assertNoProfileCycle(key: string, chain: string[]): void {
 function assertKnownProfileRule(ruleId: string): void {
   // A name outside the rule catalogue cannot produce the behavior the user requested.
   if (!isKnownRuleId(ruleId)) {
+    // A retired ID in a profile gets the config migration instructions.
+    if (isRetiredRuleId(ruleId)) {
+      throw legacyConfigError(`Unknown rule id in profile: ${JSON.stringify(ruleId)}. This rule was retired in 0.6.0.`);
+    }
     throw new ConfigLoadError(
       `Unknown rule id in profile: ${JSON.stringify(ruleId)}.`,
       "Use a rule id from `gruff-ts list-rules`; profile `rules:` keys must match the catalogue exactly.",
@@ -568,8 +623,9 @@ function applyDisplayFloorConfig(config: Config, parsedConfig: Record<string, un
   if (configuredFloor === undefined) {
     return;
   }
+  // A per-command map is the older `minimumSeverity` shape; loading stops with exit 2 and the `migrate-config` commands.
   if (objectValue(configuredFloor)) {
-    throw new ConfigLoadError(LEGACY_MINIMUM_SEVERITY_ERROR, "Rename the `minimumSeverity:` mapping to `failOn:`, and set `minimumSeverity:` to one severity if you also want a display floor.");
+    throw legacyConfigError(LEGACY_MINIMUM_SEVERITY_ERROR);
   }
   if (configuredFloor !== "advisory" && configuredFloor !== "warning" && configuredFloor !== "error") {
     throw new ConfigLoadError(`Config key "minimumSeverity" must be one of: advisory, warning, error. Got: ${JSON.stringify(configuredFloor)}.`, SUGGEST_EDIT_CONFIG);
@@ -680,7 +736,7 @@ function applyAllowlistConfig(config: Config, parsedConfig: Record<string, unkno
   }
   // Even an empty legacy list stops loading because category redaction markers are unconditional.
   if (allowlists && "secretPreviews" in allowlists) {
-    throw new ConfigLoadError(LEGACY_SECRET_PREVIEWS_ERROR, "Delete the `allowlists.secretPreviews:` entry from `.gruff-ts.yaml`; nothing replaces it.");
+    throw legacyConfigError(LEGACY_SECRET_PREVIEWS_ERROR);
   }
   applyNamingAllowlist(config, allowlists, "acceptedClassFilePairs");
   applyNamingAllowlist(config, allowlists, "placeholderNames");
@@ -740,6 +796,10 @@ function applyRuleConfig(config: Config, parsedConfig: Record<string, unknown>):
   for (const [ruleId, value] of Object.entries(rules)) {
     // A misspelled id would otherwise sit in the map as a silent no-op the user believes is policy.
     if (!isKnownRuleId(ruleId)) {
+      // A retired id from an older config gets the `migrate-config` commands; any other unknown id gets the `list-rules` advice below.
+      if (isRetiredRuleId(ruleId)) {
+        throw legacyConfigError(`Unknown rule id: ${JSON.stringify(ruleId)}. This rule was retired in 0.6.0.`);
+      }
       throw new ConfigLoadError(
         `Unknown rule id: ${JSON.stringify(ruleId)}.`,
         "Use a rule id from `gruff-ts list-rules`; `rules:` keys must match the catalogue exactly.",
@@ -1068,4 +1128,26 @@ function validateProfileValue(spec: ProfileSpec, baseDirectory: string | undefin
   }
 }
 
-export { defaultConfigPath, loadConfig, minimumSeverityFor, optionBoolean, optionNumber, resolveProfile, ruleEnabled, ruleSeverity, threshold, validateParsedConfig };
+/**
+ * Include migration steps on every CLI surface that reports a legacy config refusal.
+ * Runs when loading meets a per-command `minimumSeverity` map, `allowlists.secretPreviews`, or a retired rule id; the run exits 2.
+ *
+ * @param message - Names the rejected legacy setting.
+ * @returns A config error with the migration command in the analysis diagnostic and hook remediation.
+ */
+function legacyConfigError(message: string): ConfigLoadError {
+  return new ConfigLoadError(message, LEGACY_CONFIG_MIGRATION, true, { includeSuggestionInDiagnostic: true });
+}
+
+/**
+ * Identify retired rules eligible for migration while leaving unknown IDs to normal validation.
+ * Config loading calls it for each `rules:` key that the live catalogue does not know.
+ *
+ * @param ruleId - Candidate rule ID from configuration.
+ * @returns True when the ID is retired and absent from the live catalogue.
+ */
+function isRetiredRuleId(ruleId: string): boolean {
+  return RETIRED_0_5_RULE_IDS.has(ruleId) && !isKnownRuleId(ruleId);
+}
+
+export { defaultConfigPath, isRetiredRuleId, loadConfig, minimumSeverityFor, optionBoolean, optionNumber, resolveProfile, ruleEnabled, ruleSeverity, threshold, validateParsedConfig };
