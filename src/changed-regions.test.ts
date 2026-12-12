@@ -141,6 +141,36 @@ test("metadata cannot complete a file with a missing new path or hunk", () => {
   assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch: missingHunk }), ChangedRegionError);
 });
 
+// A mode change or rename completes its Git section before the index line, so a stream cut off after that line
+// used to pass with the edit it announced unchecked. The headers are Git 2.43 output for a mode change and a rename with edits.
+test("an index line naming changed content needs its hunk or binary marker", () => {
+  const hunk = "+++ b/app.ts\n@@ -2 +2 @@\n-  return input;\n+  return eval(input);\n";
+  const sections = [
+    ["mode change", "diff --git a/app.ts b/app.ts\nold mode 100644\nnew mode 100755\nindex 9ede300..32e0734\n", "--- a/app.ts\n"],
+    ["rename", "diff --git a/old.ts b/app.ts\nsimilarity index 74%\nrename from old.ts\nrename to app.ts\nindex 600d48a..aba7e16 100644\n", "--- a/old.ts\n"],
+  ] as const;
+  for (const [label, header, oldPath] of sections) {
+    assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch: header }), ChangedRegionError, `${label} cut after its index line`);
+    // The stream can also stop inside the line, before the second blob ID shows whether the content changed.
+    const cutInside = header.slice(0, header.indexOf("..") + 2);
+    assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch: cutInside }), ChangedRegionError, `${label} cut inside its index line`);
+    // `git diff -w` prints this header alone when it hides every edit, so it is refused wherever it sits in the patch.
+    assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch: header + CONTEXT_DIFF_PATCH }), ChangedRegionError, `${label} header before another file`);
+    const complete = changedRegionScope({ ...BASE_OPTIONS, diffPatch: header + oldPath + hunk });
+    assert.deepEqual([...(complete?.rangesByFile ?? [])], [["app.ts", [{ start: 2, end: 2 }]]], `${label} with its hunk`);
+  }
+  const binary = changedRegionScope({ ...BASE_OPTIONS, diffPatch: sections[0][1] + "Binary files a/app.ts and b/app.ts differ\n", changedScope: "file" });
+  assert.deepEqual([...(binary?.changedFiles ?? [])], ["app.ts"]);
+  // `git diff --binary` prints the encoded content instead of that line. Git 2.43 output for a mode change with edits.
+  const encoded = "diff --git a/logo.bin b/logo.bin\nold mode 100644\nnew mode 100755\n"
+    + "index bdc955b7b2e610ad5a72302b139a2e6cb325519a..350ed01038bfaa2fda2722ada23a75bdd971bd68\n"
+    + "GIT binary patch\nliteral 3\nKcmZQzVg>*J3IGNG\n\nliteral 2\nJcmZQz1ONa700IC2\n\n";
+  assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diffPatch: encoded, changedScope: "file" })?.changedFiles ?? [])], ["logo.bin"]);
+  // Git 2.43 prints an added file's header alone when `-I` hides every line. The file is still scanned whole, so nothing goes unchecked.
+  const added = changedRegionScope({ ...BASE_OPTIONS, diffPatch: "diff --git a/fresh.ts b/fresh.ts\nnew file mode 100644\nindex 0000000..f72bab6\n" });
+  assert.deepEqual([...(added?.wholeFiles ?? [])], ["fresh.ts"]);
+});
+
 test("changedRegionScope skips deletion-only hunks", () => {
   const scope = changedRegionScope({
     ...BASE_OPTIONS,
@@ -173,6 +203,34 @@ test("changedRegionScope accepts a rename-only stdin patch", () => {
   const renameOnly = "diff --git a/src/old.ts b/src/app.ts\nsimilarity index 100%\nrename from src/old.ts\nrename to src/app.ts\n";
 
   assert.notEqual(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: renameOnly }), undefined);
+});
+
+// The user's Git config reaches the diff Gruff reads from Git. A textconv driver that hid an edit left a mode change with no hunk,
+// and `diff.mnemonicPrefix` named files `i/` and `w/`, which match no scanned file. Spawns git in a temporary directory.
+test("--diff unstaged reads real hunks and paths under a textconv driver and mnemonic prefixes", () => {
+  if (!gitAvailable()) {
+    return;
+  }
+  const root = mkdtempSync(join(tmpdir(), "gruff-diff-config-"));
+  const inRoot = { cwd: root, stdio: "ignore" } as const;
+  try {
+    execFileSync("git", ["init", "--quiet"], inRoot);
+    writeFileSync(join(root, "hidden.ts"), "const before = 1;\n");
+    writeFileSync(join(root, "plain.ts"), "const before = 1;\n");
+    execFileSync("git", ["add", "hidden.ts", "plain.ts"], inRoot);
+    // The driver prints nothing for either version of `hidden.ts`, so Git's default diff shows its mode change and no hunk.
+    execFileSync("git", ["config", "diff.same.textconv", "true"], inRoot);
+    writeFileSync(join(root, ".gitattributes"), "hidden.ts diff=same\n");
+    execFileSync("git", ["config", "diff.mnemonicPrefix", "true"], inRoot);
+    execFileSync("git", ["update-index", "--chmod=+x", "hidden.ts"], inRoot);
+    writeFileSync(join(root, "hidden.ts"), "const after = 1;\n");
+    writeFileSync(join(root, "plain.ts"), "const after = 1;\n");
+
+    const scope = changedRegionScope({ ...BASE_OPTIONS, diff: "unstaged" }, root);
+    assert.deepEqual([...(scope?.rangesByFile ?? [])], [["hidden.ts", [{ start: 1, end: 1 }]], ["plain.ts", [{ start: 1, end: 1 }]]]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // Fixture purpose: proves --diff-base - reads a unified diff from stdin, and both --diff-base staged and

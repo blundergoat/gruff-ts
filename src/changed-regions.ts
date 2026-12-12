@@ -468,12 +468,14 @@ function parseChangedRange(rawRange: string): ChangedRange {
 function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot: string, allowDiffModes = true): ChangedRegionScope {
   /**
    * Runs `git diff` with paths relative to the selected project so a scan launched from a parent directory sees the right edits.
+   * The user's Git config must not change the patch: a textconv driver diffs converted text, which can hide an edit or move its lines,
+   * and `diff.mnemonicPrefix` or `diff.noprefix` replaces the `a/` and `b/` prefixes that the path reader strips.
    *
    * @param extra - Additional Git diff flags or revision arguments appended to the base command.
    * @returns Parsed changed-region scope from the resulting unified diff output.
    */
   const readDiff = (extra: string[]) => parseUnifiedDiff(
-    gitOutput(["-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--relative", ...extra], projectRoot),
+    gitOutput(["-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--relative", ...extra], projectRoot),
     changedScope,
   );
   // Mode keywords apply only to --diff; --since and --diff-base treat the value as a Git ref, even a branch named staged.
@@ -683,6 +685,9 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
     state.filePair = true;
     state.oldPath = false;
     selectDiffFile(scope, state, diffPath(line.slice(4)));
+  } else if (state.gitHeader && indexNamesChangedContent(line)) {
+    // A mode change or rename completes its file section, so a patch cut off before the content diff it announces would pass.
+    state.pending = true;
   } else {
     readDiffChange(scope, state, line);
   }
@@ -724,6 +729,22 @@ function readDiffChange(scope: ChangedRegionScope, state: DiffParseState, line: 
   }
   state.change = true;
   state.pending = false;
+}
+
+/**
+ * Decides whether a Git `index` line promises a text hunk or binary marker for an existing file.
+ * An all-zero blob ID makes no promise: an added file is scanned whole and a deleted file has no lines to scan, and Git prints
+ * that header alone for an empty file, or when an option such as `-I` hides every line.
+ * Options such as `-w` can hide every line of a mode change or rename and print the same header alone; that output is refused,
+ * because it matches a patch cut off after this line.
+ * @param line - Patch line inside a Git file section, before its text headers.
+ * @returns True when both blob IDs are nonzero and different, or when the line stops before it can show them equal.
+ */
+function indexNamesChangedContent(line: string): boolean {
+  const blobs = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]+)?$/u.exec(line);
+  // A line cut off inside its blob IDs, or before its mode, cannot show that the content is unchanged.
+  if (!blobs) return /^index [0-9a-f]*\.{0,2}[0-9a-f]* ?$/u.test(line);
+  return blobs[1] !== blobs[2] && !/^0+$/u.test(blobs[1] ?? "") && !/^0+$/u.test(blobs[2] ?? "");
 }
 
 /**
