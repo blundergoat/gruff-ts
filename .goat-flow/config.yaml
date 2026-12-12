@@ -1,4 +1,4 @@
-version: "1.19.0"
+version: "1.20.0"
 
 skills:
   install: all
@@ -12,3 +12,5 @@ hooks:
     enabled: true
   deny-git-mutations:
     enabled: true
+  milestone-timing:
+    enabled: false

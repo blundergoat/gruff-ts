@@ -7,13 +7,15 @@
 
 ## Context
 
-`security.process-exec` fired at warning severity on every non-exempt child-process call, with the same message regardless of whether the call already was a fixed command vector with the shell disabled. The rule already computed the discriminating evidence (`callName`, `argumentSource`, `shellEnabled` in `src/process-exec-metadata.ts`) but did not use it. In projects that legitimately spawn subprocesses, the security pillar stayed permanently occupied by warnings the reviewer could not act on, which trains users to ignore the pillar - a worse security outcome than a graded rule.
+This decision describes the former `security.process-exec` rule. ADR-021 retired it in 0.6.0. `src/config.ts` (search: `RETIRED_0_5_RULE_IDS`) lists the ID for configuration migration.
+
+`security.process-exec` fired at warning severity on every non-exempt child-process call, with the same message regardless of whether the call already was a fixed command vector with the shell disabled. The rule already computed the discriminating evidence (`callName`, `argumentSource`, `shellEnabled`) but did not use it. In projects that legitimately spawn subprocesses, the security pillar stayed permanently occupied by warnings the reviewer could not act on, which trains users to ignore the pillar - a worse security outcome than a graded rule.
 
 The defect report suggested two remedies: grade severity from the metadata, and separately consider an inline acknowledgement pragma ("reviewed because ...") the rule could verify.
 
 ## Decision
 
-1. Severity is graded in `src/line-rules.ts` (search: `function processExecGrade`):
+1. The former `processExecGrade` function graded severity as follows.
    - warning only when the shell is enabled AND the command source is dynamic (`template`, `parameter`, `member`, `local-builder`, `unknown`);
    - advisory with a message naming what would make it dangerous when the shell is disabled AND the source is fixed (`literal`, `local-const`, `process-exec-path`);
    - advisory with the existing review prompt for everything in between.
