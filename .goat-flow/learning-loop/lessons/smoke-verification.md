@@ -1,9 +1,21 @@
 ---
 category: smoke-verification
-last_reviewed: 2026-12-11
+last_reviewed: 2026-12-12
 ---
 
 # Smoke verification lessons
+
+## Lesson: exercise npm's Windows batch shim from a path with spaces
+
+**Created:** 2026-12-12
+**Decision changed:** Run the packed CLI through `cmd.exe` when checking the `.cmd` shim from Git Bash.
+**Trigger phase:** VERIFY
+
+**Prevention:** Pass the same tarball to `scripts/pack-smoke.sh` on Linux and Windows. Compare the reported SHA-256 digests and check for `Hook smoke passed: gruff-ts.cmd` on Windows.
+
+**What happened:** The extensionless npm shim worked, but invoking the quoted `.cmd` path directly from Git Bash split `consumer # project` at the first space. The `cmd.exe //d //c call` invocation in `scripts/pack-smoke.sh` preserved the path and ran the hook from the unrelated caller directory.
+
+The 0.6.0 candidate from `5492a99` also passed the 0.7.0 smoke check because its CLI agreed with its own manifest. `scripts/pack-smoke.sh` now compares `packed.version` with `checkout.version` before installation.
 
 ## Lesson: exercise process shutdown after changing a launcher
 

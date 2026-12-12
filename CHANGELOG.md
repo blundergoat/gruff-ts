@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- On Windows, the npm-installed `gruff-ts` command now starts from outside the project, even when the installation path contains spaces or `#`. This fixes `ERR_UNSUPPORTED_ESM_URL_SCHEME` on drive-letter paths.
 - `security.document-write` skips a same-file rewrite of the page's current script when a fixed regex and literal replacement account for the markup. A popup given dynamic markup still reports.
 - In symbol scope, editing a method no longer reports findings on untouched class fields. Editing an interface member selects that member's findings, including those on a multiline signature.
 - Exported overloads share the first signature’s documentation. On 536 Zod files, `docs.missing-exported-function-doc` fell from 557 to 519 findings. JSDoc links now keep imports in use, and decorators keep private methods out of the unused-method check. Both rules stayed at zero on Zod.
