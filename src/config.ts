@@ -274,7 +274,14 @@ function resolveProfileFile(ref: string, projectRoot: string, chain: string[]): 
       `Point \`extends:\` (or --profile) at an existing .yaml/.yml/.json profile file, or use a built-in name: ${builtInProfileNames().join(", ")}.`,
     );
   }
-  return resolveInlineProfile(inlineSpecFromObject(parseConfigFile(path)), dirname(path), [...chain, path]);
+  const spec = inlineSpecFromObject(parseConfigFile(path));
+  for (const ruleId of Object.keys(spec.rules ?? {})) {
+    if (isRetiredRuleId(ruleId)) {
+      throw new ConfigLoadError(`Rule ${JSON.stringify(ruleId)} in profile ${path} was retired in 0.6.0.`,
+        `Remove ${JSON.stringify(ruleId)} from the rules in ${path}. Config migration only edits inline profiles.`);
+    }
+  }
+  return resolveInlineProfile(spec, dirname(path), [...chain, path]);
 }
 
 /**

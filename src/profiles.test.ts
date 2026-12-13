@@ -80,6 +80,9 @@ test("nested profile files resolve extends relative to the profile file", () => 
       "profiles/team.yaml": `extends: ./base.yaml\nrules:\n  size.file-length:\n    threshold: ${relativeProfileFileLength}\n`,
       "profiles/base.yaml": `extends: gruff.recommended\nrules:\n  size.function-length:\n    threshold: ${relativeBaseFunctionLength}\n`,
     });
+    writeFixtureFiles(dir, { "profiles/old.yaml": "rules:\n  waste.unused-parameter:\n    enabled: false\n" });
+    assert.throws(() => resolveProfile("./profiles/old.yaml", dir),
+      (error: unknown) => error instanceof Error && "suggestion" in error && String(error.suggestion).includes("old.yaml") && String(error.suggestion).includes("waste.unused-parameter"));
     const definition = resolveProfile("./profiles/team.yaml", dir);
     assert.equal(definition.rules.get("size.file-length")?.threshold, relativeProfileFileLength);
     assert.equal(definition.rules.get("size.function-length")?.threshold, relativeBaseFunctionLength);

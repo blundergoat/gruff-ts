@@ -10,6 +10,43 @@ import { analyseTestBlock } from "./test-block-rules.ts";
 import { analyseFixture } from "./test-fixtures.ts";
 import type { Finding } from "./types.ts";
 
+test("Vitest reports each stable comparison once and ignores writes", () => {
+  const report = analyseFixture(`import { test, expect, expect as check } from "vitest";
+test("writes", () => { expect(index++).toBe(index++); });
+test("alias writes", () => { check(index++).toBe(index++); });
+/** Compares a value. */
+test("both", () => { expect(x).toBe(x); check(x).toBe(x); });
+`, { fileName: "writes.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion").map(row => row.symbol), ["both"]);
+});
+
+test("Vitest resolves dependent runners and respects shadowed expect in loops", () => {
+  const report = analyseFixture(`import { test, expect } from "vitest";
+function register() {
+  const derived = base.extend({});
+  derived("visible", () => { for (const row of rows) expect(row).toBe(0); });
+}
+const base = test.extend({});
+base("shadow", (expect) => { for (const row of rows) expect(row).toBe(0); });
+register();
+`, { fileName: "nested.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.loop-in-test").map(row => row.symbol), ["visible"]);
+});
+
+test("ordinary Vitest loops ignore local expect helpers and keep imported assertions", () => {
+  const report = analyseFixture(`import { test, expect, expect as check } from "vitest";
+test("local", () => {
+  const expect = (value: number) => ({toBe: (other: number) => value + other});
+  for (const row of rows) expect(row).toBe(0);
+});
+test("parameter", (expect) => { for (const row of rows) expect(row).toBe(row); });
+test("real", () => { for (const row of rows) expect(row).toBe(0); });
+test("alias", () => { for (const row of rows) check(row).toBe(0); });
+`, { fileName: "plain.test.ts" });
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.loop-in-test").map(row => row.symbol), ["real", "alias"]);
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "test-quality.trivial-assertion"), []);
+});
+
 test("loops in Vitest extensions and parameterized tests retain their registration lines", () => {
   const report = analyseFixture(`import { test, expect, bench } from "vitest";
 const withRows = test.extend({});

@@ -239,6 +239,8 @@ export async function firing(path: string): Promise<void> {
 export async function quiet(host: string, path: string, cache: Map<string, string>): Promise<void> {
   await fetch("https://secure.example.com/data");
   await fetch(LOOPBACK);
+  await fetch(new URL("//localhost/status", "http://items.example.com"));
+  await fetch(new URL(path, "http://items.example.com"));
   await fetch("http://localhost:3000/api");
   await fetch("http://[::1]:8080/");
   await fetch("http://[0:0:0:0:0:0:0:1]:8080/");

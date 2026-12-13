@@ -893,7 +893,7 @@ function isControlBlockName(name: string): boolean {
  * @param index - Zero-based line index of the callable declaration header.
  * @returns Zero-based index of the first attached prefix line, or index when no docblock or decorator precedes it.
  */
-function functionStartIndex(lines: string[], index: number): number {
+export function functionStartIndex(lines: string[], index: number): number {
   let start = index;
   while (start > 0) {
     const previous = lines[start - 1]?.trim() ?? "";

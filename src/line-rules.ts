@@ -4,6 +4,7 @@
 // - security and modernisation regex passes, type-safety checks, reliability checks, and variable naming;
 // - dead-code passes (`analyseUnusedImports`, `analyseUnreachable`) are scheduled separately by `analyser.ts`.
 import { createRequire } from "node:module";
+import type { CommentRecord } from "./comment-scanner.ts";
 import { ruleEnabled, ruleSeverity } from "./config.ts";
 import { type SourceFile } from "./discovery.ts";
 import { finding } from "./findings-helpers.ts";
@@ -115,10 +116,11 @@ const VARIABLE_NAMING_RULE_IDS = [
  * @param codeSource - Masked source text used for code matching.
  * @param config - Rule switches and tracking tokens for the enabled checks.
  * @param findings - Collector for line and catch findings.
+ * @param comments - Comments identified by the shared whole-file scan.
  * @param parsed - Optional syntax tree. Literal guards use text behavior when the parse is absent or has diagnostics.
  * @returns Nothing. Appends findings and resets the shared variable matcher before checking each line.
  */
-export function analyseLineRules(file: SourceFile, source: string, codeSource: string, config: Config, findings: Finding[], parsed?: ParsedScript): void {
+export function analyseLineRules(file: SourceFile, source: string, codeSource: string, config: Config, findings: Finding[], comments: CommentRecord[], parsed?: ParsedScript): void {
   const syntax = parsed?.diagnostics.length === 0 ? parsed.sourceFile : undefined;
   const sourceLines = source.split(/\r?\n/);
   const codeLines = codeSource.split(/\r?\n/);
@@ -160,7 +162,7 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
   });
 
   if (ruleEnabled(config, "modernisation.double-cast")) {
-    analyseDoubleCasts(file, sourceLines, codeLines, syntax, findings);
+    analyseDoubleCasts(file, comments, codeLines, syntax, findings);
   }
   if (gates.shouldRunUselessCatch) {
     analyseUselessCatches(file, codeSource, findings);

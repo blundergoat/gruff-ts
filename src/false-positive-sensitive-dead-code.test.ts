@@ -12,7 +12,7 @@ test("only JSDoc link targets keep a named import in use", () => {
  * {@linkcode CodeTarget} and {@linkplain PlainTarget}
  * @see See
  * @see Δ
- * Plain is also mentioned here.
+ * Plain is also mentioned here. An unfinished {@link Plain
  */
 export const hint = "{@link Text}";`);
   const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import").map((row) => row.symbol).sort();

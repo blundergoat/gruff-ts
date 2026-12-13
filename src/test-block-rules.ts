@@ -46,7 +46,7 @@ function collectVitestImports(statement: Node, bindings: VitestBindings): void {
     if (specifier.isTypeOnly) continue;
     const name = (specifier.propertyName ?? specifier.name).text;
     if (name === "test" || name === "it") bindings.runners.add(specifier.name.text);
-    if (name === "expect" && specifier.propertyName) bindings.assertions.add(specifier.name.text);
+    if (name === "expect") bindings.assertions.add(specifier.name.text);
   }
 }
 
@@ -84,17 +84,21 @@ function isVitestRunner(target: import("typescript").Identifier, bindings: Vites
  * Records a const-bound fixture runner in the lexical scope where its registrations can see it.
  * @param statement - variable statement encountered before subsequent registrations
  * @param bindings - module bindings augmented by recognized extensions
- * @returns Nothing. Saves only const bindings initialized from a visible runner's extend call.
+ * @returns True when a new runner became available to dependent extensions.
  */
-function collectFixtureExtensions(statement: import("typescript").VariableStatement, bindings: VitestBindings): void {
-  if (!(statement.declarationList.flags & syntax.NodeFlags.Const)) return;
+function collectFixtureExtensions(statement: import("typescript").VariableStatement, bindings: VitestBindings): boolean {
+  let added = false;
+  if (!(statement.declarationList.flags & syntax.NodeFlags.Const)) return false;
   for (const declaration of statement.declarationList.declarations) {
     if (!syntax.isIdentifier(declaration.name) || !declaration.initializer || !isRunnerFactory(declaration.initializer, "extend", bindings)) continue;
     const name = declaration.name.text;
     const scopes = bindings.extensions.get(name) ?? new Set<Node>();
+    if (scopes.has(statement.parent)) continue;
+    added = true;
     scopes.add(statement.parent);
     bindings.extensions.set(name, scopes);
   }
+  return added;
 }
 
 /**
@@ -115,7 +119,7 @@ function comparesVitestValueToItself(actual: CallExpression, code: string): bool
       || !actualOperand || actualOperand.getText() !== matcher.arguments[0]?.getText()) return false;
   // Keep the ordinary rule's exclusions, including repeated calls whose results can differ.
   const maskedCall = "expect" + code.slice(actual.expression.end, matcher.end);
-  return maskedCall.search(EXPECT_EQUALITY) === 0;
+  return maskedCall.search(EXPECT_EQUALITY) === 0 && !changesValue(code.slice(actualOperand.getStart(), actualOperand.end));
 }
 
 /**
@@ -137,12 +141,12 @@ function vitestAssertions(body: Node, names: ReadonlySet<string>, code: string):
    */
   function visit(node: Node): void {
     // A locally shadowed name can call a test helper unrelated to Vitest.
-    if (syntax.isCallExpression(node) && syntax.isIdentifier(node.expression) && names.has(node.expression.text)
-        && !isImportedCalleeShadowed(node.expression, node.expression.text)) {
-      selfComparison ||= comparesVitestValueToItself(node, code);
-      // Loop checks already recognise expect itself. Only imported aliases need a replacement.
-      if (node.expression.text !== "expect") {
-        parts.push(code.slice(cursor, node.expression.getStart()), "expect");
+    if (syntax.isCallExpression(node) && syntax.isIdentifier(node.expression) && names.has(node.expression.text)) {
+      const shadowed = isImportedCalleeShadowed(node.expression, node.expression.text);
+      if (!shadowed) selfComparison ||= comparesVitestValueToItself(node, code);
+      // A local expect is ordinary code. Do not feed its spelling to the textual loop checks.
+      if (shadowed || node.expression.text !== "expect") {
+        parts.push(code.slice(cursor, node.expression.getStart()), shadowed ? "localCall" : "expect");
         cursor = node.expression.end;
       }
     }
@@ -153,19 +157,25 @@ function vitestAssertions(body: Node, names: ReadonlySet<string>, code: string):
   return { structureBody: parts.join(""), selfComparison };
 }
 
+type BoundAssertions = ReturnType<typeof vitestAssertions>;
+
 /**
- * Checks loop and assertion quality on Vitest variants. The registration owns the finding's stable symbol and line.
+ * Resolves Vitest assertions once for ordinary tests and fixture registrations.
+ * Each test must retain its original symbol and line. Ordinary blocks own their findings,
+ * so this pass only emits findings for registrations outside that scan.
  * @param file - discovered file used for finding locations
  * @param source - shared syntax tree for binding and registration positions
  * @param code - masked source for the existing loop and assertion detectors
- * @param findings - destination already containing ordinary test findings
- * @returns Nothing. Adds findings at their registration lines.
+ * @param findings - findings for registrations outside the ordinary block scan
+ * @param blocks - ordinary blocks with their original locations and symbols
+ * @returns Bound assertion inputs for the ordinary test checks.
  */
-export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile, code: string, findings: Finding[]): void {
+export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile, code: string, findings: Finding[], blocks: FunctionBlock[]): Map<FunctionBlock, BoundAssertions> {
+  const ordinary = new Map<FunctionBlock, BoundAssertions>();
   const bindings = vitestBindings(source);
-  if (bindings.runners.size === 0 && bindings.assertions.size === 0) return;
-  const variantAssertions = new Set(["expect", ...bindings.assertions]);
-  const reported = new Set(findings.filter((row) => row.ruleId === "test-quality.trivial-assertion").map((row) => JSON.stringify([row.line, row.symbol])));
+  if (bindings.runners.size === 0 && bindings.assertions.size === 0) return ordinary;
+  const names = new Set(["expect", ...bindings.assertions]);
+  const tests = new Map(blocks.filter(block => block.isTest).map(block => [block.declarationLine, block]));
   /**
    * Checks one registration and only credits calls through the runner binding visible at that site.
    * @param call - candidate invocation containing the test title and callback
@@ -176,19 +186,22 @@ export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile,
     if (!title || !syntax.isStringLiteralLike(title) || !callback || !(syntax.isArrowFunction(callback) || syntax.isFunctionExpression(callback))) return;
     const target = call.expression;
     const kind = registrationKind(target, bindings);
-    // Ordinary registrations already receive standard checks. Revisit them when a Vitest alias needs resolving.
-    if (!kind || (kind === "plain" && bindings.assertions.size === 0)) return;
+    if (!kind) return;
     const startLine = source.getLineAndCharacterOfPosition(call.getStart(source)).line + 1;
+    const assertions = vitestAssertions(callback.body, names, code);
+    const test = tests.get(startLine);
+    // Attached comments may change the reporting line. Match the call on its declaration line.
+    if (kind === "plain" && test?.name === title.text) {
+      ordinary.set(test, assertions);
+      return;
+    }
     const lineCount = source.getLineAndCharacterOfPosition(call.end).line + 2 - startLine;
     const block = { startLine, lineCount, name: title.text };
-    const names = kind === "variant" ? variantAssertions : bindings.assertions;
-    const { structureBody, selfComparison } = vitestAssertions(callback.body, names, code);
-    // Fixture registrations reach the loop checks here, after their bound assertion aliases have been resolved.
+    const { structureBody, selfComparison } = assertions;
     if (kind === "variant") analyseTestStructureChecks(file, block, structureBody, findings);
     const body = callback.body;
     const trivial = kind === "variant" ? hasTrivialAssertion(code.slice(body.getStart(), body.end), body.getText(), selfComparison) : selfComparison;
-    // A test recognised by both registration scanners should appear only once in the report.
-    if (trivial && !reported.has(JSON.stringify([startLine, block.name]))) {
+    if (trivial) {
       findings.push(blockFinding({ ruleId: "test-quality.trivial-assertion", message: `Test \`${block.name}\` contains an assertion that compares a value to itself.`, file, block, severity: "warning", pillar: "test-quality" }));
     }
   }
@@ -198,15 +211,25 @@ export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile,
    * @returns Nothing. Each call is checked once.
    */
   function visit(node: Node): void {
-    if (syntax.isVariableStatement(node)) collectFixtureExtensions(node, bindings);
+    if (syntax.isVariableStatement(node)) extensions.push(node);
     // Save calls until fixture imports and aliases have been collected for the entire file.
     if (syntax.isCallExpression(node)) registrations.push(node);
     node.forEachChild(visit);
   }
   const registrations: CallExpression[] = [];
+  const extensions: import("typescript").VariableStatement[] = [];
   source.forEachChild(visit);
+  // Each successful pass adds a unique name and scope. Cycles without a runner remain unresolved.
+  let added = true;
+  while (added) {
+    added = false;
+    for (const statement of extensions) {
+      if (collectFixtureExtensions(statement, bindings)) added = true;
+    }
+  }
   // A registration inside a helper can use a fixture runner declared later in the file.
   for (const call of registrations) checkRegistration(call);
+  return ordinary;
 }
 
 /**
@@ -238,15 +261,16 @@ interface TestBlockCheck {
  * @param block - test block whose executable text and location the checks use
  * @param findings - caller's list that receives findings from every check
  * @param staticContext - surrounding source for assertion analysis; omission limits it to the block's own source and starting line
+ * @param assertions - Vitest callback with aliases and shadowed helpers resolved
  * @returns Nothing. Appends the findings from this test block to the supplied list.
  */
-export function analyseTestBlock(file: SourceFile, block: FunctionBlock, findings: Finding[], staticContext?: StaticAnalysisSourceContext): void {
+export function analyseTestBlock(file: SourceFile, block: FunctionBlock, findings: Finding[], staticContext?: StaticAnalysisSourceContext, assertions?: BoundAssertions): void {
   const body = block.codeBody;
   const sourceContext = staticContext ?? { source: block.body, codeSource: block.codeBody, startLine: block.startLine };
-  analyseAssertionQuality(file, block, body, sourceContext, findings);
+  analyseAssertionQuality(file, block, body, sourceContext, findings, assertions?.selfComparison);
   analyseMockQuality(file, block, body, findings);
   analyseGlobalStateMutation(file, block, body, findings);
-  analyseTestStructureChecks(file, block, body, findings);
+  analyseTestStructureChecks(file, block, assertions?.structureBody ?? body, findings);
 }
 
 /**
@@ -258,10 +282,11 @@ export function analyseTestBlock(file: SourceFile, block: FunctionBlock, finding
  * @param body - masked test body scanned by assertion-quality checks
  * @param staticContext - surrounding source context used to evaluate redundant assertions
  * @param findings - caller's list that receives findings from both checks
+ * @param repeatedExpect - comparison result from the bound Vitest calls
  * @returns Nothing. Appends stable findings from both assertion-quality checks to the supplied list.
  */
-function analyseAssertionQuality(file: SourceFile, block: FunctionBlock, body: string, staticContext: StaticAnalysisSourceContext, findings: Finding[]): void {
-  for (const check of assertionQualityChecks(block, body)) {
+function analyseAssertionQuality(file: SourceFile, block: FunctionBlock, body: string, staticContext: StaticAnalysisSourceContext, findings: Finding[], repeatedExpect?: boolean): void {
+  for (const check of assertionQualityChecks(block, body, repeatedExpect)) {
     findings.push(blockFinding({ ruleId: check.ruleId, message: check.message, file, block, severity: check.severity, pillar: "test-quality" }));
   }
   pushStaticAnalysisRedundantTestFindings(file, block, block.body, body, staticContext, findings);
@@ -273,12 +298,13 @@ function analyseAssertionQuality(file: SourceFile, block: FunctionBlock, body: s
  *
  * @param block - test block whose name appears in emitted check messages
  * @param body - masked test body scanned for trivial assertions
+ * @param repeatedExpect - comparison result from the bound Vitest calls
  * @returns Matched assertion-quality checks in declared order, or an empty list when none matched.
  */
-function assertionQualityChecks(block: FunctionBlock, body: string): TestBlockCheck[] {
+function assertionQualityChecks(block: FunctionBlock, body: string, repeatedExpect?: boolean): TestBlockCheck[] {
   const testName = block.name;
   const checks: Array<TestBlockCheck & { active: boolean }> = [
-    { active: hasTrivialAssertion(body, block.body), ruleId: "test-quality.trivial-assertion", message: `Test \`${testName}\` contains an assertion that compares a value to itself.`, severity: "warning" },
+    { active: hasTrivialAssertion(body, block.body, repeatedExpect), ruleId: "test-quality.trivial-assertion", message: `Test \`${testName}\` contains an assertion that compares a value to itself.`, severity: "warning" },
   ];
   return checks.filter((check) => check.active).map(({ active: _active, ...check }) => check);
 }
@@ -761,7 +787,16 @@ function matchingCloseBrace(source: string, openBrace: number): number | undefin
   return undefined;
 }
 
-// Capture the operands inside surrounding whitespace and masked comments so their original strings and property keys can be compared.
+/**
+ * Exclude operations that can change a repeated read.
+ * @param operand - Masked expression, excluding strings and comments.
+ * @returns Whether evaluating it can change the next read of the same expression.
+ */
+function changesValue(operand: string): boolean {
+  return /\+\+|--|(?<![!=<>])=(?!=|>)|\b(?:await|yield|delete|new)\b/.test(operand);
+}
+
+// Capture operands without surrounding whitespace or masked comments.
 const ASSERT_EQUALITY = /\bassert\.(?:equal|strictEqual|deepEqual)\s*\(\s*([^,\n]+?)\s*,\s*([^,\n)]+?)\s*(?:,|\))/dg;
 const EXPECT_EQUALITY = /\bexpect\s*\(\s*([^)]+?)\s*\)\s*\.\s*to(?:Be|Equal|StrictEqual)\s*\(\s*([^)]+?)\s*\)/dg;
 
@@ -794,7 +829,7 @@ function hasMatchingOperands(pattern: RegExp, masked: string, source: string): b
     if (actualRange && expectedRange) {
       const actualOperand = source.slice(...actualRange).trim();
       // A missing argument cannot establish which values the test compares.
-      if (actualOperand && actualOperand === source.slice(...expectedRange).trim()) return true;
+      if (actualOperand && actualOperand === source.slice(...expectedRange).trim() && !changesValue(masked.slice(...actualRange))) return true;
     }
   }
   return false;

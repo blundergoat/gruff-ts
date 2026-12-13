@@ -208,7 +208,7 @@ export function projectRootFromTargets(paths: string[]): string {
   }
   const launchRoot = nearestMarkedDirectory(launchDirectory);
   // Targets inside the launch project share its exclusions, even when a nested package has its own markers.
-  if (launchRoot && paths.every(path => isSameOrDescendant(resolve(launchDirectory, path), launchRoot))) return launchRoot;
+  if (launchRoot && isSameOrDescendant(common, launchRoot)) return launchRoot;
   return nearestMarkedDirectory(common) ?? (isSameOrDescendant(common, launchDirectory) ? launchDirectory : common);
 }
 
@@ -945,7 +945,8 @@ function analyseSource(file: SourceFile, source: string, config: Config, isWithi
   const findings: Finding[] = [];
   // Size and documentation rules share one comment scan so code-only line counts do not add a second pass.
   const needsDocLinks = ruleEnabled(config, "waste.unused-import") && (source.includes("{@link") || source.includes("@see"));
-  const comments = file.isScript && (needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
+  const needsCastComments = isWithinDeepScanBudget && ruleEnabled(config, "modernisation.double-cast");
+  const comments = file.isScript && (needsCastComments || needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
   analyseTextRules(file, source, comments, config, findings, parsed);
   if (file.isScript && isWithinDeepScanBudget) {
     analyseTypeScriptRules(file, source, comments, config, findings, parsed);
@@ -1412,10 +1413,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   const codeSource = maskNonCode(source);
   const blocks = isAnyRuleEnabled(config, BLOCK_DEPENDENT_RULE_IDS) ? functionBlocks(source, codeSource, parsed) : [];
   runRulePass(config, "docs.missing-file-overview", () => analyseFileOverviewDoc(file, source, findings, parsed));
-  analyseBlocks(file, source, codeSource, blocks, config, findings);
-  if (parsed && source.includes("vitest") && isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"])) {
-    analyseVitestRegistrations(file, parsed.sourceFile, codeSource, findings);
-  }
+  analyseBlocks(file, source, codeSource, blocks, config, findings, parsed);
   runRulePass(config, "test-quality.duplicate-test-body", () => {
     if (parsed) {
       analyseDuplicateTestGroups(file, parsed, findings);
@@ -1430,7 +1428,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
     }
   });
   runRulePass(config, "waste.unused-import", () => analyseUnusedImports(file, codeSource, source, findings, parsed, comments));
-  runRuleGroupPass(config, LINE_RULE_IDS, () => analyseLineRules(file, source, codeSource, config, findings, parsed));
+  runRuleGroupPass(config, LINE_RULE_IDS, () => analyseLineRules(file, source, codeSource, config, findings, comments, parsed));
   runRuleGroupPass(config, SECURITY_FLOW_RULE_IDS, () => analyseSecurityFlow(file, source, findings, parsed?.sourceFile));
   // The rubric rules need reliable AST positions. Errors on a clean parse reach the file scan so workers can retry.
   if (parsed && parsed.diagnostics.length === 0) {
@@ -1491,12 +1489,17 @@ function runRuleGroupPass(config: Config, ruleIds: readonly string[], action: ()
  * @param blocks - parsed callables to check
  * @param config - selects enabled rule groups and their settings
  * @param findings - caller's array to append rule results to
+ * @param parsed - shared parse for resolving Vitest imports and local bindings
  * @returns Nothing. Appends enabled block, parameter naming and test findings to the caller's array.
  */
-function analyseBlocks(file: SourceFile, source: string, codeSource: string, blocks: FunctionBlock[], config: Config, findings: Finding[]): void {
+function analyseBlocks(file: SourceFile, source: string, codeSource: string, blocks: FunctionBlock[], config: Config, findings: Finding[], parsed?: ParsedScript): void {
   const shouldAnalyseBlockRules = isAnyRuleEnabled(config, BLOCK_RULE_IDS);
   const shouldAnalyseParameterNaming = isAnyRuleEnabled(config, PARAMETER_NAMING_RULE_IDS);
   const shouldAnalyseTestQuality = isAnyRuleEnabled(config, TEST_QUALITY_RULE_IDS);
+  const variantFindings: Finding[] = [];
+  const assertions = parsed && source.includes("vitest") && isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"])
+    ? analyseVitestRegistrations(file, parsed.sourceFile, codeSource, variantFindings, blocks)
+    : undefined;
   for (const block of blocks) {
     let context: BlockRuleContext | undefined;
     if (shouldAnalyseBlockRules) {
@@ -1508,9 +1511,10 @@ function analyseBlocks(file: SourceFile, source: string, codeSource: string, blo
       pushParameterNamingFindings(context);
     }
     if (shouldAnalyseTestQuality && block.isTest) {
-      analyseTestBlock(file, block, findings, { source, codeSource, startLine: 1 });
+      analyseTestBlock(file, block, findings, { source, codeSource, startLine: 1 }, assertions?.get(block));
     }
   }
+  findings.push(...variantFindings);
 }
 
 /**

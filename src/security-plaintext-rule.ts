@@ -234,11 +234,12 @@ class UrlReader {
    *
    * @param construction - a `new` expression
    * @param hops - how many more names may be followed
-   * @returns The first argument's text when it names a scheme, else the base URL's text; undefined for another
+   * @returns The first argument’s text for an absolute URL or the resolved destination for a relative URL; undefined for another
    * constructor or a URL with no literal start.
    */
   private constructedText(construction: import("typescript").NewExpression, hops: number): string | undefined {
-    if (!URL_WRAPPERS.has(this.scopes.qualifiedName(construction.expression) ?? "")) {
+    const wrapper = this.scopes.qualifiedName(construction.expression) ?? "";
+    if (!URL_WRAPPERS.has(wrapper)) {
       return undefined;
     }
     const [input, base] = construction.arguments ?? [];
@@ -246,7 +247,15 @@ class UrlReader {
     if (text !== undefined && /^[a-z][a-z0-9+.-]*:/i.test(text)) {
       return text;
     }
-    return base ? this.leadingText(base, hops) : text;
+    // Request's second argument supplies options. Only URL resolves relative inputs against a base.
+    if (wrapper !== "URL" || !base || text === undefined || text.startsWith("{")) return text;
+    const origin = this.leadingText(base, hops);
+    if (origin === undefined) return undefined;
+    try {
+      return new URL(text, origin).href;
+    } catch {
+      return undefined;
+    }
   }
 }
 

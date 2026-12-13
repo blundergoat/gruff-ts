@@ -228,7 +228,7 @@ function jsDocLinkTargets(source: string, comments?: CommentRecord[]): Set<strin
     if (record.kind !== "block" || !source.startsWith("/**", record.startIndex)) continue;
     const body = source.slice(record.startIndex + 3, record.endIndex - 1);
     // Credit imports that a JSDoc link actually names, including Unicode identifiers and qualified targets.
-    for (const match of body.matchAll(/(?:\{@link(?:code|plain)?\s+|^\s*\*?\s*@see\s+)([$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)(?=[.#|}\s]|$)/gmu)) {
+    for (const match of body.matchAll(/(?:\{@link(?:code|plain)?\s+(?=[^{}]*\})|^\s*\*?\s*@see\s+)([$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)(?=[.#|}\s]|$)/gmu)) {
       names.add(match[1]!);
     }
   }

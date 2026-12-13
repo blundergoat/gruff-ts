@@ -2,6 +2,7 @@
 // casts, exported `any`, async forEach, non-Error throws, useless catches,
 // swallowed catches. Each rule emits findings in the stable, deterministic per-line/per-source order.
 import { createRequire } from "node:module";
+import type { CommentRecord } from "./comment-scanner.ts";
 import { hasSuppressionRationale } from "./comment-rules.ts";
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
@@ -226,20 +227,23 @@ function doubleCastFinding(file: SourceFile, location: Pick<Finding, "line" | "e
  * Report line matches first so their identities survive. A clean parse fills missing targets and finds other assertion spellings.
  * Stable contract: malformed files retain their line matches and each assertion is published once.
  * @param file - Source that owns the findings.
- * @param sourceLines - Raw lines for inline rationale comments.
+ * @param comments - Actual source comments, including those following multiline literals.
  * @param codeLines - Offset-preserving masked lines for the legacy matcher.
  * @param syntax - Clean syntax tree when available.
  * @param findings - Destination for each distinct occurrence.
  * @returns Nothing. Existing line matches keep their original order and identity.
  */
-export function analyseDoubleCasts(file: SourceFile, sourceLines: readonly string[], codeLines: readonly string[],
+export function analyseDoubleCasts(file: SourceFile, comments: readonly CommentRecord[], codeLines: readonly string[],
   syntax: import("typescript").SourceFile | undefined, findings: Finding[]): void {
   const legacy = new Map<number, Finding>();
+  const rationaleLines = new Set(comments.filter(comment => hasDoubleCastTrustBoundaryRationale(comment.text))
+    .map(comment => syntax?.getLineAndCharacterOfPosition(comment.startIndex).line ?? comment.line - 1));
   let lineStart = 0;
   for (const [index, line] of codeLines.entries()) {
     for (const match of line.matchAll(DOUBLE_CAST)) {
       const target = (match[2] ?? "").trim().replace(/[.)]+$/, "");
-      const row = doubleCastFinding(file, { line: index + 1 }, match[1] ?? "", target, hasDoubleCastTrustBoundaryRationale(sourceLines[index] ?? ""));
+      const physicalLine = syntax?.getLineAndCharacterOfPosition(lineStart + match.index).line ?? index;
+      const row = doubleCastFinding(file, { line: index + 1 }, match[1] ?? "", target, rationaleLines.has(physicalLine));
       findings.push(row);
       legacy.set(lineStart + match.index, row);
     }
@@ -261,7 +265,7 @@ export function analyseDoubleCasts(file: SourceFile, sourceLines: readonly strin
         let type = inner.type;
         while (typescriptSyntax.isParenthesizedTypeNode(type)) type = type.type;
         if (type.kind === typescriptSyntax.SyntaxKind.AnyKeyword || type.kind === typescriptSyntax.SyntaxKind.UnknownKeyword) {
-          recordSyntaxDoubleCast(file, node, inner, type, tree, legacy, findings);
+          recordSyntaxDoubleCast(file, node, inner, type, tree, { legacy, rationaleLines }, findings);
         }
       }
     }
@@ -278,18 +282,18 @@ export function analyseDoubleCasts(file: SourceFile, sourceLines: readonly strin
  * @param inner - Intermediate assertion through any or unknown.
  * @param type - Intermediate type after unwrapping parentheses.
  * @param syntax - Clean tree providing offsets and the original source.
- * @param legacy - Line findings keyed by the absolute offset of the intermediate assertion.
+ * @param evidence - Existing line findings keyed by offset and lines containing a rationale.
  * @param findings - Destination for syntax-only occurrences.
  * @returns Nothing. A complete legacy match already carries its original metadata.
  */
 function recordSyntaxDoubleCast(file: SourceFile, outer: import("typescript").AssertionExpression, inner: import("typescript").AssertionExpression,
-  type: import("typescript").TypeNode, syntax: import("typescript").SourceFile, legacy: ReadonlyMap<number, Finding>, findings: Finding[]): void {
+  type: import("typescript").TypeNode, syntax: import("typescript").SourceFile,
+  evidence: { legacy: ReadonlyMap<number, Finding>; rationaleLines: ReadonlySet<number> }, findings: Finding[]): void {
   const innerStart = assertionOperatorStart(inner, syntax);
-  const prior = legacy.get(innerStart);
+  const prior = evidence.legacy.get(innerStart);
   const first = syntax.getLineAndCharacterOfPosition(Math.min(innerStart, assertionOperatorStart(outer, syntax)));
   const last = syntax.getLineAndCharacterOfPosition(Math.max(inner.type.end, outer.type.end) - 1);
-  const starts = syntax.getLineStarts();
-  const rationale = [first.line, last.line].some(line => hasDoubleCastTrustBoundaryRationale(syntax.text.slice(starts[line], starts[line + 1])));
+  const rationale = [first.line, last.line].some(line => evidence.rationaleLines.has(line));
   if (prior) {
     if (last.line > first.line) {
       prior.endLine = last.line + 1;
@@ -320,14 +324,11 @@ function assertionOperatorStart(assertion: import("typescript").AsExpression | i
 /**
  * Accept only inline comments that name the trust boundary or validation reason for a double cast.
  *
- * @param rawLine - Raw source line checked for an inline comment and trust-boundary rationale keyword.
- * @returns True when rawLine contains a comment marker and a recognised trust-boundary or validation term.
+ * @param text - Comment contents without delimiters.
+ * @returns True when the comment describes a trust boundary or validation step.
  */
-function hasDoubleCastTrustBoundaryRationale(rawLine: string): boolean {
-  return (
-    /(?:\/\/|\/\*)/.test(rawLine) &&
-    /\b(?:trust boundary|external input|wire format|parser boundary|TS2352|unknown hop|validated|narrowed|type guard|schema)\b/i.test(rawLine)
-  );
+function hasDoubleCastTrustBoundaryRationale(text: string): boolean {
+  return /\b(?:trust boundary|external input|wire format|parser boundary|TS2352|unknown hop|validated|narrowed|type guard|schema)\b/i.test(text);
 }
 
 /**

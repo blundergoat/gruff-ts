@@ -119,6 +119,13 @@ const shared = [input as unknown as A, (input as unknown) as B];
   assert.deepEqual(broken.findings.filter((entry) => entry.ruleId === "modernisation.double-cast").map((entry) => entry.line), [1]);
 });
 
+test("only comment text explains a double cast", () => {
+  const report = analyseFixture('const text = "// validated"; const value = input as unknown as Result;\nconst other = (input as any) as Schema; // TODO');
+  assert.deepEqual(report.findings.filter(row => row.ruleId === "modernisation.double-cast").map(row => row.severity), ["warning", "warning"]);
+  const template = analyseFixture("const label = `line one\n// validated`; const value = input as unknown as Result;");
+  assert.equal(template.findings.find(row => row.ruleId === "modernisation.double-cast")?.severity, "warning");
+});
+
 test("overlapping mixed casts retain both spans and legacy casts credit the final rationale", () => {
   const report = analyseFixture("const value = (<unknown>(x as any)) as\n Result;\nconst other = x as unknown as Box<\n Result>; // trust boundary: validated\n");
   const casts = report.findings.filter(row => row.ruleId === "modernisation.double-cast");

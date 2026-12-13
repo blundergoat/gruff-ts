@@ -81,7 +81,7 @@ test("Git can suppress the leading space on empty context lines", () => {
   assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch: header + "-old\n+new\n" }), ChangedRegionError);
 });
 
-test("stdin paths from Git select only changes inside the nested project", () => {
+test("stdin paths from Git select only changes inside the nested project", { skip: !gitAvailable() }, () => {
   const root = mkdtempSync(join(tmpdir(), "gruff-patch-paths-"));
   try {
     execFileSync("git", ["init", "--quiet", root]);

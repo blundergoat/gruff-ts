@@ -20,6 +20,7 @@ interface CommentScanState {
   isRegex: boolean;
   isRegexEscaped: boolean;
   isRegexCharClass: boolean;
+  templateDepths: number[];
   previousCode: string;
   line: number;
 }
@@ -77,6 +78,14 @@ function advanceCommentRecordScan(source: string, index: number, state: CommentS
       return nextIndex;
     }
   }
+  // Only unquoted code reaches here. A closing substitution resumes its template literal.
+  const depth = state.templateDepths.at(-1);
+  if (depth !== undefined && source[index] === "{") state.templateDepths[state.templateDepths.length - 1] = depth + 1;
+  if (depth !== undefined && source[index] === "}") {
+    state.templateDepths.pop();
+    if (depth === 0) state.quote = "`";
+    else state.templateDepths.push(depth - 1);
+  }
   updateCommentScanPreviousCode(state, source[index] ?? "");
   return index;
 }
@@ -93,6 +102,7 @@ function initialCommentScanState(): CommentScanState {
     isRegex: false,
     isRegexEscaped: false,
     isRegexCharClass: false,
+    templateDepths: [],
     previousCode: "",
     line: 1,
   };
@@ -139,6 +149,12 @@ function advanceCommentScanLine(state: CommentScanState): void {
  * @returns `index` when the lexer is inside a string or template, so the character is neither code nor a comment; otherwise undefined
  */
 function scanQuotedCommentStep(source: string, index: number, state: CommentScanState): number | undefined {
+  if (state.quote === "`" && !state.isEscaped && source.startsWith("${", index)) {
+    state.templateDepths.push(0);
+    state.previousCode = "{";
+    state.quote = undefined;
+    return index + 1;
+  }
   return scanActiveQuotedCommentState(state, source[index] ?? "") ? index : undefined;
 }
 

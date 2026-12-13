@@ -170,6 +170,23 @@ test("warns on retired and misspelled Gruff IDs in comments while ignoring strin
   );
 });
 
+test("missing external operands keep launch policy for valid local files", () => {
+  const report = analyseProject({
+    "nested/package.json": "{}",
+    "nested/app.ts": "export const value = 1;\n",
+  }, { paths: ["nested/app.ts", "../missing-external/file.ts"], config: { paths: { ignore: ["nested/**"] } } });
+  assert.equal(report.paths.analysedFiles, 0);
+});
+
+test("template expressions contain real comments while template text stays literal", () => {
+  const report = analyseFixture([
+    'const text = `// gruff: disable=docs.literal ${',
+    '  { label: /* gruff: disable=docs.typo */ `nested ${ /* gruff: disable=docs.other */ value }` }.label',
+    '} // gruff: disable=docs.literal`;',
+  ].join("\n"));
+  assert.deepEqual(report.diagnostics.map(row => row.line), [2, 2]);
+});
+
 test("unknown suppressions use each physical line of a block comment", () => {
   const report = analyseFixture(["/*", " * gruff: disable=docs.first-typo", " * gruff: disable-next=docs.second-typo", " */", 'const example = "gruff: disable=docs.other";'].join("\r\n"));
   assert.deepEqual(report.diagnostics.map((row) => row.line), [2, 3]);

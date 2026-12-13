@@ -154,10 +154,11 @@ npx gruff-ts analyse . --no-baseline --include-pillar security,sensitive-data --
 
 ## Configuration
 
-To exclude generated files, optionally create `.gruff-ts.yaml` in the project root.
+To exclude generated files, create `.gruff-ts.yaml` in the project root and add the generated directory to `paths.ignore` before scanning.
 
 ```bash
 npx gruff-ts init
+# Add generated/** to paths.ignore in .gruff-ts.yaml.
 npx gruff-ts summary .
 ```
 
