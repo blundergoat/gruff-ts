@@ -1,9 +1,7 @@
 // Shared syntax reading for the timing-comparison, JWT verify-bypass and plaintext-transport rules.
 //
-// The three rules read one function body, or the module's top level, at a time. A name resolves to the one value the
-// code gives it: a `const`, or a `let` or `var` that nothing in the file assigns again, declared in the function that
-// reads it or in an enclosing one. Import and `require` bindings resolve to the module they load, so `jwt.decode` after
-// `import jwt from "jsonwebtoken"` reads as `jsonwebtoken.decode`.
+// Rules visit each function or module once. Lookup also follows the blocks inside each visit, so a nested
+// declaration can hide an outer one without changing which calls or returns belong to the function.
 import { createRequire } from "node:module";
 
 // Syntax-only TypeScript/JavaScript parser (ADR-012): the rules walk the shared parse and never type-check.
@@ -25,11 +23,8 @@ const NAME_WORD = /[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g;
 // How many names a rule follows from a use back to the value that names it.
 export const MAX_NAME_HOPS = 3;
 
-// The names one scope declares, and how often each is declared.
-interface ScopeTable {
-  bindings: Map<string, { count: number; value: TsExpression | undefined }>;
-  parameters: Set<string>;
-}
+// An ambiguous declaration still occupies its name and stops lookup from falling through to an outer binding.
+type ScopeTable = Map<string, TsNode | undefined>;
 
 /**
  * Give the TypeScript syntax API the rules share, loaded once through the module's CommonJS entry.
@@ -108,14 +103,14 @@ export function walkScope(scope: TsNode, visit: (node: TsNode) => void): void {
 }
 
 /**
- * Find the scope a node belongs to.
+ * Find the owner of a `var` declaration. A static block or namespace keeps its own variables even inside a function.
  *
  * @param node - any node below the source file
- * @returns The nearest enclosing function-like node or the source file; undefined for the source file itself.
+ * @returns The nearest function, static block, module block or source file, or undefined at the root.
  */
 export function enclosingScope(node: TsNode): TsNode | undefined {
   let current = node.parent as TsNode | undefined;
-  while (current && !isScopeNode(current)) {
+  while (current && !isScopeNode(current) && !typescriptSyntax.isClassStaticBlockDeclaration(current) && !typescriptSyntax.isModuleBlock(current)) {
     current = current.parent;
   }
   return current;
@@ -278,69 +273,101 @@ function requiredPath(expr: TsNode): string | undefined {
 
 /**
  * Resolves the names used by the security rules from one shared syntax tree.
- * Import aliases and reassigned names are indexed up front. Parameter and declaration tables are cached when a scope is first queried.
- * A local binding can hide an import or outer value even when its own value is unknown.
+ * Index declarations before resolving writes so a closure can reassign a variable declared later in the file.
+ * Local bindings hide outer values even when the rule cannot determine their initializers.
  */
 export class ScopeReader {
   private readonly tables = new Map<TsNode, ScopeTable>();
   private readonly aliases: Map<string, string>;
-  private readonly reassigned: Set<string>;
+  private readonly reassigned = new Set<string>();
+  private readonly writtenDeclarations = new Set<TsNode>();
 
   /**
-   * Prepare to read one file.
+   * Index each binding and direct write in the shared parse.
    *
-   * @param sourceFile - parsed file whose imports and scopes are read
+   * @param sourceFile - module whose declarations, imports and writes share node identity
    */
   public constructor(private readonly sourceFile: TsSourceFile) {
     this.aliases = importAliases(sourceFile);
-    this.reassigned = reassignedNames(sourceFile);
+    const writes: import("typescript").Identifier[] = [];
+    /**
+     * Defer writes until all declarations are known.
+     *
+     * @param node - syntax node in this file
+     * @returns Nothing. Updates the binding tables and collects write targets.
+     */
+    const visit = (node: TsNode): void => {
+      this.recordBinding(node);
+      const target = reassignedIdentifier(node);
+      if (target) writes.push(target);
+      typescriptSyntax.forEachChild(node, visit);
+    };
+    typescriptSyntax.forEachChild(sourceFile, visit);
+    for (const target of writes) {
+      this.reassigned.add(target.text);
+      const declaration = this.declarationOf(target.text, target);
+      if (declaration) this.writtenDeclarations.add(declaration);
+    }
   }
 
   /**
-   * Checks whether the file writes to a name after its declaration.
+   * Check for writes to the binding visible at a use. Unresolved names keep the conservative file-wide check.
    *
-   * @param name - Name whose stability a rule needs to establish.
-   * @returns True if the file assigns to the name or changes it with an increment or decrement.
+   * @param name - local spelling of the binding
+   * @param reader - use that selects a declaration, omitted for a file-wide check
+   * @returns True if the binding can change through a direct assignment, increment or decrement.
    */
-  public isReassigned(name: string): boolean {
-    return this.reassigned.has(name);
+  public isReassigned(name: string, reader?: TsNode): boolean {
+    if (!this.reassigned.has(name)) return false;
+    const declaration = reader && this.declarationOf(name, reader);
+    return !declaration || this.writtenDeclarations.has(declaration);
   }
 
   /**
-   * Give the one value a name holds where `reader` reads it.
+   * Find the nearest declaration visible at a use, including parameters and bindings without initializers.
    *
-   * @param name - the identifier's text
-   * @param reader - the node that reads the name, which selects the scopes searched
-   * @returns The value of a `const`, or of a `let` or `var` that nothing in the file assigns; undefined for a parameter,
-   * an import, a name declared twice in one scope, or a name no enclosing scope declares.
+   * @param name - local spelling at the use
+   * @param reader - node whose ancestors determine which bindings are visible
+   * @returns The declaration node, or undefined for an absent or ambiguous binding.
    */
-  public valueOf(name: string, reader: TsNode): TsExpression | undefined {
-    for (let scope = enclosingScope(reader); scope; scope = enclosingScope(scope)) {
-      const table = this.table(scope);
-      if (table.parameters.has(name)) {
-        // A parameter hides any value of the same name outside this function.
-        return undefined;
-      }
-      const binding = table.bindings.get(name);
-      if (binding) {
-        const initializer = binding.value;
-        return initializer && (isConstInitializer(initializer) || !this.reassigned.has(name)) ? initializer : undefined;
-      }
+  public declarationOf(name: string, reader: TsNode): TsNode | undefined {
+    for (let owner = reader.parent; owner; owner = owner.parent) {
+      const table = this.tables.get(owner);
+      if (table?.has(name)) return table.get(name);
     }
     return undefined;
   }
 
   /**
+   * Read a simple variable's initializer when the binding keeps that value.
+   *
+   * @param name - local spelling at the use
+   * @param reader - node that reads the variable
+   * @returns The initializer, or undefined for an unknown, destructured or reassigned value.
+   */
+  public valueOf(name: string, reader: TsNode): TsExpression | undefined {
+    const declaration = this.declarationOf(name, reader);
+    if (!declaration || !typescriptSyntax.isVariableDeclaration(declaration) || !typescriptSyntax.isIdentifier(declaration.name)) {
+      return undefined;
+    }
+    const initializer = declaration.initializer;
+    return initializer && (isConstInitializer(initializer) || !this.writtenDeclarations.has(declaration)) ? initializer : undefined;
+  }
+
+  /**
    * Spell the module path a callee or receiver names, such as `jsonwebtoken.decode` for `jwt.decode`.
-   * A name a function declares or takes as a parameter shadows an import of the same name and keeps its own spelling.
+   * A shadowed import has no module path. Its local spelling can itself be a recognised module name.
    *
    * @param expr - a callee, receiver or constructor expression
-   * @returns The dotted path, or undefined when the expression is not a chain of names.
+   * @returns The dotted path, or undefined for a shadowed import or an expression that is not a chain of names.
    */
   public qualifiedName(expr: TsNode): string | undefined {
     const node = unwrap(expr);
     if (typescriptSyntax.isIdentifier(node)) {
-      return this.isFunctionLocal(node.text, node) ? node.text : (this.aliases.get(node.text) ?? node.text);
+      const alias = this.aliases.get(node.text);
+      if (!alias) return node.text;
+      const declaration = this.declarationOf(node.text, node);
+      return declaration && declaration === this.tables.get(this.sourceFile)?.get(node.text) ? alias : undefined;
     }
     if (typescriptSyntax.isPropertyAccessExpression(node)) {
       const head = this.qualifiedName(node.expression);
@@ -354,149 +381,90 @@ export class ScopeReader {
   }
 
   /**
-   * Say whether a function between `reader` and the module declares the name or takes it as a parameter.
+   * Record each name in its lexical owner, keeping duplicate declarations ambiguous.
    *
-   * @param name - the identifier's text
-   * @param reader - the node that reads the name
-   * @returns True when a function-level declaration hides any module-level binding of the name.
+   * @param node - candidate declaration in the file
+   * @returns Nothing. Nodes without bindings leave the tables unchanged.
    */
-  private isFunctionLocal(name: string, reader: TsNode): boolean {
-    for (let scope = enclosingScope(reader); scope && scope !== this.sourceFile; scope = enclosingScope(scope)) {
-      const table = this.table(scope);
-      if (table.parameters.has(name) || table.bindings.has(name)) {
-        return true;
-      }
+  private recordBinding(node: TsNode): void {
+    const names = declaredNames(node);
+    if (!names) return;
+    const owner = bindingOwner(node);
+    if (!owner) return;
+    const table = this.tables.get(owner) ?? new Map<string, TsNode | undefined>();
+    this.tables.set(owner, table);
+    for (const name of names) {
+      const previous = table.get(name);
+      // Overload signatures describe the implementation that follows them.
+      const overload = previous && typescriptSyntax.isFunctionDeclaration(previous) && !previous.body && typescriptSyntax.isFunctionDeclaration(node);
+      table.set(name, table.has(name) && !overload ? undefined : node);
     }
-    return false;
-  }
-
-  /**
-   * Build, once per scope, the names the scope declares and the parameters it takes.
-   *
-   * @param scope - a node `isScopeNode` accepts
-   * @returns The scope's table.
-   */
-  private table(scope: TsNode): ScopeTable {
-    const cached = this.tables.get(scope);
-    if (cached) {
-      return cached;
-    }
-    const table: ScopeTable = { bindings: new Map(), parameters: new Set() };
-    if (!typescriptSyntax.isSourceFile(scope)) {
-      for (const parameter of (scope as import("typescript").SignatureDeclarationBase).parameters) {
-        boundNames(parameter.name, table.parameters);
-      }
-    }
-    walkScope(scope, (node) => recordBinding(node, table));
-    this.tables.set(scope, table);
-    return table;
   }
 }
 
 /**
- * Note each name one owned node declares, and the value it gives when there is one.
+ * Locate the scope where a declaration is visible. A loop owns its header and a switch shares one case block.
  *
- * @param node - a node the scope owns
- * @param table - the scope's table, which receives the bindings
- * @returns Nothing.
+ * @param node - declaration with at least one bound name
+ * @returns The owner for lexical lookup, or undefined outside a parsed file.
  */
-function recordBinding(node: TsNode, table: ScopeTable): void {
-  for (const [name, assigned] of givenValues(node)) {
-    const binding = table.bindings.get(name) ?? { count: 0, value: undefined };
-    binding.count += 1;
-    // A second declaration makes the value depend on which one ran, so the name holds no one value.
-    binding.value = binding.count === 1 ? assigned : undefined;
-    table.bindings.set(name, binding);
+function bindingOwner(node: TsNode): TsNode | undefined {
+  if (typescriptSyntax.isParameter(node)) return node.parent;
+  if (typescriptSyntax.isFunctionExpression(node) || typescriptSyntax.isClassExpression(node)) return node;
+  if (typescriptSyntax.isVariableDeclaration(node) && typescriptSyntax.isVariableDeclarationList(node.parent)
+    && (node.parent.flags & typescriptSyntax.NodeFlags.BlockScoped) === 0) {
+    return enclosingScope(node);
   }
+  return typescriptSyntax.findAncestor(node.parent, (owner) =>
+    isScopeNode(owner) || typescriptSyntax.isBlock(owner) || typescriptSyntax.isModuleBlock(owner) ||
+    typescriptSyntax.isCaseBlock(owner) || typescriptSyntax.isCatchClause(owner) ||
+    typescriptSyntax.isForStatement(owner) || typescriptSyntax.isForInStatement(owner) || typescriptSyntax.isForOfStatement(owner));
 }
 
 /**
- * List the names one node declares. Assignments are collected file-wide by `reassignedNames`.
+ * Include names that hide an outer declaration even when the rule cannot read their values.
  *
- * @param node - a node a scope owns
- * @returns Name and value pairs: a plain `let`, `var` or `const` gives its initializer, and a destructuring declaration,
- * nested function, class or import gives undefined, which the rules never follow.
+ * @param node - possible declaration or parameter
+ * @returns Local names, or undefined when the node introduces no binding.
  */
-function givenValues(node: TsNode): Array<[string, TsExpression | undefined]> {
-  if (typescriptSyntax.isVariableDeclaration(node)) {
-    if (typescriptSyntax.isIdentifier(node.name)) {
-      return [[node.name.text, node.initializer]];
-    }
+function declaredNames(node: TsNode): string[] | undefined {
+  if (typescriptSyntax.isVariableDeclaration(node) || typescriptSyntax.isParameter(node)) {
+    if (typescriptSyntax.isIdentifier(node.name)) return [node.name.text];
     const names = new Set<string>();
     boundNames(node.name, names);
-    return [...names].map((name) => [name, undefined]);
+    return [...names];
   }
-  const declared = declaredName(node);
-  return declared === undefined ? [] : [[declared, undefined]];
+  const declares =
+    typescriptSyntax.isFunctionDeclaration(node) || typescriptSyntax.isFunctionExpression(node) ||
+    typescriptSyntax.isClassDeclaration(node) || typescriptSyntax.isClassExpression(node) ||
+    typescriptSyntax.isImportClause(node) || typescriptSyntax.isNamespaceImport(node) ||
+    typescriptSyntax.isImportSpecifier(node) || typescriptSyntax.isImportEqualsDeclaration(node);
+  return declares && node.name ? [node.name.text] : undefined;
 }
 
 /**
  * Name the identifier an assignment, compound assignment, increment or decrement changes.
  *
  * @param node - any node of the file
- * @returns The changed identifier's text, or undefined for any other node.
+ * @returns The write target with its lexical context, or undefined for any other node.
  */
-function reassignedName(node: TsNode): string | undefined {
+function reassignedIdentifier(node: TsNode): import("typescript").Identifier | undefined {
   if (typescriptSyntax.isBinaryExpression(node) && isAssignment(node.operatorToken.kind)) {
     const target = unwrap(node.left);
-    return typescriptSyntax.isIdentifier(target) ? target.text : undefined;
+    return typescriptSyntax.isIdentifier(target) ? target : undefined;
   }
   // Only `++` and `--` change their operand; a guard such as `!url` or a negation such as `-delta` only reads it.
   if ((typescriptSyntax.isPrefixUnaryExpression(node) || typescriptSyntax.isPostfixUnaryExpression(node)) && typescriptSyntax.isIdentifier(node.operand)
     && (node.operator === typescriptSyntax.SyntaxKind.PlusPlusToken || node.operator === typescriptSyntax.SyntaxKind.MinusMinusToken)) {
-    return node.operand.text;
+    return node.operand;
   }
   return undefined;
 }
 
 /**
- * Name the identifier a nested function, class or import declares.
- *
- * @param node - a node a scope owns
- * @returns The declared name, or undefined for any other node.
- */
-function declaredName(node: TsNode): string | undefined {
-  const declares =
-    typescriptSyntax.isFunctionDeclaration(node) ||
-    typescriptSyntax.isClassDeclaration(node) ||
-    typescriptSyntax.isImportClause(node) ||
-    typescriptSyntax.isNamespaceImport(node) ||
-    typescriptSyntax.isImportSpecifier(node) ||
-    typescriptSyntax.isImportEqualsDeclaration(node);
-  return declares ? node.name?.text : undefined;
-}
-
-/**
- * Collect every name an assignment, compound assignment, increment or decrement changes anywhere in a file.
- * A function can assign a name an enclosing scope declares, so the names are matched by text, whichever binding they
- * change. `valueOf` still follows a `const` whose name is here, because nothing can assign a `const`.
- *
- * @param sourceFile - parsed file
- * @returns The changed names, whichever scope changes them.
- */
-function reassignedNames(sourceFile: TsSourceFile): Set<string> {
-  const names = new Set<string>();
-  /**
-   * Note the name a node changes, then read its children.
-   *
-   * @param node - any node of the file
-   * @returns Nothing.
-   */
-  const visit = (node: TsNode): void => {
-    const changed = reassignedName(node);
-    if (changed !== undefined) {
-      names.add(changed);
-    }
-    typescriptSyntax.forEachChild(node, visit);
-  };
-  typescriptSyntax.forEachChild(sourceFile, visit);
-  return names;
-}
-
-/**
  * Say whether an initializer belongs to a `const` declaration, which no assignment can replace.
  *
- * @param initializer - an initializer `givenValues` recorded
+ * @param initializer - value assigned by a variable declaration
  * @returns True when the declaration list that gives the initializer is `const`.
  */
 function isConstInitializer(initializer: TsExpression): boolean {
@@ -521,7 +489,7 @@ function isAssignment(kind: import("typescript").SyntaxKind): boolean {
  * @param names - set that receives each declared identifier
  * @returns Nothing.
  */
-function boundNames(name: import("typescript").BindingName, names: Set<string>): void {
+export function boundNames(name: import("typescript").BindingName, names: Set<string>): void {
   if (typescriptSyntax.isIdentifier(name)) {
     names.add(name.text);
     return;

@@ -6,7 +6,7 @@
 // Header-only reads and calls from the browser-oriented jwt-decode package are outside this rule.
 import type { SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
-import { findingLocation, MAX_NAME_HOPS, nameWords, ScopeReader, scopeRoots, syntax, unwrap, walkScope } from "./security-rubric-scopes.ts";
+import { boundNames, findingLocation, MAX_NAME_HOPS, nameWords, ScopeReader, scopeRoots, syntax, unwrap, walkScope } from "./security-rubric-scopes.ts";
 import type { TsCallExpression, TsNode, TsSourceFile } from "./security-rubric-scopes.ts";
 import type { Finding } from "./types.ts";
 
@@ -170,7 +170,7 @@ function allowsNoneAlgorithm(algorithms: TsNode | undefined, scopes: ScopeReader
  * @param call - the unverified decode
  * @param scope - the function or module that makes the call
  * @param reads - token calls owned by the scope
- * @param scopes - name reader for checking whether the token is reassigned
+ * @param scopes - resolves claims and token references in the shared parse
  * @returns True if the claims are never read, logged, or used only in a matching verification key argument.
  */
 function claimsStayInLogOrKeyLookup(call: TsCallExpression, scope: TsNode, reads: TokenRead[], scopes: ScopeReader): boolean {
@@ -180,9 +180,7 @@ function claimsStayInLogOrKeyLookup(call: TsCallExpression, scope: TsNode, reads
   const declaration = bindingDeclaration(call);
   // With no bound result and no recognized use above, the rule cannot show that the claims stay in logging or key lookup.
   if (!declaration) return false;
-  const names = new Set<string>();
-  collectBoundNames(declaration.name, names);
-  return namedReads(scope, names, declaration).every((read) => isLoggedValue(read, scope) || keys.some((key) => isWithin(read, key)));
+  return namedReads(scope, declaration, scopes).every((read) => isLoggedValue(read, scope) || keys.some((key) => isWithin(read, key)));
 }
 
 /**
@@ -191,18 +189,20 @@ function claimsStayInLogOrKeyLookup(call: TsCallExpression, scope: TsNode, reads
  *
  * @param decode - the unverified decode and its token argument
  * @param reads - other JWT calls in the same function or module
- * @param scopes - name reader used to exclude reassigned token names
+ * @param scopes - identifies the token binding and writes to it
  * @returns Key argument nodes for matching verification calls.
  */
 function verificationKeys(decode: TsCallExpression, reads: TokenRead[], scopes: ScopeReader): TsNode[] {
   const token = decode.arguments[0] && unwrap(decode.arguments[0]);
-  if (!token || !typescriptSyntax.isIdentifier(token) || scopes.isReassigned(token.text)) return [];
+  if (!token || !typescriptSyntax.isIdentifier(token) || scopes.isReassigned(token.text, token)) return [];
+  const declaration = scopes.declarationOf(token.text, token);
   const block = typescriptSyntax.findAncestor(decode, typescriptSyntax.isBlock);
   return reads.flatMap(({ call, kind, target }) => {
     if (kind !== VERIFIED || (target !== OPTION_VERIFY_CALL && target !== "jose.jwtVerify")) return [];
     const [input, key] = call.arguments;
     const verifiedToken = input && unwrap(input);
     return key && verifiedToken && typescriptSyntax.isIdentifier(verifiedToken) && verifiedToken.text === token.text
+      && scopes.declarationOf(verifiedToken.text, verifiedToken) === declaration
       && typescriptSyntax.findAncestor(call, typescriptSyntax.isBlock) === block ? [key] : [];
   });
 }
@@ -235,33 +235,16 @@ function isPropertyReadOf(node: TsNode, receiver: TsNode): boolean {
 }
 
 /**
- * Collect every identifier a binding name declares, destructuring patterns included.
- *
- * @param name - a variable binding name
- * @param names - set that receives each declared identifier
- * @returns Nothing.
- */
-function collectBoundNames(name: import("typescript").BindingName, names: Set<string>): void {
-  if (typescriptSyntax.isIdentifier(name)) {
-    names.add(name.text);
-    return;
-  }
-  for (const element of name.elements) {
-    if (!typescriptSyntax.isOmittedExpression(element)) {
-      collectBoundNames(element.name, names);
-    }
-  }
-}
-
-/**
- * List every read of the bound names in a scope, nested functions included, apart from the binding itself.
+ * Include captures by nested functions but skip uses that resolve to another declaration.
  *
  * @param scope - the function or module that binds the names
- * @param names - names the declaration binds
  * @param declaration - the binding declaration, whose own names are not reads
- * @returns Identifier nodes that read one of the names.
+ * @param scopes - resolves each candidate read at its use site
+ * @returns Reads of this declaration, including ambiguous references that could still refer to it.
  */
-function namedReads(scope: TsNode, names: Set<string>, declaration: TsNode): TsNode[] {
+function namedReads(scope: TsNode, declaration: import("typescript").VariableDeclaration, scopes: ScopeReader): TsNode[] {
+  const names = new Set<string>();
+  boundNames(declaration.name, names);
   const reads: TsNode[] = [];
   /**
    * Keep a node that reads one of the names, then read its children.
@@ -271,7 +254,8 @@ function namedReads(scope: TsNode, names: Set<string>, declaration: TsNode): TsN
    */
   const visit = (node: TsNode): void => {
     if (typescriptSyntax.isIdentifier(node) && names.has(node.text) && isReference(node) && !isWithin(node, declaration)) {
-      reads.push(node);
+      const binding = scopes.declarationOf(node.text, node);
+      if (!binding || binding === declaration) reads.push(node);
     }
     typescriptSyntax.forEachChild(node, visit);
   };

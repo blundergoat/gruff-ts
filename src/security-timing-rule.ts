@@ -89,41 +89,40 @@ function equalityOperator(node: TsNode): string | undefined {
 /**
  * Find the digest each top-level function returns, so a call to it counts as computing that digest.
  *
- * @param sourceFile - parsed file; only its top-level function declarations and function-valued constants are read
+ * @param sourceFile - parsed file containing the module's helper declarations
  * @param scopes - name reader for the file
- * @returns The strongest digest each such function returns, by name, leaving out functions that return none.
+ * @returns The strongest digest by declaration, so a local name cannot inherit a module helper's result.
  */
-function helperDigests(sourceFile: TsSourceFile, scopes: ScopeReader): Map<string, DigestKind> {
+function helperDigests(sourceFile: TsSourceFile, scopes: ScopeReader): Map<TsNode, DigestKind> {
   const reader = new DigestReader(scopes, undefined);
-  const helpers = new Map<string, DigestKind>();
-  for (const [name, body] of topLevelFunctions(sourceFile)) {
+  const helpers = new Map<TsNode, DigestKind>();
+  for (const [declaration, body] of topLevelFunctions(sourceFile)) {
     const kinds = returnedValues(body).map((returned) => reader.digest(returned, MAX_NAME_HOPS));
     const strongest = kinds.reduce<DigestKind | undefined>((best, kind) => strongerDigest(best, kind), undefined);
     if (strongest !== undefined) {
-      helpers.set(name, strongest);
+      helpers.set(declaration, strongest);
     }
   }
   return helpers;
 }
 
 /**
- * List the file's top-level functions: function declarations and `const` names given a function or arrow function.
- * Both spellings are read because helper modules write a digest helper either way, and a declaration without a body
- * is an overload signature, which returns nothing to read.
+ * Pair each helper with its declaration because a call resolves to the variable that holds an arrow or function expression.
+ * Skip overload signatures because only the implementation has returns to inspect.
  *
  * @param sourceFile - parsed file
- * @returns Name and function node pairs in source order.
+ * @returns Declaration and function pairs in source order, excluding overload signatures.
  */
-function topLevelFunctions(sourceFile: TsSourceFile): Array<[string, TsNode]> {
-  const functions: Array<[string, TsNode]> = [];
+function topLevelFunctions(sourceFile: TsSourceFile): Array<[TsNode, TsNode]> {
+  const functions: Array<[TsNode, TsNode]> = [];
   for (const statement of sourceFile.statements) {
     if (typescriptSyntax.isFunctionDeclaration(statement) && statement.name && statement.body) {
-      functions.push([statement.name.text, statement]);
+      functions.push([statement, statement]);
     } else if (typescriptSyntax.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations) {
         const initializer = declaration.initializer ? unwrap(declaration.initializer) : undefined;
         if (typescriptSyntax.isIdentifier(declaration.name) && initializer && (typescriptSyntax.isArrowFunction(initializer) || typescriptSyntax.isFunctionExpression(initializer))) {
-          functions.push([declaration.name.text, initializer]);
+          functions.push([declaration, initializer]);
         }
       }
     }
@@ -177,7 +176,7 @@ class DigestReader {
    */
   public constructor(
     private readonly scopes: ScopeReader,
-    private readonly helpers: ReadonlyMap<string, DigestKind> | undefined,
+    private readonly helpers: ReadonlyMap<TsNode, DigestKind> | undefined,
   ) {}
 
   /**
@@ -253,7 +252,9 @@ class DigestReader {
     if (RECODING_CALLS.has(name) && firstArgument) {
       return this.digest(firstArgument, hops);
     }
-    return typescriptSyntax.isIdentifier(callee) ? this.helpers?.get(callee.text) : undefined;
+    if (!this.helpers || !typescriptSyntax.isIdentifier(callee) || this.scopes.isReassigned(callee.text, callee)) return undefined;
+    const declaration = this.scopes.declarationOf(callee.text, callee);
+    return declaration && this.helpers.get(declaration);
   }
 
   /**

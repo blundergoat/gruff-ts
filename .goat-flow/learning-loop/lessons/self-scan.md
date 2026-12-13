@@ -1,6 +1,6 @@
 ---
 category: self-scan
-last_reviewed: 2026-10-03
+last_reviewed: 2026-12-13
 ---
 
 # Self-scan lessons
@@ -35,6 +35,11 @@ Split out of `verification.md` on 2026-10-03 when that bucket came within 102 by
 ## Lesson: self-scan comment fixes need context-marker words
 
 **Created:** 2026-05-31
+**Decision changed:** When revising a complex helper's JSDoc, preserve the reason for its branches. Check the edited file with `--fail-on=advisory` even when its tests pass.
+
+**Prevention:** State the contract, side effect or reason for a branch in the declaration's leading comment. For stacked `//` comments, put the terms the rule checks (`contract`, `stable`, `throws`, `spawns`, `filesystem`) on the final line when they apply. Rerun the full self-scan before close-out.
+
+**Example:** On 2026-12-13, describing the pair returned by `src/security-timing-rule.ts` at `topLevelFunctions` triggered `docs.missing-why-for-complex-code`. The comment now explains why the pair matters. For an arrow function, the call resolves to the variable while the initializer supplies the return values.
 
 **What happened:** A first self-scan cleanup added leading comments and removed most findings, but the follow-up scan still reported context-doc gaps because the comments did not include the rule's expected contract, throws, or side-effect vocabulary.
 
@@ -49,8 +54,6 @@ Split out of `verification.md` on 2026-10-03 when that bucket came within 102 by
 **Release clarity recurrence, 2026-11-22:** A comment rewrite preserved the parsed code but removed invariant markers from report helpers. An example also spelled out an ESLint directive and was read as a live suppression. In `src/analyser.ts` at `reportFromRun` and `src/inline-suppressions.ts` at `applyInlineSuppressions`, state the report invariant and describe the directive in prose.
 
 **Evidence:** `src/changed-regions.ts` + `(search: "function parseChangedRanges")` and `(search: "function gitOutput")`; `src/test-fixtures.ts` + `(search: "function analyseProject")`; `src/baseline-and-project.test.ts` + `(search: "function assertBaselineRoundTrip")`; `src/sensitive-data-rules.test.ts` + `(search: "short masks stay opaque because")`; `src/sensitive-data-rules.ts` + `(search: "24-character threshold")`; `src/security-flow-rules.test.ts` + `(search: "Stable fixture contract")`; `src/history-scope.test.ts` + `(search: "spawns filtered commands")`; `src/complexity-metrics.test.ts` + `(search: "Stable fixture contract")`; `src/complexity-metrics.ts` + `(search: "It reports one deterministic breakdown")`.
-
-**Prevention:** When adding comments to clear self-scan documentation findings, include the relevant marker word in the declaration's leading comment (`contract`/`stable`, `throws`, `spawns`, `filesystem`, etc.). For stacked `//` comments, put every applicable vocabulary on the final line, then rerun the full self-scan before close-out.
 
 ## Lesson: targeted self-scan fixes still need comment-quality review
 

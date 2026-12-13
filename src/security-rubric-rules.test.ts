@@ -366,6 +366,51 @@ test("timing-safe comparison reports computed MACs and secret hashes and stays q
   assert.deepEqual(finding?.metadata, { comparison: "===", digest: "hmac" });
 });
 
+test("timing comparisons use the module helper only where its binding is visible", () => {
+  const source = `import { createHmac } from "node:crypto";
+function sign(value: string): string;
+function sign(value) {
+  if (value) return createHmac("sha256", key).update(value).digest("hex");
+  return "";
+}
+function callback(sign, value) {
+  return sign(value) === value;
+}
+function local(value) {
+  function sign(text) { return text.trim(); }
+  return sign(value) === value;
+}
+function check(value) {
+  if (preview) {
+    const sign = text => text.trim();
+    return sign(value) === value;
+  }
+  return sign(value) === value; // fires
+}
+const named = function sign(node) { return node.isRoot || sign(node.parent) === node.expected; };
+sign(input) === received; // fires
+const compute = value => createHmac("sha256", key).update(value).digest("hex");
+function compare({ compute }, value) { return compute(value) === value; }
+compute(input) === received; // fires
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), TIMING), firingLines(source));
+});
+
+test("timing comparisons ignore a shadowed namespace and a replaced helper", () => {
+  const source = `import * as crypto from "node:crypto";
+function preview(crypto, text) {
+  return crypto.createHmac(text).digest() === text;
+}
+const sign = text => crypto.createHmac("sha256", key).update(text).digest("hex");
+let format = text => crypto.createHmac("sha256", key).update(text).digest("hex");
+format = text => text.trim();
+function rename(sign) { sign = other; return sign; }
+format(input) === input;
+sign(input) === received; // fires
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), TIMING), firingLines(source));
+});
+
 test("JWT verify-bypass reports unsigned and unverified claims and stays quiet on verified, logged and header reads", () => {
   const report = analyseFixture(JWT_SOURCE);
   assert.deepEqual(ruleLines(report, JWT), firingLines(JWT_SOURCE));
@@ -374,12 +419,116 @@ test("JWT verify-bypass reports unsigned and unverified claims and stays quiet o
   assert.equal(messages[3], "`jsonwebtoken.decode(...)` reads JWT claims without verifying the signature, and this code uses them beyond logging.");
 });
 
+test("JWT reads distinguish shadowing from a closure that captures the original claims", () => {
+  const source = `import { decodeJwt } from "jose";
+function labels(token, rows) {
+  const claims = decodeJwt(token);
+  console.log(claims);
+  return rows.map(claims => claims.label);
+}
+function names(token, rows) {
+  const claims = decodeJwt(token); // fires
+  console.log(claims);
+  return rows.map(row => claims[row.id]);
+}
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), JWT), firingLines(source));
+});
+
+test("JWT key lookup ignores writes to unrelated parameters with the same name", () => {
+  const source = `import { decodeJwt, jwtVerify } from "jose";
+function read(token, keys) {
+  const { iss } = decodeJwt(token);
+  return jwtVerify(token, keys.get(iss));
+}
+function clean(token) { token = token.trim(); return token; }
+function replace(token, keys) {
+  const { iss } = decodeJwt(token); // fires
+  token = next;
+  return jwtVerify(token, keys.get(iss));
+}
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), JWT), firingLines(source));
+});
+
 test("plaintext transport reports remote http:// requests and stays quiet on TLS, loopback, placeholders and inert literals", () => {
   const report = analyseFixture(PLAINTEXT_SOURCE);
   assert.deepEqual(ruleLines(report, PLAINTEXT), firingLines(PLAINTEXT_SOURCE));
   const payments = report.findings.find((entry) => entry.ruleId === PLAINTEXT && entry.metadata["host"] === "payments.example.net");
   assert.deepEqual(payments?.metadata, { host: "payments.example.net", sink: "axios.get" });
   assert.equal(JSON.stringify(report.findings).includes("card=4111"), false);
+});
+
+test("requests use the nearest block binding, including inside a closure", () => {
+  const source = `const url = "http://localhost/";
+if (enabled) {
+  const url = "http://remote.example/";
+  fetch(url); // fires
+  queueMicrotask(() => fetch(url)); // fires
+}
+fetch(url);
+function load(url) {
+  if (enabled) {
+    let url = "http://inner.example/";
+    fetch(url); // fires
+  }
+  fetch(url);
+}
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), PLAINTEXT), firingLines(source));
+});
+
+test("loop, catch and switch bindings shadow an import only inside their scope", () => {
+  const source = `import { get as request } from "node:http";
+const url = "http://remote.example/";
+for (const request of callbacks) request(url);
+try { run(); } catch (request) { request(url); }
+switch (mode) {
+  case "local":
+    const request = callback;
+    request(url);
+}
+request(url); // fires
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), PLAINTEXT), firingLines(source));
+});
+
+test("only writes to the same binding invalidate a mutable initializer", () => {
+  const source = `let url = "http://outer.example/";
+if (enabled) {
+  let url = "http://inner.example/";
+  url = next;
+  fetch(url);
+}
+fetch(url); // fires
+function load() {
+  if (enabled) { var endpoint = "http://shared.example/"; }
+  fetch(endpoint); // fires
+  function change() { target = next; }
+  let target = "http://changed.example/";
+  change();
+  fetch(target);
+}
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), PLAINTEXT), firingLines(source));
+});
+
+test("var stays inside a class static block or a TypeScript namespace", () => {
+  const source = `const url = "http://outside.example/";
+class Client {
+  static {
+    var url = "http://class.example/";
+    fetch(url);
+  }
+}
+namespace Preview {
+  var url = "http://namespace.example/";
+  fetch(url);
+}
+fetch(url);
+`;
+  const requests = analyseFixture(source).findings.filter((finding) => finding.ruleId === PLAINTEXT);
+  assert.deepEqual(requests.map((finding) => finding.metadata["host"]), ["class.example", "namespace.example", "outside.example"]);
 });
 
 // Distinct call sites can share a fingerprint. Columns keep those occurrences visible to the report and baseline.
