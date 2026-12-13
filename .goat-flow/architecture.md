@@ -23,7 +23,7 @@ Twelve command surfaces are registered in `src/cli-program.ts`:`buildProgram`:
 - **`report`** - same pipeline, render-only output (`html` or `json`), optionally write to disk via `--output`; HTML uses the self-contained dark inspection-report renderer in `src/report-renderers.ts`.
 - **`summary`** - run the same scanner once and render a compact per-pillar/top-rule/top-offender digest without per-finding output.
 
-`bin/gruff-ts` is a POSIX shell shim that resolves the installed `tsx` loader and executes `node --import <tsx-loader> src/cli.ts "$@"`. The package ships TypeScript source directly; `typescript` is also installed at runtime for the analyser's syntax-only AST boundary.
+`bin/gruff-ts` is a POSIX shell shim that execs `node "$SCRIPT_DIR/gruff-ts.mjs" "$@"`; `bin/gruff-ts.mjs` (the package `bin` entry) resolves `tsx` via `createRequire` and imports `src/cli.ts`. The package ships TypeScript source directly; `typescript` is also installed at runtime for the analyser's syntax-only AST boundary.
 
 ## Request Flow (analyse path)
 
@@ -42,6 +42,7 @@ Twelve command surfaces are registered in `src/cli-program.ts`:`buildProgram`:
 - **Sensitive-data scan** (`src/sensitive-data-rules.ts`:`analyseSensitiveData`). Matches AWS keys, PEM private-key blocks, JWTs, DB-URL passwords, vendor API-key prefixes. Raw matches are passed through the in-module `redact` helper before reaching `metadata.preview`; raw secret values must never appear in `Finding.message` or any rendered output.
 - **Dashboard server** (`src/dashboard.ts`:`startDashboard`). Default bind is loopback `127.0.0.1` on port 8767. The root route serves the iframe-plus-controls shell; the `/scan` route reads `projectRoot` and `path` from query string and runs `analyse` against them, swapping `process.cwd()` via `chdir` and back in `finally`. `assertLoopbackHost` refuses any host other than `127.0.0.1` or `localhost` before the listener opens, because the scan route would otherwise expose filesystem reads to the LAN; never relax it without first constraining `projectRoot`.
 - **`--diff` mode** shells out to `git diff --name-only` via `execFileSync` (`src/findings-helpers.ts`:`changedFiles`). Argument vector is constructed from a fixed allowlist (`staged`/`working-tree`/`unstaged`) plus the user-supplied ref; the ref is passed as a separate argv element, not interpolated.
+- **Agent guardrails** live in `.goat-flow/hooks/` (`deny-dangerous.mjs`, `deny-git-mutations.mjs`, `gruff-code-quality.mjs`, `post-turn-safety.mjs`), registered per agent via `.claude/settings.json`, `.codex/hooks.json`, `.agents/hooks.json`, and `.github/hooks/hooks.json`.
 
 ## Data Flow
 
@@ -62,8 +63,8 @@ Use `.goat-flow/skill-docs/playbooks/README.md` to choose the installed playbook
 
 ## Deployment / Operations
 
-- Distributed as an npm package (`package.json` declares `bin.gruff-ts → ./bin/gruff-ts`). License is MIT.
+- Distributed as an npm package (`package.json` declares `bin.gruff-ts → bin/gruff-ts.mjs`). License is MIT.
 - CI lives in `.github/workflows/ci.yml` and runs on pushes/PRs to `main` and `dev`: install with `npm ci`, run `npm run check`, then self-scan with `./bin/gruff-ts analyse . --fail-on=advisory`.
 - Local validation gate: `npm run check` runs `tsc --noEmit && npm test` (Node test runner via `node --import tsx --test src/**/*.test.ts`). Focused `src/*.test.ts` files cover analyser rules, baselines, determinism, rule descriptors, console command parity, summary output, report rendering, dashboard shell anchors, SARIF, config, and JSON schema markers.
-- Release validation helpers live in `scripts/`: `bump-version.sh`, `check.sh`, `dependency-install.sh`, `dependency-update.sh`, `npm-publish.sh`, `pack-smoke.sh`, `preflight-checks.sh`, `start-dev.sh`, and `test-performance.sh`. `preflight-checks.sh` is the umbrella gate and runs eight checks: version consistency, dependency audit, `npm run check`, the gruff self-scan, documentation drift and its mutation fixtures, shellcheck, and the deny-dangerous plus post-turn-safety hook policy self-tests.
+- Release validation helpers live in `scripts/`: `bump-version.sh`, `check.sh`, `dependency-install.sh`, `dependency-update.sh`, `npm-publish.sh`, `pack-smoke.sh`, `preflight-checks.sh`, `start-dev.sh`, and `test-performance.sh`. `preflight-checks.sh` is the umbrella gate and runs eight checks: version consistency, dependency audit, `npm run check`, the gruff self-scan, documentation drift and its mutation fixtures, shellcheck, and the `deny-dangerous`, `deny-git-mutations`, and `post-turn-safety` hook policy self-tests.
 - Runtime is ESM (`"type": "module"`) on Node.js 22.12 or newer. Release CI covers Node 22, 24, and 26. TypeScript 6.0 uses `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, and `allowImportingTsExtensions`.

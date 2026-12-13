@@ -1,12 +1,12 @@
 # AGENTS.md
 
-`gruff-ts` governs AI-generated code: wired in as a coding-agent hook, it forces an agent to produce changes a human who did not write them can sign off on - legible enough to verify, secure where the reviewer's eye slips, and tested for real behavior rather than low-signal ceremony. Mechanically it is a TypeScript project quality analyzer: a dependency-light Node.js/ESM CLI with a thin `src/cli.ts` bootstrap and focused runtime modules under `src/`. It scans TypeScript and JavaScript (`ts`, `tsx`, `js`, `jsx`, `mjs`, `cjs`, `mts`, `cts`) plus config and text assets (`conf`, `config`, `env`, `ini`, `json`, `toml`, `xml`, `yaml`, `yml`, any `.env*` name, and `.npmrc`/`.pypirc`/`.envrc`/`.netrc`); CSS left the allowlist in 0.3.0, and `src/discovery.ts`:`pushSourceFile` is the only authority. It emits findings across 11 pillars (complexity, dead-code, design, documentation, maintainability, modernisation, naming, security, sensitive-data, size, test-quality). Core invariant: every finding carries a stable `fingerprint` so baselines (`gruff.baseline.v3`) and report snapshots (`gruff.analysis.v3`) round-trip without churn.
+`gruff-ts` governs AI-generated code: wired in as a coding-agent hook, it forces an agent to produce changes a human who did not write them can sign off on - legible enough to verify, secure where the reviewer's eye slips, and tested for real behavior rather than low-signal ceremony. Mechanically it is a TypeScript project quality analyzer: a dependency-light Node.js/ESM CLI with a thin `src/cli.ts` bootstrap and focused runtime modules under `src/`. It scans TypeScript and JavaScript (`ts`, `tsx`, `js`, `jsx`, `mjs`, `cjs`, `mts`, `cts`) plus config and text assets (`conf`, `config`, `env`, `ini`, `json`, `toml`, `xml`, `yaml`, `yml`, any `.env*` name, and `.npmrc`/`.pypirc`/`.envrc`/`.netrc`); CSS left the allowlist in 0.3.0, and `src/discovery.ts`:`pushSourceFile` is the only authority. It emits findings across 11 pillars (complexity, dead-code, design, documentation, maintainability, modernisation, naming, security, sensitive-data, size, test-quality). Core invariant: every finding carries a line-free baseline identity (`src/baseline-identity.ts`) so baselines (`gruff.baseline.v3`, matching identity + count) and report snapshots (`gruff.analysis.v3`) round-trip without churn.
 
-goat-flow version: 1.20.0
+goat-flow version: 1.21.0
 
 ## Workspace Boundary
 
-This repo is the **selected target project**. If the controlling goat-flow workspace differs from the target, treat its workflow, dist, and manifest as read-only context, not paths to edit. Inside this target project, only Codex-owned surfaces (`AGENTS.md`, `.codex/`, shared `.agents/skills/`, shared `.goat-flow/`) are in scope unless the user widens it. Do not modify `CLAUDE.md` or `.claude/` during Codex turns.
+This repo is the **selected target project**. If the controlling goat-flow workspace differs from the target, treat its workflow, dist, and manifest as read-only context, not paths to edit. Inside this target project, only Codex/Antigravity-owned surfaces (`AGENTS.md`, `.codex/`, `.agents/skills/`, `.agents/hooks.json`, shared `.goat-flow/`) are in scope unless the user widens it. Do not modify `CLAUDE.md` or `.claude/` without explicit scope.
 
 ## Truth Order
 
@@ -52,8 +52,8 @@ npm run check        # tsc --noEmit && npm test
 npm test             # node --import tsx --test src/**/*.test.ts
 npm run start-dev    # tsx src/cli.ts dashboard (binds 127.0.0.1:8767)
 ./bin/gruff-ts analyse . --fail-on=advisory   # the self-scan gate CI enforces
-bash scripts/preflight-checks.sh              # full local gate: version, npm audit, check, self-scan, shellcheck
-node .goat-flow/hooks/deny-dangerous.mjs --self-test=full   # verify deny hook
+bash scripts/preflight-checks.sh              # 8-step local gate: version, npm audit, check, self-scan, docs-drift (+fixtures), shellcheck, hook policy
+node .goat-flow/hooks/deny-dangerous.mjs --self-test=full && node .goat-flow/hooks/deny-git-mutations.mjs --self-test=full  # verify deny hooks
 ```
 
 ## Execution Loop: READ → SCOPE → ACT → VERIFY
@@ -61,31 +61,16 @@ node .goat-flow/hooks/deny-dangerous.mjs --self-test=full   # verify deny hook
 When a `goat-*` skill is active, its Step 0 replaces READ and selects the skill's mode/depth. SCOPE still applies before writes: a skill may write when its selected mode permits writes or the user explicitly approves them. `/goat-plan` File-Write may create gitignored milestone files without a separate approval gate; `/goat-debug` D3 still requires approval before fixes. Resume at ACT after Step 0 output or when a blocking gate releases.
 
 ### READ
-MUST read relevant files before changes. Never fabricate codebase facts (rule counts, pillar names, schema strings - read the live source first, especially `src/types.ts`, `src/rules.ts`, `src/constants.ts`, and the touched module). For URL, local HTML, localhost, screenshot, rendered UI, or browser-visible behaviour (the `dashboard` subcommand on `127.0.0.1:8767`), check browser evidence first. Search the generated `INDEX.md` files in `.goat-flow/learning-loop/{footguns,lessons,patterns}/` before opening source entries; include `.goat-flow/learning-loop/decisions/INDEX.md` for architecture, schema, or setup work. Ignore-aware search tools skip gitignored `.goat-flow/plans/`, `.goat-flow/logs/`, and `.goat-flow/scratchpad/` content in recursive searches; use `command grep -r` when a sweep must reach it. Before declaring any tool or capability unavailable, read the matching playbook in `.goat-flow/skill-docs/playbooks/` (e.g. `browser-use.md`, `page-capture.md`) and run that doc's "Availability Check" section verbatim - project-local CLI tools at `~/.local/bin/` are valid; do not conflate "no harness/MCP tool" with "no tool". Before editing human-read prose, load its playbook: `changelog.md` for `CHANGELOG.md`, `release-notes.md` for release notes, and `writing-human-facing-prose.md` for README, docs, plan narrative, PR/issue text, or learning-loop bodies.
+MUST read relevant files before changes. Never fabricate codebase facts (read live `src/types.ts`, `src/rules.ts`, `src/constants.ts`, and touched modules). For URL, local HTML, localhost, screenshot, rendered UI, or browser-visible behaviour (`dashboard` on `127.0.0.1:8767`), check browser evidence first. Search generated `INDEX.md` files in `.goat-flow/learning-loop/{footguns,lessons,patterns}/` before opening source entries; include `decisions/INDEX.md` for architecture, schema, or setup work. Ignore-aware search tools skip gitignored `.goat-flow/{plans,logs,scratchpad}/`; use `command grep -r` when a sweep must reach them. Before declaring any tool or capability unavailable, read its playbook in `.goat-flow/skill-docs/playbooks/` (e.g. `browser-use.md`, `page-capture.md`) and run its "Availability Check" verbatim - project-local CLI tools at `~/.local/bin/` are valid; do not conflate "no harness/MCP tool" with "no tool". Before editing prose, load its playbook (`changelog.md`, `release-notes.md`, `writing-human-facing-prose.md`, or `writing-agent-facing-instructions.md`).
 
 ### SCOPE
-Three signals before acting: (1) Intent - question vs directive. (2) Complexity tier + budget. (3) Mode - Plan / Implement / Explain / Debug / Review. MUST declare files allowed to change, non-goals, max blast radius. Expanding beyond scope = stop and re-scope.
-
-| Complexity | Reads | Turns |
-|---|---|---|
-| Hotfix | 2 | 3 |
-| Standard | 4 | 10 |
-| System | 6 | 20 |
-| Infra | 8 | 25 |
+Declare intent, complexity tier (Hotfix: 2 reads/3 turns; Standard: 4/10; System: 6/20; Infra: 8/25), mode (Plan/Implement/Explain/Debug/Review), allowed files, non-goals, and max blast radius. Expanding beyond scope = stop and re-scope.
 
 ### ACT
-Declare `State: [MODE] | Goal: [one line] | Exit: [condition]`.
-
-| Mode | Behaviour |
-|---|---|
-| Plan | Produce planning artefacts. `/goat-plan` File-Write may create gitignored milestone files when selected. Exit on LGTM |
-| Implement | Edit in 2-3 turns via `apply_patch`. 4th read without writing = checkpoint or re-scope |
-| Explain | Walkthrough only. No changes unless asked |
-| Debug | Diagnosis with file + semantic anchor first. Fixes after human reviews |
-| Review | Investigate first. Never blindly apply suggestions |
+Declare `State: [MODE] | Goal: [one line] | Exit: [condition]`. Modes: **Plan** (planning artefacts, exit on LGTM), **Implement** (edit in 2-3 turns via `apply_patch`; 4th read without writing = checkpoint), **Explain** (walkthrough only), **Debug** (file + semantic anchor first, fixes after review), **Review** (investigate first).
 
 ### VERIFY
-MUST run `npm run check` after touching `src/**/*.ts`, then the CI self-scan `./bin/gruff-ts analyse . --fail-on=advisory` (or `bash scripts/preflight-checks.sh` for the full sweep). MUST run `shellcheck` on `.sh` changes. Cross-reference grep after renames (`grep -r symbol src/`). When working from a plan, start timing with `goat-flow plans time start <milestone-file> --category <product|proof|other>`, tick milestone `- [x]` immediately as each task lands, and close with `goat-flow plans time stop <milestone-file> --finalize`; only that receipt may fill `**Actual:**`.
+MUST run `npm run check` after touching `src/**/*.ts`, then `./bin/gruff-ts analyse . --fail-on=advisory` (or `bash scripts/preflight-checks.sh`). MUST run `shellcheck` on `.sh` changes and cross-reference grep after renames (`grep -r symbol src/`). For plan work, run `goat-flow plans time start <milestone-file> --category <product|proof|other>`, tick `- [x]` immediately, and close with `goat-flow plans time stop <milestone-file> --finalize`.
 
 **Hallucination red-flags:**
 1. **Checks passed.** Quote the literal `tsc`/`node --test` pass line from this session - not paraphrase, not cached output.
@@ -93,28 +78,14 @@ MUST run `npm run check` after touching `src/**/*.ts`, then the CI self-scan `./
 3. **Fix verification.** Run the original repro before claiming a bug is fixed.
 4. **Hedged claims.** "Should work", "probably fine", "looks good" are not verification.
 
-Before reporting done, reject the rationalisations catalogued in `.goat-flow/skill-docs/skill-preamble.md` (Rationalisations to reject): an excuse that trades a quoted result for hope is not verification.
-
-Stop-the-line on broken tests, failed `tsc`, or behaviour regression. Two corrections on the same approach = rewind.
-
-If VERIFY caught a failure or you corrected course, log behavioural mistakes in `.goat-flow/learning-loop/lessons/`, cross-doc traps in `.goat-flow/learning-loop/footguns/` (`Status:` / `Created:` / `Evidence:`), and significant decisions in `.goat-flow/learning-loop/decisions/`.
+Before reporting done, reject the rationalisations in `.goat-flow/skill-docs/skill-preamble.md` (`Rationalisations to reject`). Stop-the-line on broken tests, failed `tsc`, or regression (two corrections = rewind); log VERIFY failures/corrections in `.goat-flow/learning-loop/`.
 
 ## Definition of Done
-
-- `npm run check` AND the CI self-scan `./bin/gruff-ts analyse . --fail-on=advisory` pass (paste the literal pass lines). `bash scripts/preflight-checks.sh` covers both.
-- No broken cross-references; renames grepped.
-- No unapproved boundary changes (peer-agent files untouched).
-- Learning loop updated if VERIFY tripped.
-- Session log line appended if one is active.
+- `npm run check` AND `./bin/gruff-ts analyse . --fail-on=advisory` pass (paste literal pass lines; `bash scripts/preflight-checks.sh` covers both).
+- No broken cross-references, unapproved boundary changes (peer-agent files untouched), or missed learning-loop/session updates.
 
 ## Artifact Routing
-
-- "Add a footgun" → `.goat-flow/learning-loop/footguns/<category>.md` (read its README first).
-- "Add a lesson" → `.goat-flow/learning-loop/lessons/<category>.md`.
-- "Add a decision/ADR" → `.goat-flow/learning-loop/decisions/`.
-- "Add a pattern" → `.goat-flow/learning-loop/patterns/`.
-
-Runtime code, hooks, and agent config are out of scope unless the user explicitly asks.
+Route "add a footgun" → `.goat-flow/learning-loop/footguns/` (read `README.md` first), "add a lesson" → `.goat-flow/learning-loop/lessons/`, "add a decision/ADR" → `.goat-flow/learning-loop/decisions/`, "add a pattern" → `.goat-flow/learning-loop/patterns/`. Runtime code, hooks, and agent config stay out of scope unless explicitly requested.
 
 ## Router Table
 
@@ -128,9 +99,9 @@ Runtime code, hooks, and agent config are out of scope unless the user explicitl
 | Skill reference (meta) | `.goat-flow/skill-docs/` |
 | Tool playbooks (README index; tools e.g. browser-use, page-capture; disciplines e.g. changelog, release notes, prose style) | `.goat-flow/skill-docs/playbooks/` - read when a request names one, and BEFORE declaring a tool unavailable |
 | Skill-authoring methodology | `.goat-flow/skill-docs/skill-quality-testing/` - load the README, then the topical authoring guide |
-| Codex skills/config | `.agents/skills/`, `.codex/config.toml`, `.codex/hooks.json`, `.goat-flow/hooks/` (shared) |
-| Source | `src/analyser.ts` (pipeline), `src/rules.ts` (catalogue), `src/cli-program.ts` (commands); `src/cli.ts` is a 24-line entrypoint |
-| Entry point / scripts | `bin/gruff-ts`, `scripts/preflight-checks.sh`, `scripts/check.sh`, `scripts/start-dev.sh` |
+| Codex & Antigravity skills/config | `.agents/skills/`, `.agents/hooks.json`, `.codex/config.toml`, `.codex/hooks.json`, `.goat-flow/hooks/` (shared) |
+| Source | `src/analyser.ts` (pipeline), `src/rules.ts` (catalogue), `src/cli-program.ts` (commands); `src/cli.ts` is a thin entrypoint |
+| Entry point / scripts | `bin/gruff-ts`, `bin/gruff-ts.mjs`, `scripts/preflight-checks.sh`, `scripts/check.sh`, `scripts/start-dev.sh` |
 | Fixtures | `fixtures/sample.ts` |
 | Build / config | `package.json`, `tsconfig.json` |
 | Commit policy | `docs/coding-standards/git-commit-message.md` |

@@ -8,7 +8,7 @@ gruff-ts/
 ├── CHANGELOG.md                   = dated public release notes, newest first; the unreleased version heads the file
 ├── CONTRIBUTING.md                = contributor setup, rule-change checklist, docs expectations
 ├── SECURITY.md                    = public vulnerability reporting and security boundaries
-├── package.json                   = npm manifest; declares bin "gruff-ts" -> bin/gruff-ts; runtime deps: commander, tsx, typescript
+├── package.json                   = npm manifest; declares bin "gruff-ts" -> bin/gruff-ts.mjs; runtime deps: commander, tsx, typescript
 ├── package-lock.json              = npm lockfile
 ├── tsconfig.json                  = strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes
 ├── .gruff-ts.yaml                 = repo-level gruff-ts YAML config
@@ -22,7 +22,7 @@ gruff-ts/
 │   ├── dashboard.md               = local dashboard usage and routes
 │   ├── output-formats.md          = text/json/html/markdown/github/hotspot/sarif rendering
 │   ├── philosophy.md              = product framing: governing AI-generated code (cited by architecture.md)
-│   ├── releasing.md               = 0.5.0 release gates, package review, and installed-tarball smoke
+│   ├── releasing.md               = public release checklist, version bump, and installed-tarball smoke gates
 │   ├── reports-and-ci.md          = output formats, exit codes, baselines, SARIF/GitHub, dashboard
 │   ├── rules.md                   = per-rule catalogue with pillar counts
 │   └── coding-standards/
@@ -36,7 +36,8 @@ gruff-ts/
 │   └── workflows/ci.yml           = npm ci → npm run check → gruff-ts self-scan on main/dev push/PR
 │
 ├── bin/
-│   └── gruff-ts                   = POSIX shell shim; resolves tsx loader and execs node --import <loader> src/cli.ts
+│   ├── gruff-ts                   = POSIX shell shim; execs node "$SCRIPT_DIR/gruff-ts.mjs" "$@"
+│   └── gruff-ts.mjs               = Node ESM launcher declared by package.json bin.gruff-ts; resolves tsx and imports src/cli.ts
 │
 ├── src/                           = modular runtime plus focused Node test coverage
 │   ├── cli.ts                     = thin CLI bootstrap and public re-exports; delegates to analyser.ts
@@ -127,8 +128,8 @@ gruff-ts/
 │       ├── goat-security/         = security review skill
 │       └── goat-qa/               = QA/test skill
 │
-├── .agents/                       = shared Codex and Antigravity skills (goat, goat-clarity, goat-plan/debug/review/critique/security/qa)
-├── .codex/                        = Codex config and permission profile (deny hook shared in .goat-flow/hooks/)
+├── .agents/                       = shared Codex and Antigravity skills plus Antigravity hook registrations (.agents/hooks.json)
+├── .codex/                        = Codex config, permission profile, and hook registrations (.codex/hooks.json)
 │
 ├── .goat-flow/                    = shared project guidance, learning loop and skill references
 │   ├── config.yaml                = goat-flow version, skill install policy, and hook toggles
