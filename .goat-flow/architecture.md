@@ -6,7 +6,7 @@ gruff-ts governs AI-generated code. Its reason for existing is the coding-agent 
 
 ## System Overview
 
-`gruff-ts` is a dependency-light Node.js/ESM CLI that statically analyses TypeScript/JavaScript projects and common config/text assets, then emits findings, reports, baselines, SARIF, and rule catalogue metadata. The current catalogue exposes 81 rules across 11 public pillars. The runtime is split across focused modules under `src/`, with `src/cli.ts` as a thin shell that wires `analyse` from `src/analyser.ts` into the commander program built by `src/cli-program.ts`. The three runtime dependencies have distinct jobs: `commander` owns the CLI, `tsx` launches the shipped TypeScript source, and `typescript` provides syntax-only parsing without type checking or emit. Baseline output is byte-stable; analysis reports are byte-stable after removing only the intentionally volatile `run.generatedAt` timestamp.
+`gruff-ts` is a dependency-light Node.js/ESM CLI that statically analyses TypeScript/JavaScript projects and common config/text assets, then emits findings, reports, baselines, SARIF, and rule catalogue metadata. The current catalogue exposes 84 rules across 11 public pillars. The runtime is split across focused modules under `src/`, with `src/cli.ts` as a thin shell that wires `analyse` from `src/analyser.ts` into the commander program built by `src/cli-program.ts`. The three runtime dependencies have distinct jobs: `commander` owns the CLI, `tsx` launches the shipped TypeScript source, and `typescript` provides syntax-only parsing without type checking or emit. Baseline output is byte-stable; analysis reports are byte-stable after removing only the intentionally volatile `run.generatedAt` timestamp.
 
 Twelve command surfaces are registered in `src/cli-program.ts`:`buildProgram`:
 
@@ -47,6 +47,8 @@ Twelve command surfaces are registered in `src/cli-program.ts`:`buildProgram`:
 
 State is filesystem-only - there is no database, queue, or external API.
 
+TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
+
 - **Inputs:** source files matched by `src/discovery.ts`:`discoverSources` with `.gitignore`-aware exclusion in `src/discovery.ts`:`classifyIgnore` (always-on VCS directories plus a hardcoded fallback list); optional `.gruff-ts.yaml` config; optional baseline JSON; optional history JSON.
 - **Outputs:** stdout (`text`/`json`/`html`/`markdown`/`github`/`hotspot`/`sarif`), self-contained dark HTML reports (also stdout unless `report --output`), compact summary text, shell completion scripts, the local dashboard shell/scan HTML, `list-rules` text or unversioned JSON catalogue output, `gruff-baseline.json` when `--generate-baseline` is set, `.gruff-history.json` when `--history-file` is passed.
 - **Schemas (public contract):** `gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v3`, `gruff.hotspot.v1`, `gruff.hook.v2`, and the input schema `gruff-ts.config.v0.1`. Bumping any of these is a breaking change for downstream consumers; `src/release-truth.test.ts` holds the documented output versions to what the renderers emit.
@@ -56,7 +58,7 @@ State is filesystem-only - there is no database, queue, or external API.
 
 `.goat-flow/logs/`, `.goat-flow/plans/`, and `.goat-flow/scratchpad/` are checkout-local continuity surfaces. They can orient work but cannot prove current behaviour or authorize an external action. Promote only a verified durable conclusion into the committed learning loop, and re-run live checks before relying on any stored receipt.
 
-The installed top-level workflow playbooks are browser-use.md, changelog.md, code-comments.md, gruff-code-quality.md, hook-policy-testing.md, naming-and-placement.md, observability.md, page-capture.md, release-notes.md, skill-playbook-authoring-sync.md, test-selection.md, writing-agent-facing-instructions.md, writing-human-facing-prose.md, writing-sentence-diagnostics.md, and writing-structure-diagnostics.md. Skill-authoring references remain under the separate `skill-quality-testing/` directory.
+Use `.goat-flow/skill-docs/playbooks/README.md` to choose the installed playbook for a task.
 
 ## Deployment / Operations
 

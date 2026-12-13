@@ -35,11 +35,45 @@ export interface ParsedScript {
  */
 interface ParsedSyntaxIndex {
   callablePoints: CallableMatchPoint[];
+  decoratedPrivateModifiers: Set<number>;
   // Callables only the size and complexity rules measure; every other block rule reads `callablePoints` alone.
   measuredOnlyPoints: CallableMatchPoint[];
 }
 
 const parsedSyntaxIndexes = new WeakMap<ParsedScript, ParsedSyntaxIndex>();
+
+/**
+ * Locates decorated methods by their private modifier so an identically named sibling cannot inherit the exemption.
+ * @param parsed - shared syntax tree for the file containing decorator syntax
+ * @returns Source offsets of private modifiers on methods carrying a decorator.
+ */
+export function decoratedPrivateModifiers(parsed: ParsedScript): Set<number> {
+  return parsedSyntaxIndex(parsed).decoratedPrivateModifiers;
+}
+const overloadGroups = new WeakMap<TsNode, Set<TsNode>>();
+
+/**
+ * Groups consecutive function declarations once per module so only the first overload owns the documentation finding.
+ * @param node - callable whose preceding declaration may be a signature for the same function
+ * @returns True for later signatures and the implementation in a contiguous overload group.
+ */
+export function isOverloadContinuation(node: TsNode | undefined): boolean {
+  if (!node || !typescriptSyntax.isFunctionDeclaration(node)) return false;
+  const parent = node.parent;
+  if (!typescriptSyntax.isSourceFile(parent) && !typescriptSyntax.isModuleBlock(parent)) return false;
+  let continuations = overloadGroups.get(parent);
+  if (!continuations) {
+    continuations = new Set();
+    let previousName: string | undefined;
+    for (const statement of parent.statements) {
+      const declaration = typescriptSyntax.isFunctionDeclaration(statement) ? statement : undefined;
+      if (previousName && declaration?.name?.text === previousName) continuations.add(statement);
+      previousName = declaration && !declaration.body ? declaration.name?.text : undefined;
+    }
+    overloadGroups.set(parent, continuations);
+  }
+  return continuations.has(node);
+}
 
 // `createSourceFile` recovers from syntax errors and records them on an internal field; this
 // narrow extension types that field without widening the public TypeScript surface.
@@ -75,7 +109,14 @@ export function parseScript(file: ParsedScriptInput, source: string): ParsedScri
     return undefined;
   }
   parseCount += 1;
-  const parsedSourceFile = typescriptSyntax.createSourceFile(file.displayPath, source, typescriptSyntax.ScriptTarget.Latest, true, scriptKindFor(file.displayPath)) as ParsedSourceFileWithDiagnostics;
+  // A `.mts` file is marked as an ES module and a `.cts` file as CommonJS, matching how Node loads them; other extensions leave the format unset.
+  const path = file.displayPath.toLowerCase();
+  const options: import("typescript").CreateSourceFileOptions = {
+    languageVersion: typescriptSyntax.ScriptTarget.Latest,
+    ...(path.endsWith(".mts") ? { impliedNodeFormat: typescriptSyntax.ModuleKind.ESNext }
+      : path.endsWith(".cts") ? { impliedNodeFormat: typescriptSyntax.ModuleKind.CommonJS } : {}),
+  };
+  const parsedSourceFile = typescriptSyntax.createSourceFile(file.displayPath, source, options, true, scriptKindFor(file.displayPath)) as ParsedSourceFileWithDiagnostics;
   const firstParseError = parsedSourceFile.parseDiagnostics[0];
   return {
     sourceFile: parsedSourceFile,
@@ -94,22 +135,38 @@ export function parseScript(file: ParsedScriptInput, source: string): ParsedScri
  * @returns Text with decorator characters replaced by spaces except for CR and LF.
  */
 export function maskDecorators(text: string, parsed: ParsedScript): string {
-  const characters = text.split("");
+  return blankRanges(text, decoratorRanges(parsed));
+}
+
+// A half-open span of source offsets to blank, from `start` up to but not including `end`.
+interface BlankRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Collects the span of every decorator in the parse, nested decorators included.
+ *
+ * @param parsed - the shared parse whose decorators are collected
+ * @returns One span per decorator in visit order; spans may overlap when a decorator's arguments hold another decorator.
+ */
+function decoratorRanges(parsed: ParsedScript): BlankRange[] {
+  const ranges: BlankRange[] = [];
   /**
-   * Visits a syntax node and its descendants, blanking decorator spans in the shared buffer to preserve source offsets.
+   * Visits a syntax node and its descendants, recording each decorator's span.
    *
    * @param node - syntax node inspected for a decorator and traversed recursively
-   * @returns Nothing. Replaces decorator characters in the shared buffer with spaces while keeping line breaks.
+   * @returns Nothing. Appends decorator spans to the shared list.
    */
   const visit = (node: TsNode): void => {
     // A decorator's span runs from its at sign to the end of its expression, arguments included.
     if (node.kind === typescriptSyntax.SyntaxKind.Decorator) {
-      blankRange(characters, node.getStart(parsed.sourceFile), node.end);
+      ranges.push({ start: node.getStart(parsed.sourceFile), end: node.end });
     }
     node.forEachChild(visit);
   };
   parsed.sourceFile.forEachChild(visit);
-  return characters.join("");
+  return ranges;
 }
 
 /**
@@ -121,31 +178,52 @@ export function maskDecorators(text: string, parsed: ParsedScript): string {
  * @param parsed - the shared parse of source; without it decorators are not recognised and count as code
  * @returns - one flag per LF- or CRLF-delimited line in source order. Empty source returns one false flag.
  */
-export function codeLineFlags(source: string, parsed?: ParsedScript): boolean[] {
-  const characters = source.split("");
-  for (const comment of commentRecords(source)) {
-    blankRange(characters, comment.startIndex, comment.kind === "block" ? Math.min(source.length, comment.endIndex + 1) : comment.endIndex);
+export function codeLineFlags(source: string, parsed?: ParsedScript): readonly boolean[] {
+  const cached = parsed ? codeLineFlagsByParse.get(parsed) : undefined;
+  if (cached?.source === source) {
+    return cached.flags;
   }
-  const withoutComments = characters.join("");
-  const code = parsed ? maskDecorators(withoutComments, parsed) : withoutComments;
-  return code.split(/\r?\n/).map((line) => line.trim() !== "");
+  const ranges: BlankRange[] = commentRecords(source).map((comment) => ({
+    start: comment.startIndex,
+    end: comment.kind === "block" ? Math.min(source.length, comment.endIndex + 1) : comment.endIndex,
+  }));
+  if (parsed) {
+    ranges.push(...decoratorRanges(parsed));
+  }
+  const flags = blankRanges(source, ranges).split(/\r?\n/).map((line) => line.trim() !== "");
+  if (parsed) {
+    codeLineFlagsByParse.set(parsed, { source, flags });
+  }
+  return flags;
 }
 
+// The block scans, the line rules and the project index all read one file's flags, so each parse keeps them.
+// Other text under the same parse is computed afresh and replaces them.
+const codeLineFlagsByParse = new WeakMap<ParsedScript, { source: string; flags: readonly boolean[] }>();
+
 /**
- * Replaces non-newline characters in place with spaces across a half-open range.
- * Preserves CR and LF so line numbers stay fixed for LF- and CRLF-delimited text.
+ * Replaces every character inside the ranges with a space, except CR and LF, so offsets and line numbers stay fixed.
+ * Overlapping ranges blank their union, and the parts of a range past the end of text are ignored.
+ * The result is deterministic: it depends on the union of the ranges, not their order, and the caller's list keeps its order.
  *
- * @param characters - mutable character array modified in place
- * @param start - zero-based starting index, inclusive, where blanking begins
- * @param end - zero-based ending index, exclusive, bounded by the array length
- * @returns Nothing. Mutates `characters` in place with spaces from `start` up to `end`, leaving `\n` and `\r` intact.
+ * @param text - text to mask
+ * @param ranges - half-open spans of offsets into text, in any order
+ * @returns Text of the same length with the ranges blanked.
  */
-function blankRange(characters: string[], start: number, end: number): void {
-  for (let index = start; index < end && index < characters.length; index += 1) {
-    if (characters[index] !== "\n" && characters[index] !== "\r") {
-      characters[index] = " ";
+function blankRanges(text: string, ranges: BlankRange[]): string {
+  const pieces: string[] = [];
+  let cursor = 0;
+  for (const range of [...ranges].sort((left, right) => left.start - right.start)) {
+    // An earlier comment or decorator may already cover part of this range. Copy each source position only once.
+    const start = Math.max(range.start, cursor);
+    const end = Math.min(range.end, text.length);
+    if (end > start) {
+      pieces.push(text.slice(cursor, start), text.slice(start, end).replace(/[^\r\n]/g, " "));
+      cursor = end;
     }
   }
+  pieces.push(text.slice(cursor));
+  return pieces.join("");
 }
 
 /**
@@ -264,6 +342,7 @@ function parsedSyntaxIndex(parsed: ParsedScript): ParsedSyntaxIndex {
     return cachedIndex;
   }
   const callablePointsByLine = new Map<number, CallableMatchPoint>();
+  const decoratedPrivateModifiers = new Set<number>();
   const measuredOnlyPoints: CallableMatchPoint[] = [];
   /**
    * Visits a syntax node and its descendants to populate the shared callable map and list of measured-only points.
@@ -272,6 +351,9 @@ function parsedSyntaxIndex(parsed: ParsedScript): ParsedSyntaxIndex {
    * @returns Nothing. Records any matching declaration and measured-only points in the enclosing collections.
    */
   const visitSyntaxNode = (node: TsNode): void => {
+    if (node.kind === typescriptSyntax.SyntaxKind.PrivateKeyword && typescriptSyntax.isMethodDeclaration(node.parent) && typescriptSyntax.getDecorators(node.parent)?.length) {
+      decoratedPrivateModifiers.add(node.getStart(parsed.sourceFile));
+    }
     recordCallablePoint(callablePointsByLine, matchPointFor(parsed.sourceFile, node));
     const measuredOnlyPoint = measuredOnlyPointFor(parsed.sourceFile, node);
     if (measuredOnlyPoint) {
@@ -281,6 +363,7 @@ function parsedSyntaxIndex(parsed: ParsedScript): ParsedSyntaxIndex {
   };
   parsed.sourceFile.forEachChild(visitSyntaxNode);
   const syntaxIndex: ParsedSyntaxIndex = {
+    decoratedPrivateModifiers,
     callablePoints: [...callablePointsByLine.values()].sort((left, right) => left.lineIndex - right.lineIndex),
     measuredOnlyPoints,
   };
@@ -965,7 +1048,7 @@ function documentedPrivateCallable(sourceFile: TsSourceFile, node: TsNode, later
 
 /**
  * Lists class and object-literal methods with identifier or private-identifier names and callable JSDoc for everyCallable tag checks.
- * Includes static and private methods; excludes constructors, accessors, arrow-valued properties, and computed or literal names.
+ * Includes static and private methods and arrow-valued class fields. Computed and literal names are excluded.
  * Bare method names use the declaration ordinal to distinguish same-named methods in one file.
  *
  * @param parsed - shared syntax tree searched for qualifying methods
@@ -1000,6 +1083,10 @@ export function isPublicExportedClassMethod(callableNode: TsNode): boolean {
  * @returns Documentation record for the method, or undefined for other nodes, computed or literal names, or missing usable comments.
  */
 function documentedMethod(sourceFile: TsSourceFile, node: TsNode): DocumentedExportFunction | undefined {
+  if (typescriptSyntax.isPropertyDeclaration(node) && node.initializer && typescriptSyntax.isArrowFunction(node.initializer)) {
+    return typescriptSyntax.isIdentifier(node.name) || typescriptSyntax.isPrivateIdentifier(node.name)
+      ? documentedCallable(sourceFile, node, node.name.text, node.initializer) : undefined;
+  }
   if (!typescriptSyntax.isMethodDeclaration(node) || (!typescriptSyntax.isIdentifier(node.name) && !typescriptSyntax.isPrivateIdentifier(node.name))) {
     return undefined;
   }
@@ -1203,4 +1290,50 @@ export function isCallableReturningValue(callableNode: TsNode): boolean {
     !typescriptSyntax.isConstructorDeclaration(callableNode) &&
     !typescriptSyntax.isSetAccessorDeclaration(callableNode)
   );
+}
+
+/**
+ * Finds where the leading string directives of a script, such as `"use strict"`, end.
+ * Runs when a script is checked for a file overview comment.
+ *
+ * @param parsed - Shared parse of the source being checked for a file overview.
+ * @returns End offset of the last directive, or zero when there is no prologue.
+ */
+export function directivePrologueEnd(parsed: ParsedScript): number {
+  let end = 0;
+  for (const statement of parsed.sourceFile.statements) {
+    if (!typescriptSyntax.isExpressionStatement(statement) || !typescriptSyntax.isStringLiteral(statement.expression)) {
+      break;
+    }
+    end = statement.end;
+  }
+  return end;
+}
+
+/**
+ * Reports whether a callable throws in its own body; a throw inside a nested function or method does not count.
+ * Without a syntax node it falls back to a `throw` keyword search of the masked body, which also matches nested throws.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @param codeBody - Masked fallback used without the shared parse.
+ * @returns True when a throw is present in the callable's own scope.
+ */
+export function callableHasOwnThrow(callableNode: TsNode | undefined, codeBody: string): boolean {
+  if (!callableNode) {
+    return /\bthrow\b/.test(codeBody);
+  }
+
+  /**
+   * Visits one child node and returns at the first `throw`; nested functions and methods are not entered.
+   *
+   * @param node - Child syntax to inspect or traverse.
+   * @returns True at the first throw, or undefined to continue the walk.
+   */
+  const findThrow = (node: TsNode): true | undefined => {
+    if (typescriptSyntax.isThrowStatement(node)) {
+      return true;
+    }
+    return typescriptSyntax.isFunctionLike(node) ? undefined : node.forEachChild(findThrow);
+  };
+  return callableNode.forEachChild(findThrow) === true;
 }

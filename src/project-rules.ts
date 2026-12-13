@@ -1,10 +1,11 @@
-// Cross-file architecture rules (deep imports, cycles, large-module concentration) and the
-// path-classification helpers (isTestPath, isFixtureLikePath, etc.) every rule pass shares. Pulls the
-// project-index types and the rules that consume them out of cli.ts so the orchestrator stays lean.
+// Builds the analyser's project index and checks relationships across files, including import cycles and module concentration.
+// It works from extracted imports and line counts so the analyser can release each file's source text after scanning it.
+//
+// Path classification here lets the project rules agree on which files count as production code, tests or fixtures.
 import { dirname as dirnamePath, extname, join } from "node:path";
 import { isString } from "./config-parse.ts";
 import { optionNumber, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
-import { type SourceFile } from "./discovery.ts";
+import { SCRIPT_FILE_EXTENSIONS, type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
 import { fileBaseName } from "./findings-helpers.ts";
 import type { Config, Finding, Severity } from "./types.ts";
@@ -287,14 +288,17 @@ function largeModuleConcentrationFinding(candidate: LargeModuleCandidate, severi
   });
 }
 
+/** The script paths an import may resolve to. A root graph walk answers `has` by reading the candidate on first use. */
+export type ScriptPathLookup = Pick<ReadonlySet<string>, "has">;
+
 /**
  * Extracts relative import edges in deterministic order from pre-extracted imports, keeping unresolved edges for parent-hop checks.
  *
  * @param source - project source snapshot providing display path and pre-extracted import statements
- * @param sourcePaths - set of discovered script display paths used to resolve relative targets
+ * @param sourcePaths - display paths of the retained scripts a relative target may resolve to, asked in candidate order
  * @returns Relative import edges ordered by starting line then specifier, resolving targets only within `sourcePaths`.
  */
-function importEdgesForSource(source: ProjectSource, sourcePaths: Set<string>): ImportEdge[] {
+export function importEdgesForSource(source: ProjectSource, sourcePaths: ScriptPathLookup): ImportEdge[] {
   const edges: ImportEdge[] = [];
   for (const statement of source.importStatements) {
     edges.push(...importEdgesForStatement(source.file.displayPath, statement, sourcePaths));
@@ -350,7 +354,7 @@ function isImportStatementComplete(statement: string): boolean {
  * @param sourcePaths - set of discovered script display paths used as target candidates
  * @returns Relative import edges found in `statement`, leaving `targetPath` unset when unresolved.
  */
-function importEdgesForStatement(importerPath: string, statement: ImportStatement, sourcePaths: Set<string>): ImportEdge[] {
+function importEdgesForStatement(importerPath: string, statement: ImportStatement, sourcePaths: ScriptPathLookup): ImportEdge[] {
   const edges: ImportEdge[] = [];
   for (const match of statement.source.matchAll(/\b(?:import|export)\b(?:[\s\S]*?\bfrom\s*)?\s*["']([^"']+)["']/g)) {
     const edge = importEdgeForSpecifier(importerPath, match[1] ?? "", statement.line, sourcePaths, isTypeOnlyImportStatement(match[0] ?? ""));
@@ -371,7 +375,7 @@ function importEdgesForStatement(importerPath: string, statement: ImportStatemen
  * @param isTypeOnly - whether the statement uses an `import type` or `export type` prefix
  * @returns Edge object (without `targetPath` when unresolved), or undefined for non-relative specifiers.
  */
-function importEdgeForSpecifier(importerPath: string, specifier: string, line: number, sourcePaths: Set<string>, isTypeOnly: boolean): ImportEdge | undefined {
+function importEdgeForSpecifier(importerPath: string, specifier: string, line: number, sourcePaths: ScriptPathLookup, isTypeOnly: boolean): ImportEdge | undefined {
   if (!specifier.startsWith(".")) {
     return undefined;
   }
@@ -402,9 +406,10 @@ function isTypeOnlyImportStatement(importStatement: string): boolean {
  * @param sourcePaths - set of discovered script paths defining available targets
  * @returns First candidate path present in `sourcePaths`, or undefined if none match.
  */
-function resolveRelativeImport(importerPath: string, specifier: string, sourcePaths: Set<string>): string | undefined {
+function resolveRelativeImport(importerPath: string, specifier: string, sourcePaths: ScriptPathLookup): string | undefined {
   const basePath = normalizeDisplayPath(join(dirnamePath(importerPath), specifier));
   for (const candidate of importPathCandidates(basePath)) {
+    // The first usable candidate wins. A scoped scan may read the candidate here to apply the same precedence as a full scan.
     if (sourcePaths.has(candidate)) {
       return candidate;
     }
@@ -413,18 +418,26 @@ function resolveRelativeImport(importerPath: string, specifier: string, sourcePa
 }
 
 /**
- * Expands `basePath` into deduplicated resolution candidates: explicit extensions try the original path and script substitutions,
- * while extensionless paths try script extensions and directory index files before normalization.
+ * Expands `basePath` into the ordered, deduplicated file paths a relative import could name.
+ *
+ * - Emitted module names try their TypeScript source first. All explicit names then try the literal file and other script extensions.
+ * - An extensionless path tries, for each script extension, the file and then a directory `index` file with that extension.
  *
  * @param basePath - joined and normalized relative target path before extension resolution
  * @returns Ordered list of normalized candidate display paths without duplicates.
  */
 function importPathCandidates(basePath: string): string[] {
-  const extensions = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
+  const extensions = SCRIPT_FILE_EXTENSIONS.map((extension) => "." + extension);
   const candidates = new Set<string>();
-  if (extname(basePath)) {
+  const explicitExtension = extname(basePath);
+  if (explicitExtension) {
+    const withoutExtension = basePath.slice(0, -explicitExtension.length);
+    // TypeScript ESM and CommonJS sources import each other by their emitted `.mjs` or `.cjs` names.
+    // Trying the `.mts` or `.cts` source before other extensions keeps `./shared.cjs` from resolving to an unrelated `shared.ts`.
+    if (explicitExtension === ".mjs" || explicitExtension === ".cjs") {
+      candidates.add(withoutExtension + (explicitExtension === ".mjs" ? ".mts" : ".cts"));
+    }
     candidates.add(basePath);
-    const withoutExtension = basePath.slice(0, -extname(basePath).length);
     for (const extension of extensions) {
       candidates.add(`${withoutExtension}${extension}`);
     }

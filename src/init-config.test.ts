@@ -371,7 +371,7 @@ function sortNestedMap(input: Map<string, Map<string, number | boolean>>): Map<s
   );
 }
 
-// Regression guard for the M02 surface: regeneration must never silently re-enable a sensitive
+// Regression guard for opt-in rules: regeneration must never silently re-enable a sensitive
 // finding a reviewer accepted in writing. Losing the entry would also lose its rationale, which is
 // the one thing that made the suppression reviewable (FAMILY-CONTRACT.md, search:
 // `### 13a. Sensitive exclusions`). Creates a temporary project root, writes a config into it, runs

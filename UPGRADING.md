@@ -2,6 +2,10 @@
 
 How to move a project between `gruff-ts` releases, what each upgrade changes, and how to roll back if the timing is wrong.
 
+## Refresh your config after upgrading
+
+After upgrading `gruff-ts` in your project, save a copy of `.gruff-ts.yaml` and run `npx gruff-ts init --force` from the project root. The command keeps ignored paths and resets rule settings to the shipped defaults. Review the config diff and reapply any rule overrides you still need before committing it.
+
 ## What stays stable within a minor line (`0.5.x`)
 
 - Rule IDs keep their meaning and are never renamed or repurposed mid-line.

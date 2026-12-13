@@ -1,9 +1,22 @@
 ---
 category: pr-review
-last_reviewed: 2026-11-25
+last_reviewed: 2026-12-13
 ---
 
 # PR review patterns
+
+## Pattern: isolate shadowing with a rename control
+
+**Created:** 2026-12-13
+**Decision changed:** When a review attributes a finding to a name collision, change only the unrelated declaration's name and compare the reported call sites.
+
+**Context:** An outer variable and a block-local variable can share a name. Renaming the unused outer variable leaves the inner expression and its meaning intact.
+
+**Approach:** Run both spellings through the same rule. Then keep the shadowed use and a genuine use together in the regression fixture. Assert the exact lines so a missing finding and an extra one cannot cancel out in a count.
+
+When every use should report, give each declaration a distinct value and check the values in source order. The test `var stays inside a class static block` in `src/security-rubric-rules.test.ts` checks three hosts. A reader that picked the outer value every time would still report the right lines.
+
+**Evidence:** At `91e7105`, renaming only the outer `url` restored the inner finding. Renaming only the module helper removed the warning on the callback. See `src/security-rubric-rules.test.ts` at `firingLines` and the test `timing comparisons use the module helper only where its binding is visible`.
 
 ## Pattern: empirically reproduce multi-agent PR review claims before agreeing
 

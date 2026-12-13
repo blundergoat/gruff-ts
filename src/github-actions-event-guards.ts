@@ -1,11 +1,12 @@
 // Bounded event-guard evaluator for GitHub Actions `if:` conditions on jobs and steps.
 //
-// Proves when a `secrets.*` reference cannot execute under a `pull_request_target` trigger so guarded steps stay quiet.
+// Proves when a `secrets.*` reference cannot execute under a `pull_request_target` trigger so guarded steps stay quiet,
+// and exposes the ownership tree so the `pull_request_target` rule can judge one job and its steps at a time.
 // Intentionally scoped to workflow event guards rather than general YAML or expression evaluation.
 type GuardTruth = boolean | undefined;
 
 // Own mapping key or sequence entry, with an inclusive source range and direct children.
-interface GuardNode {
+export interface GuardNode {
   key: string;
   result: string;
   indent: number;
@@ -67,7 +68,7 @@ function markUnreachableSteps(job: GuardNode, events: readonly string[], unreach
  * @param events - Trigger event names required to evaluate to false.
  * @returns True only when a direct `if` condition exists and evaluates to false for every event.
  */
-function guardRejectsEvents(node: GuardNode, events: readonly string[]): boolean {
+export function guardRejectsEvents(node: GuardNode, events: readonly string[]): boolean {
   const condition = node.children.find((child) => child.key === "if" && !child.isItem)?.result;
   return condition !== undefined && events.every((event) => eventGuardTruth(condition, event) === false);
 }
@@ -111,7 +112,7 @@ function guardYamlText(raw: string): string | undefined {
  * @param source - Complete workflow YAML document text.
  * @returns Root ownership node, or undefined when the scan detects unsupported or ambiguous structure.
  */
-function guardOwnership(source: string): GuardNode | undefined {
+export function guardOwnership(source: string): GuardNode | undefined {
   const lines = source.split(/\r?\n/);
   const root: GuardNode = { key: "", result: "", indent: -1, start: 1, end: lines.length, isItem: false, children: [] };
   const stack = [root];

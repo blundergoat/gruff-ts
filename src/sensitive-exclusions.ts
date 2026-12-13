@@ -303,7 +303,7 @@ const BUILT_IN_TEST_PATH_DIRECTORIES = new Set(["test", "tests", "__tests__", "s
 
 // Matches a whole base name that marks a test file in any family language, e.g. `login.spec.ts` or `keys_test.go`.
 // `[^\n]` rather than `.`: JavaScript's `.` also refuses \r, U+2028 and U+2029, which the other four ports accept.
-const BUILT_IN_TEST_FILE_NAME = /^(?:[^\n]*_test\.go|test_[^\n]*\.py|[^\n]*_test\.py|[^\n]*Test\.php|[^\n]*\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs))$/;
+const BUILT_IN_TEST_FILE_NAME = /^(?:[^\n]*_test\.go|test_[^\n]*\.py|[^\n]*_test\.py|[^\n]*Test\.php|[^\n]*\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts))$/;
 
 /**
  * Checks whether a finding's display path matches a built-in directory or file name convention for tests, fixtures, or examples.

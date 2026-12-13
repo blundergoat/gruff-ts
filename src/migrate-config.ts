@@ -1,15 +1,16 @@
-/*
+/**
  * Updates a 0.5 project config for 0.6 when the user runs `migrate-config`.
  *
  * YAML edits keep surrounding comments and settings; JSON rewrites the document when a change is needed:
  * - moves per-command exit gates to `failOn` and drops obsolete secret previews;
  * - prunes retired 0.5 rules, allowlist keys, and sensitive exclusions;
  * - pins `schemaVersion` and validates the migrated config through the 0.6 loader before returning.
+ *
+ * Retired rule ids come from `isRetiredRuleId` in `config.ts`; an unknown id that is not retired stays for validation to reject.
  */
-import { validateParsedConfig } from "./config.ts";
+import { isRetiredRuleId, validateParsedConfig } from "./config.ts";
 import { ConfigLoadError } from "./config-load-error.ts";
 import { arrayValue, isString, objectValue, parseYamlConfig, SUGGEST_EDIT_CONFIG } from "./config-parse.ts";
-import { isKnownRuleId } from "./profiles.ts";
 
 // The one schema version this build reads; a migrated file that named another would be refused on the next run.
 const SCHEMA_VERSION = "gruff-ts.config.v0.1";
@@ -45,51 +46,6 @@ const RETIRED_ALLOWLIST_KEYS: ReadonlySet<string> = new Set([
   "hungarianPrefixes",
   "knownAcronyms",
   "negativeBooleanAllowed",
-]);
-
-// The 40 rules retired in 0.6.0 under ADR-021 (UPGRADING.md items 21, 24, and 26). Only known retired ids are
-// pruned automatically so genuine typos in `rules:` or `sensitiveExclusions:` still fail validation loudly.
-const RETIRED_0_5_RULE_IDS: ReadonlySet<string> = new Set([
-  "complexity.cognitive",
-  "design.deep-relative-import",
-  "docs.magic-threshold-without-rationale",
-  "docs.stale-comment",
-  "docs.useless-docblock",
-  "modernisation.loose-equality",
-  "modernisation.nullish-coalescing-candidate",
-  "modernisation.object-spread-candidate",
-  "modernisation.optional-chaining-candidate",
-  "modernisation.public-property",
-  "naming.acronym-case",
-  "naming.boolean-prefix",
-  "naming.generic-function",
-  "naming.generic-parameter",
-  "naming.hungarian-notation",
-  "naming.inconsistent-casing",
-  "naming.negative-boolean",
-  "security.floating-promise",
-  "security.github-actions-broad-permissions",
-  "security.insecure-random",
-  "security.process-exec",
-  "security.proto-access",
-  "security.risky-lifecycle-script",
-  "sensitive-data.hardcoded-env-value",
-  "sensitive-data.high-entropy-string",
-  "test-quality.conditional-logic",
-  "test-quality.exception-type-only",
-  "test-quality.magic-number-assertion",
-  "test-quality.mock-only-test",
-  "test-quality.no-assertions",
-  "test-quality.no-throw-only-test",
-  "test-quality.only-skip",
-  "test-quality.sleep-in-test",
-  "test-quality.snapshot-only-test",
-  "waste.commented-out-code",
-  "waste.console-log",
-  "waste.empty-function",
-  "waste.redundant-boolean-cast",
-  "waste.redundant-variable",
-  "waste.unused-parameter",
 ]);
 
 /** Active YAML block tracked while scanning lines so pruning only touches matching child sections. */
@@ -400,16 +356,6 @@ function yamlSequenceItemRuleId(itemLines: readonly string[]): string | undefine
     }
   }
   return undefined;
-}
-
-/**
- * Reports whether `ruleId` is a known retired 0.5 rule that is no longer part of the 0.6.0 rule catalogue.
- *
- * @param ruleId - candidate rule identifier from a 0.5 configuration
- * @returns True when `ruleId` is retired and absent from the live catalogue; false otherwise.
- */
-function isRetiredRuleId(ruleId: string): boolean {
-  return RETIRED_0_5_RULE_IDS.has(ruleId) && !isKnownRuleId(ruleId);
 }
 
 /**

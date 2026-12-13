@@ -629,7 +629,7 @@ test("unreachable-code ignores reachable switch cases after returns", () => {
 
   assert.equal(report.findings.some((finding) => finding.ruleId === "waste.unreachable-code"), false);
 
-  // The braced form, as zod's locale files write it (M22 hunt shape), is a branch label too, while a statement
+  // The braced form, as zod's locale files write it, is a branch label too, while a statement
   // after a `return` inside the same case still fires.
   const braced = analyseFixture(`function renderIssue(code: string, expected: string): string {
   switch (code) {

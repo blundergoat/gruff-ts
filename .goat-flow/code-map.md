@@ -77,7 +77,7 @@ gruff-ts/
 │   ├── baseline.ts                = canonical finding order, dedupe, and score-history recording
 │   ├── scoring.ts                 = report scoring, summaries, and finding exit semantics
 │   ├── pillar-summary.ts          = canonical summary pillar rows and ordering
-│   ├── rules.ts                   = catalogue of exactly 81 descriptors across 11 pillars
+│   ├── rules.ts                   = public rule catalogue, listed by `gruff-ts list-rules`
 │   ├── profiles.ts                = built-in rule profile presets that profile: and --profile resolve
 │   ├── selectors.ts               = execution versus presentation rule selectors
 │   ├── rule-list.ts               = list-rules, profile list, and shell completion rendering
@@ -114,8 +114,8 @@ gruff-ts/
 │   └── sample.ts                  = sample source used by manual smoke tests / dashboard
 │
 ├── .claude/                       = Claude Code agent surface (no hooks/ dir; the scripts live in .goat-flow/hooks/)
-│   ├── settings.json              = harness settings (committed); registers the deny-dangerous and deny-git-mutations
-│   │                                PreToolUse hooks and the Stop post-turn hook, all pointing at .goat-flow/hooks/*.sh
+│   ├── settings.json              = Claude permissions and hook registrations for pre-tool checks,
+│   │                                edited-source feedback and the Stop check via .goat-flow/hooks/run-hook.mjs
 │   ├── settings.local.json        = local-only overrides (gitignored)
 │   └── skills/
 │       ├── goat/                  = dispatcher skill
@@ -127,21 +127,21 @@ gruff-ts/
 │       ├── goat-security/         = security review skill
 │       └── goat-qa/               = QA/test skill
 │
-├── .agents/                       = shared Codex skill surface (goat, goat-clarity, goat-plan/debug/review/critique/security/qa)
+├── .agents/                       = shared Codex and Antigravity skills (goat, goat-clarity, goat-plan/debug/review/critique/security/qa)
 ├── .codex/                        = Codex config and permission profile (deny hook shared in .goat-flow/hooks/)
 │
-├── .goat-flow/                    = shared learning loop + skill packs (see .goat-flow/README files inline)
-│   ├── config.yaml                = goat-flow version (1.18.0), skill install policy, and hook toggles
+├── .goat-flow/                    = shared project guidance, learning loop and skill references
+│   ├── config.yaml                = goat-flow version, skill install policy, and hook toggles
 │   ├── architecture.md            = system overview (this companion file)
 │   ├── code-map.md                = this file
 │   ├── glossary.md                = domain term definitions
 │   ├── security-policy.md         = scoped security review policy (`.goat-flow/security-policy.md`, read by goat-security)
-│   ├── hooks/                     = shared deny-dangerous, deny-git-mutations, post-turn-safety, and gruff-code-quality hooks
+│   ├── hooks/                     = shared Node hooks and the optional milestone timer
 │   ├── learning-loop/{footguns,lessons,patterns,decisions}/ = learning loop dirs (READMEs inside)
 │   ├── plans/, scratchpad/        = milestone plans + ephemeral work (gitignored contents)
 │   ├── logs/sessions/, logs/quality/, logs/critiques/, logs/security/    = local continuity + skill output
 │   ├── skill-docs/                = meta references (skill-preamble, skill-conventions, README)
-│   └── skill-docs/playbooks/      = browser-use.md, changelog.md, code-comments.md, gruff-code-quality.md, hook-policy-testing.md, naming-and-placement.md, observability.md, page-capture.md, release-notes.md, skill-playbook-authoring-sync.md, test-selection.md, writing-agent-facing-instructions.md, writing-human-facing-prose.md, writing-sentence-diagnostics.md, writing-structure-diagnostics.md
+│   └── skill-docs/playbooks/README.md = playbook index and selection guidance
 │
 ├── node_modules/                  = vendored npm dependencies; never edit. Holds the goat-flow package whose
 │                                    workflow/hooks/ templates the installed .goat-flow/hooks/ scripts diff against

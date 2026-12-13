@@ -4,7 +4,13 @@
 // Run these tests when changing comment interpretation so ordinary source text keeps its intended scan result.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { exportedDeclarations } from "./doc-rules.ts";
 import { analyseFixture, analyseProject, largeFixtureSourceLines, TS_IGNORE_DIRECTIVE } from "./test-fixtures.ts";
+
+test("export names retain Unicode and dollar signs after heritage keywords", () => {
+  const code = "export class Café {}\nexport class implements$Foo {}\nexport default class extends Base {}";
+  assert.deepEqual(exportedDeclarations(code, code).map(row => row.name), ["Café", "implements$Foo"]);
+});
 
 test("void-prefixed test callbacks do not require internal-function documentation", () => {
   const report = analyseFixture(`// File overview: discarded test registration result.
@@ -339,7 +345,7 @@ ${routingBranches}
   assert.deepEqual(symbols, ["unexplainedRouting"]);
 });
 
-// M22 brief shape (10 findings downstream; 3 of 3 sampled had real rationale): a docblock that states a constraint or a contrast explains the control
+// A docblock that states a constraint or a contrast explains the control
 // flow.
 // The two sampled docblocks are verbatim from the brief.
 //

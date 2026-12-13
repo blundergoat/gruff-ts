@@ -41,7 +41,7 @@ const CONSOLE_COMMANDS = [
   },
 ] as const;
 
-// Cross-port threshold knob names for single-threshold rules (ratified M09 listing contract).
+// Cross-port threshold knob names for single-threshold rules (family listing contract).
 // Any rule without a family knob name publishes `{"threshold": N}` so no new permanent identifier is invented.
 const LISTING_THRESHOLD_KNOB_NAMES: Readonly<Record<string, string>> = {
   "complexity.cyclomatic": "maxComplexity",

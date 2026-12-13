@@ -1,6 +1,6 @@
 // Config `paths.ignore` is authoritative in every invocation shape (explicit file operand and
 // diff/changed-region run), and `check-ignore` shares the same engine. Regression coverage for
-// ADR-007 / M27: before this, an explicitly supplied config-ignored file was analysed and flagged.
+// ADR-007: previously, an explicitly supplied config-ignored file was analysed and flagged.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -124,6 +124,24 @@ test("check-ignore keeps explicit files under fallback parents but reports the d
   }
 });
 
+// Launched from `src`, analyse reads the parent project's config, so check-ignore must reach the same verdict there.
+test("check-ignore from a subdirectory reads the project config", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-ci-subdirectory-"));
+  const previous = cwd();
+  try {
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "package.json"), "{}\n");
+    writeFileSync(join(dir, "src/skip.ts"), FLAGGABLE_SOURCE);
+    writeFileSync(join(dir, ".gruff-ts.yaml"), yamlConfigFixture({ paths: { ignore: ["src/skip.ts"] } }));
+    chdir(join(dir, "src"));
+    const results = checkIgnore(["skip.ts"], { ...CHECK_IGNORE_OPTIONS, paths: ["skip.ts"] });
+    assert.deepEqual(results, [{ path: "skip.ts", isIgnored: true, source: "config", pattern: "src/skip.ts" }]);
+  } finally {
+    chdir(previous);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /*
  * Reads back the directories the starter config tells a new user a recursive scan already skips.
  * Invariant: the names come from the rendered seed, so rewording the seed cannot bypass the check.
@@ -240,7 +258,7 @@ test("an ancestor gitignore disables fallback only for its subtree", () => {
   assert.equal(findingPaths.has("packages/other/node_modules/hidden.ts"), false);
 });
 
-// FAMILY-CONTRACT.md section 7 (precision-floor M04): copied, built and minified code is skipped at any depth and in any
+// FAMILY-CONTRACT.md section 7: copied, built and minified code is skipped at any depth and in any
 // ASCII case even under a governing .gitignore, and every skip is listed with its family reason.
 test("third-party, build-output and minified classes skip whatever the .gitignore says and are listed", () => {
   const report = analyseProject({

@@ -1,9 +1,11 @@
 // Release-truth tests protect facts that users and package consumers rely on between releases.
-// This focused suite scans one unchanged project twice through the full analyser pipeline, pins which
-// file kinds a scan accepts at all, and holds the documented rule counts and schema versions to the
-// live catalogue and renderers.
-// Maintainers reach it when report generation changes ordering, identity, or volatile run metadata,
-// or when they add or remove either a discovery extension or a rule descriptor, or bump a schema.
+//
+// - Scans one unchanged project twice through the full analyser pipeline and expects reports that differ only by `run.generatedAt`.
+// - Pins which file kinds a scan accepts at all.
+// - Holds the documented rule counts and schema versions to the live catalogue and renderers.
+//
+// Maintainers reach it when report generation changes ordering, identity, or volatile run metadata.
+// They also reach it when they add or remove a discovery extension or a rule descriptor, or bump a schema.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -78,6 +80,8 @@ const SCANNED_FIXTURE_FILES: Record<string, string> = {
   "asset.jsx": "export const fourth = 4;\n",
   "asset.mjs": "export const fifth = 5;\n",
   "asset.cjs": "module.exports = { sixth: 6 };\n",
+  "asset.mts": "export const moduleValue: number = 7;\n",
+  "asset.cts": "const commonValue: number = 8;\nmodule.exports = { commonValue };\n",
   "asset.conf": "setting = on\n",
   "asset.config": "setting = on\n",
   "asset.env": "EXAMPLE_FLAG=1\n",
@@ -132,21 +136,21 @@ function analysedFileCount(files: Record<string, string>): number {
 }
 
 /*
- * Pins the discovery allowlist so a widened or narrowed scan surface cannot ship while the
- * documentation still describes the old one. The literal lists are what make widening fail: a
- * fixture headcount only moves for an extension somebody already thought to write a fixture for,
- * so adding an unlisted kind such as `properties` used to leave both counts green.
+ * Pins the discovery allowlist so a widened or narrowed scan surface cannot ship while the documentation still describes the old one.
+ *
+ * The literal lists are what catch widening: a fixture headcount only moves for an extension that already has a fixture.
+ * Without them, adding an unlisted kind such as `properties` would leave both counts green.
  * Invariant: any edit to the three allowlists in `src/discovery.ts` fails one of these assertions.
  */
 test("discovery allowlist matches the documented scan surface", () => {
   const expectedScannedCount = Object.keys(SCANNED_FIXTURE_FILES).length;
 
-  assert.deepEqual([...SCRIPT_FILE_EXTENSIONS], ["ts", "tsx", "js", "jsx", "mjs", "cjs"], SCAN_SURFACE_SWEEP_NOTE);
+  assert.deepEqual([...SCRIPT_FILE_EXTENSIONS], ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"], SCAN_SURFACE_SWEEP_NOTE);
   assert.deepEqual([...TEXT_FILE_EXTENSIONS], ["conf", "config", "env", "ini", "json", "toml", "xml", "yaml", "yml"], SCAN_SURFACE_SWEEP_NOTE);
   assert.deepEqual([...EXACT_SECRET_TEXT_FILES], [".npmrc", ".pypirc", ".envrc", ".netrc"], SCAN_SURFACE_SWEEP_NOTE);
 
-  // The counts stay because the lists alone do not prove discovery honours them - the `.env` prefix
-  // rule and the extensionless names reach a scanned file through a different branch than an extension.
+  // The counts stay because the lists alone do not prove discovery honours them.
+  // The `.env` prefix rule and the extensionless names reach a scanned file through a different branch than an extension does.
   assert.equal(analysedFileCount(SCANNED_FIXTURE_FILES), expectedScannedCount, SCAN_SURFACE_SWEEP_NOTE);
   assert.equal(analysedFileCount(UNSCANNED_FIXTURE_FILES), 0, SCAN_SURFACE_SWEEP_NOTE);
 });
@@ -203,9 +207,9 @@ function documentedTotals(path: string): number[] {
 
 /*
  * Holds every published rule count to the live descriptor catalogue, totals and per-pillar alike.
+ *
  * Invariant: adding or removing a descriptor fails here until all four documents are reconciled.
- * Each side is assembled whole and compared once, so the failure names the file rather than an
- * anonymous loop iteration.
+ * Each side is assembled whole and compared once, so the failure names the file rather than an anonymous loop iteration.
  */
 test("documented rule counts match the live catalogue", () => {
   const liveTotal = ruleDescriptors().length;

@@ -20,11 +20,12 @@ interface CommentScanState {
   isRegex: boolean;
   isRegexEscaped: boolean;
   isRegexCharClass: boolean;
+  templateDepths: number[];
   previousCode: string;
   line: number;
 }
 
-type CommentScanHandler = (source: string, index: number, state: CommentScanState, records: CommentRecord[]) => number | undefined;
+type CommentScanHandler = (source: string, index: number, state: CommentScanState, visit: (record: CommentRecord) => void) => number | undefined;
 
 /**
  * Scans a file's source text and collects comment records in source order for checks that inspect comment text and locations.
@@ -34,12 +35,21 @@ type CommentScanHandler = (source: string, index: number, state: CommentScanStat
  */
 export function commentRecords(source: string): CommentRecord[] {
   const records: CommentRecord[] = [];
-  const state = initialCommentScanState();
-
-  for (let index = 0; index < source.length; index += 1) {
-    index = advanceCommentRecordScan(source, index, state, records);
-  }
+  visitSourceComments(source, record => records.push(record));
   return records;
+}
+
+/**
+ * Visits each source comment immediately so a caller can discard comments unrelated to its check.
+ * @param source - Complete script text to scan once in lexical order.
+ * @param visit - Receives each comment and its source location.
+ * @returns Nothing. Calls the visitor as the lexer advances.
+ */
+export function visitSourceComments(source: string, visit: (record: CommentRecord) => void): void {
+  const state = initialCommentScanState();
+  for (let index = 0; index < source.length; index += 1) {
+    index = advanceCommentRecordScan(source, index, state, visit);
+  }
 }
 
 /** Ordered comment lexer steps keep comment detection deterministic and branch-light. */
@@ -58,15 +68,23 @@ const COMMENT_SCAN_HANDLERS: CommentScanHandler[] = [
  * @param source - the whole file text being scanned
  * @param index - position of the current character in `source`
  * @param state - lexer state, updated by whichever step runs; an unconsumed non-whitespace character becomes `previousCode`
- * @param records - comment records found so far; the comment step appends to it
- * @returns index of the last consumed character, after which `commentRecords` resumes; `index` when no step consumed the character
+ * @param visit - Receives each recognized comment.
+ * @returns The last character consumed, or `index` when no step matches. The comment visitor resumes at the following character.
  */
-function advanceCommentRecordScan(source: string, index: number, state: CommentScanState, records: CommentRecord[]): number {
+function advanceCommentRecordScan(source: string, index: number, state: CommentScanState, visit: (record: CommentRecord) => void): number {
   for (const handler of COMMENT_SCAN_HANDLERS) {
-    const nextIndex = handler(source, index, state, records);
+    const nextIndex = handler(source, index, state, visit);
     if (typeof nextIndex === "number") {
       return nextIndex;
     }
+  }
+  // Only unquoted code reaches here. A closing substitution resumes its template literal.
+  const depth = state.templateDepths.at(-1);
+  if (depth !== undefined && source[index] === "{") state.templateDepths[state.templateDepths.length - 1] = depth + 1;
+  if (depth !== undefined && source[index] === "}") {
+    state.templateDepths.pop();
+    if (depth === 0) state.quote = "`";
+    else state.templateDepths.push(depth - 1);
   }
   updateCommentScanPreviousCode(state, source[index] ?? "");
   return index;
@@ -84,6 +102,7 @@ function initialCommentScanState(): CommentScanState {
     isRegex: false,
     isRegexEscaped: false,
     isRegexCharClass: false,
+    templateDepths: [],
     previousCode: "",
     line: 1,
   };
@@ -130,6 +149,12 @@ function advanceCommentScanLine(state: CommentScanState): void {
  * @returns `index` when the lexer is inside a string or template, so the character is neither code nor a comment; otherwise undefined
  */
 function scanQuotedCommentStep(source: string, index: number, state: CommentScanState): number | undefined {
+  if (state.quote === "`" && !state.isEscaped && source.startsWith("${", index)) {
+    state.templateDepths.push(0);
+    state.previousCode = "{";
+    state.quote = undefined;
+    return index + 1;
+  }
   return scanActiveQuotedCommentState(state, source[index] ?? "") ? index : undefined;
 }
 
@@ -186,15 +211,15 @@ function scanActiveRegexCommentState(state: CommentScanState, character: string)
  * @param source - the whole file text being scanned
  * @param index - position of the current character, a possible `//` or `/*` start
  * @param state - lexer state; its line moves to the comment's last line
- * @param records - comment records found so far; a comment starting here is appended
+ * @param visit - Receives the comment starting at this position.
  * @returns index of the comment's last character, or undefined when none starts here; a line comment stops before its newline for the line count
  */
-function scanCommentRecordStep(source: string, index: number, state: CommentScanState, records: CommentRecord[]): number | undefined {
+function scanCommentRecordStep(source: string, index: number, state: CommentScanState, visit: (record: CommentRecord) => void): number | undefined {
   const record = commentRecordAt(source, index, state.line);
   if (!record) {
     return undefined;
   }
-  records.push(record);
+  visit(record);
   state.line = record.endLine;
   return record.kind === "line" ? record.endIndex - 1 : record.endIndex;
 }

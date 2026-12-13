@@ -36,7 +36,7 @@ Source comments cite learning-loop docs by relative path. A reorg that relocates
 
 Defence: when moving any doc under `.goat-flow/`, grep all source for the old relative path before committing the move (for example `grep -rn "goat-flow/lessons/" --include='*.ts' src`) and update every hit in the same change.
 
-Instance: the learning-loop reorg in commit `cddf7f9` left `src/cli-program.ts` (search: `buildProgram`) and `src/dashboard.ts` (search: `startDashboard`) citing `.goat-flow/lessons/verification.md` after it moved under `.goat-flow/learning-loop/lessons/`; both tripped `docs.stale-comment` until repointed. The same mistake today would produce no finding, so the grep above is the only defence.
+Instance: the learning-loop reorg in commit `cddf7f9` left `src/cli-program.ts` (search: `buildProgram`) and `src/dashboard.ts` (search: `startDashboard`) citing the verification lessons file by its old path after it moved under `.goat-flow/learning-loop/lessons/`; both tripped `docs.stale-comment` until repointed. The same mistake today would produce no finding, so the grep above is the only defence.
 
 ## Footgun: generic Codex skill validation rejects required goat-flow version metadata
 
@@ -47,7 +47,7 @@ The system `skill-creator/scripts/quick_validate.py` validator and goat-flow use
 
 Defence: keep `goat-flow-skill-version`, use goat-flow's own `audit . --agent codex` `agent-skills` result for installed-skill structure, and report template drift separately. Deliberately edited installed skills and hooks are expected to appear in the audit's drift section until their upstream goat-flow templates receive the same fix; never run `install` merely to erase that evidence because it overwrites the local corrections under review.
 
-Smoke evidence: `.goat-flow/logs/sessions/2026-07-16-goat-{critique,plan,qa,security}-tdd.md` records the project-native application checks used instead of claiming generic-validator success or bulletproof coverage.
+Smoke evidence: the local 2026-07-16 goat-critique, goat-plan, goat-qa and goat-security TDD session logs record the project-native application checks used instead of claiming generic-validator success or bulletproof coverage.
 
 ## Footgun: goat-flow upgrades can expose project-owned cold-path drift
 

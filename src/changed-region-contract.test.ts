@@ -147,6 +147,38 @@ test("symbol scope widens an interior interface edit to its declaration-anchored
   assertExhaustivePartition(scoped, full);
 });
 
+// An initializer and a method signature span several lines so an edit can land away from the finding's anchor.
+const MEMBER_SCOPE_SOURCE = `export class Options {
+  first: any =
+    1;
+  second: any;
+  count(): number {
+    return 1;
+  }
+}
+export interface Reader {
+  first: any;
+  read(
+    input: any,
+  ): string;
+  [key: number]: any;
+}
+`;
+
+for (const [member, range, expectedLines, touchesClass] of [
+  ["method body", "6-6", [], true],
+  ["field initializer", "3-3", [2], true],
+  ["interface method", "11-11", [12], false],
+  ["index signature", "14-14", [14], false],
+] as const) {
+  test(`symbol scope keeps only the findings owned by the edited ${member}`, () => {
+    const report = analyseProject({ "options.ts": MEMBER_SCOPE_SOURCE }, { paths: ["options.ts"], changedRanges: range, changedScope: "symbol" });
+    const anyLines = report.findings.filter(finding => finding.ruleId === "waste.any-type").map(finding => finding.line);
+    assert.deepEqual(anyLines, expectedLines);
+    assert.equal(report.findings.some(finding => finding.ruleId === "docs.missing-public-doc" && finding.symbol === "Options"), touchesClass);
+  });
+}
+
 test("symbol scope widens an interior function-body edit to its signature finding", () => {
   const full = fullRegion();
   const scoped = scopeRegion("7-7", "symbol");
@@ -314,9 +346,9 @@ test("diff-scoped analysis reports the same findings from repo root and a nested
     assert.equal(rootEvals.length, 1);
     assert.equal(rootEvals[0]?.filePath, "packages/app/src/index.ts");
 
-    // Parity: the nested run keeps the same finding, expressed in its own root's display path.
+    // Both directories belong to the same Git project, so the nested launch keeps the same path and line.
     assert.equal(subdirEvals.length, 1);
-    assert.equal(subdirEvals[0]?.filePath, "src/index.ts");
+    assert.equal(subdirEvals[0]?.filePath, rootEvals[0]?.filePath);
     assert.equal(subdirEvals[0]?.line, rootEvals[0]?.line);
 
     // The sibling package changed too; nothing from it may leak into the nested run's findings.

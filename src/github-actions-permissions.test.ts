@@ -174,3 +174,25 @@ test("GitHub Actions workflow event parser handles flow sequences and mappings n
     assert.equal(report.findings.some((finding) => finding.ruleId === "security.github-actions-secrets-in-pr"), true, label);
   }
 });
+
+// pull_request_target reports only a job that checks out the pull request's own code and then runs it.
+const HEAD_CHECKOUT = "      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n";
+const PULL_REQUEST_TARGET_JOB_CASES: Array<[string, string, number]> = [
+  ["label-only job", "on: pull_request_target\npermissions: write-all\njobs:\n  label:\n    steps:\n      - uses: actions/labeler@v5\n", 0],
+  ["base checkout in an unrelated job", "on: [pull_request_target, push]\njobs:\n  triage:\n    steps:\n      - uses: actions/labeler@v5\n  build:\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm test\n", 0],
+  ["job guard rules out the event", "on: [pull_request_target, push]\njobs:\n  build:\n    if: github.event_name != 'pull_request_target'\n    steps:\n" + HEAD_CHECKOUT + "      - run: npm test\n", 0],
+  ["event named only in an if: guard", "on: push\njobs:\n  build:\n    if: github.event_name != 'pull_request_target'\n    steps:\n" + HEAD_CHECKOUT + "      - run: npm test\n", 0],
+  ["execution before the head checkout", "on: pull_request_target\njobs:\n  build:\n    steps:\n      - run: echo base\n" + HEAD_CHECKOUT, 0],
+  ["head checkout then run", "on: pull_request_target\njobs:\n  build:\n    steps:\n" + HEAD_CHECKOUT + "      - run: npm test\n", 1],
+  ["steps written as a flow sequence", "on: pull_request_target\njobs:\n  build:\n    steps: [{ uses: actions/checkout@v4, with: { ref: \"${{ github.head_ref }}\" } }, { run: npm test }]\n", 1],
+  ["one job written as a flow mapping", "on: pull_request_target\njobs:\n  build: { runs-on: ubuntu-latest, steps: [{ uses: actions/checkout@v4, with: { ref: \"${{ github.head_ref }}\" } }, { run: npm test }] }\n", 1],
+  ["jobs written as a flow mapping", "on: pull_request_target\njobs: { build: { steps: [{ uses: actions/checkout@v4, with: { ref: \"${{ github.head_ref }}\" } }, { run: npm test }] } }\n", 1],
+  ["flow-sequence steps with a base checkout", "on: pull_request_target\njobs:\n  build:\n    steps: [{ uses: actions/checkout@v4 }, { run: npm test }]\n", 0],
+  ["head-ref checkout then local action", "on:\n  pull_request_target:\njobs:\n  docs:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.head_ref }}\n      - uses: ./.github/actions/build\n", 1],
+];
+for (const [label, workflow, expected] of PULL_REQUEST_TARGET_JOB_CASES) {
+  test("pull_request_target job scope: " + label, () => {
+    const report = analyseProject({ ".github/workflows/target.yml": workflow });
+    assert.equal(report.findings.filter((finding) => finding.ruleId === "security.github-actions-pull-request-target").length, expected);
+  });
+}

@@ -187,7 +187,7 @@ test("rule attribution is keyed by native ruleId", () => {
   assert.equal(second.weight, ADVISORY_WEIGHT);
 });
 
-test("confidence weights the density, which gruff-ts never did before M06", () => {
+test("confidence weights the density, which gruff-ts never did before confidence weighting", () => {
   // Before the break gruff-ts had no confidence dimension: a low-confidence heuristic weighed
   // exactly as much as a certain defect, so a noisy rule could drag a pillar as hard as a real one.
   const high = scoreReport([contractFinding("naming.one", "naming", "warning", { confidence: "high" })], EVALUATED_FILES);

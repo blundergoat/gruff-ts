@@ -143,16 +143,18 @@ export function sensitiveCountOf(findings: Finding[], declarationPosition?: Decl
  * @param path - baseline file to read and validate
  * @param findings - current findings to classify against reviewed counts
  * @param declarationPosition - optional resolver for declaration positions. Omit it to rank by finding line.
- * @returns Visible findings, per-input statuses, counts, collisions, resolved review rows and the baseline entry total.
+ * @param countResolved - false for a scan of part of the project, whose missing reviewed findings may sit in files it never read
+ * @returns Visible findings, per-input statuses, counts, collisions, resolved review rows (none when countResolved is false) and the entry total.
  * @throws {BaselineFileError} - the baseline cannot be read or validated for this run.
  */
-export function applyBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver): BaselineApplication {
+export function applyBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver, countResolved = true): BaselineApplication {
   const document = readBaselineDocument(path);
   const reviewed = new Map(document.occurrences.map((entry) => [entry.identity, entry]));
   const identities = findingIdentities(findings, declarationPosition);
   const groups = groupByIdentity(findings, identities);
   const statuses = classify(findings, identities, groups, reviewed);
-  const resolved = resolvedSurplus(document.occurrences, groups, statuses);
+  // Only a whole-project scan can tell that a reviewed finding is gone rather than unread.
+  const resolved = countResolved ? resolvedSurplus(document.occurrences, groups, statuses) : [];
 
   return {
     findings: findings.filter((_, index) => statuses[index] !== "unchanged"),

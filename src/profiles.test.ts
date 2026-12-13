@@ -80,6 +80,9 @@ test("nested profile files resolve extends relative to the profile file", () => 
       "profiles/team.yaml": `extends: ./base.yaml\nrules:\n  size.file-length:\n    threshold: ${relativeProfileFileLength}\n`,
       "profiles/base.yaml": `extends: gruff.recommended\nrules:\n  size.function-length:\n    threshold: ${relativeBaseFunctionLength}\n`,
     });
+    writeFixtureFiles(dir, { "profiles/old.yaml": "rules:\n  waste.unused-parameter:\n    enabled: false\n" });
+    assert.throws(() => resolveProfile("./profiles/old.yaml", dir),
+      (error: unknown) => error instanceof Error && "suggestion" in error && String(error.suggestion).includes("old.yaml") && String(error.suggestion).includes("waste.unused-parameter"));
     const definition = resolveProfile("./profiles/team.yaml", dir);
     assert.equal(definition.rules.get("size.file-length")?.threshold, relativeProfileFileLength);
     assert.equal(definition.rules.get("size.function-length")?.threshold, relativeBaseFunctionLength);
@@ -101,6 +104,13 @@ test("profile with an unknown rule id errors clearly", () => {
   assert.throws(
     () => resolveProfile({ extends: "gruff.recommended", rules: { "made.up-rule": { enabled: false } } }, cwd()),
     /Unknown rule id in profile: "made\.up-rule"/,
+  );
+});
+
+test("a retired profile rule points to config migration", () => {
+  assert.throws(
+    () => resolveProfile({ rules: { "waste.unused-parameter": { enabled: false } } }, cwd()),
+    (error: unknown) => error instanceof Error && "suggestion" in error && String(error.suggestion).includes("migrate-config"),
   );
 });
 
@@ -136,18 +146,13 @@ test("profile summaries report all three built-ins with monotonic enabled counts
   // Rules that ship off by default run under no preset until a config enables them, so they are not counted: two from
   // ADR-021, the side-effect and invariant rules, whose keyword lists cannot accept a comment written in other words,
   // waste.swallowed-catch, whose measured precision stayed below the waste floor after its repair,
-  // complexity.cyclomatic, below the 0.60 floor after its precision-floor M14 repair, five whose 0.6.0 precision
-  // samples did not establish the floor (precision-floor M02), and security.unsafe-deserialization, which no
-  // finding survived its precision-floor M02 repair to measure.
+  // complexity.cyclomatic, below the 0.60 floor after calibration, and three whose 0.6.0 precision
+  // samples did not establish the floor.
   const offByDefault = ruleDescriptors().filter((descriptor) => descriptor.isEnabledByDefault === false).map((descriptor) => descriptor.ruleId);
   assert.deepEqual(offByDefault.sort(), [
     "complexity.cyclomatic",
     "docs.missing-invariant-doc",
     "docs.missing-side-effect-doc",
-    "security.inner-html",
-    "security.open-redirect-candidate",
-    "security.path-traversal-candidate",
-    "security.unsafe-deserialization",
     "sensitive-data.aws-access-key",
     "sensitive-data.database-url-password",
     "sensitive-data.jwt-token",

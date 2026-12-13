@@ -1,7 +1,7 @@
 // Shared release constants that keep CLI version output, JSON envelopes, and text report hints aligned.
 //
 // `VERSION` must match `package.json`; `OUTPUT_VOLUME_HINT_THRESHOLD` controls when `analyse` suggests `gruff-ts summary`.
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 
 /*
  * Finding count at which `analyse --format text` appends a one-line pointer to `gruff-ts summary`.

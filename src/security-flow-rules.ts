@@ -132,18 +132,91 @@ const SECURITY_FLOW_RULES: readonly SecurityFlowRule[] = [
  * @param codeLine - single source line checked for the first catalogue source pattern and matching sink calls
  * @param lineNumber - one-based line number assigned to appended findings
  * @param findings - accumulator that receives matching candidate findings
+ * @param localRedirectLines - lines whose redirect destinations have already been checked in the syntax tree
  * @returns Nothing. Appends to findings at lineNumber in file for matching sinks, leaving matchers and findings untouched if no source matches.
  */
-export function analyseSecurityFlowLine(file: SourceFile, codeLine: string, lineNumber: number, findings: Finding[]): void {
+export function analyseSecurityFlowLine(file: SourceFile, codeLine: string, lineNumber: number, findings: Finding[], localRedirectLines?: ReadonlySet<number>): void {
   const source = sourceToken(codeLine);
   if (!source) {
     return;
   }
   for (const rule of SECURITY_FLOW_RULES) {
+    if (rule.ruleId === "security.open-redirect-candidate" && localRedirectLines?.has(lineNumber)) {
+      continue;
+    }
     if (sourceAppearsInSink(codeLine, source.pattern, rule.callPattern)) {
       findings.push(securityFlowFinding(file, lineNumber, rule, source.kind));
     }
   }
+}
+
+/**
+ * Find lines whose direct redirect sinks all have a fixed local path or deployment base path.
+ * @param syntax - The clean source tree using the same line boundaries as the fallback matcher.
+ * @returns One-based lines where the text matcher can skip redirect candidates.
+ */
+export function fixedRedirectLines(syntax: TsSourceFile): ReadonlySet<number> {
+  const lines = new Map<number, boolean>();
+  walk(syntax, (node) => {
+    const destination = directRedirectDestination(node, syntax);
+    if (!destination) return;
+    const line = lineIndexOf(syntax, node) + 1;
+    lines.set(line, lines.get(line) !== false && fixedRedirectDestination(destination));
+  });
+  return new Set([...lines].filter(([, fixed]) => fixed).map(([line]) => line));
+}
+
+/**
+ * Read the destination of the redirect calls and assignments that the text matcher covers.
+ * @param node - Candidate call or assignment in the tree.
+ * @param syntax - Source tree for reading the sink's spelling.
+ * @returns The destination, or undefined when the node is outside the fallback redirect grammar.
+ */
+function directRedirectDestination(node: TsNode, syntax: TsSourceFile): TsNode | undefined {
+  if (typescriptSyntax.isCallExpression(node)
+    && /\b(?:(?:res|reply|response)\.redirect|(?:location|window\.location)\.(?:assign|replace))$/.test(node.expression.getText(syntax))) {
+    return node.arguments.length === 1 ? node.arguments[0] : node;
+  }
+  if (typescriptSyntax.isBinaryExpression(node) && node.operatorToken.kind === typescriptSyntax.SyntaxKind.EqualsToken
+    && /\b(?:location|window\.location)\.href$/.test(node.left.getText(syntax))) {
+    return node.right;
+  }
+  return undefined;
+}
+
+/**
+ * Check whether a redirect has a fixed local path prefix, or joins the deployment's base path to one.
+ * @param destination - Value passed to the redirect sink.
+ * @returns True when the expression fits one of the supported destination shapes.
+ */
+function fixedRedirectDestination(destination: TsNode): boolean {
+  const { PlusToken } = typescriptSyntax.SyntaxKind;
+  let prefix = destination;
+  while (typescriptSyntax.isParenthesizedExpression(prefix) || typescriptSyntax.isBinaryExpression(prefix) && prefix.operatorToken.kind === PlusToken) {
+    if (typescriptSyntax.isParenthesizedExpression(prefix)) {
+      prefix = prefix.expression;
+    } else {
+      const { left, right } = prefix;
+      // An operator-configured base path and a literal route do not take a destination from a request.
+      if (prefix === destination && typescriptSyntax.isStringLiteral(right) && hasLocalPathPrefix(right.text)
+        && left.getText() === "process.env.BASE_PATH" && !isImportedCalleeShadowed(left, "process")
+        && !left.getSourceFile().statements.some((statement) => statementBindsName(statement, "process"))) {
+        return true;
+      }
+      prefix = left;
+    }
+  }
+  if (typescriptSyntax.isTemplateExpression(prefix)) return hasLocalPathPrefix(prefix.head.text);
+  return typescriptSyntax.isStringLiteralLike(prefix) && hasLocalPathPrefix(prefix.text);
+}
+
+/**
+ * Check the literal start of a destination before any caller-selected text.
+ * @param text - Literal initial segment of the destination.
+ * @returns True when the fixed part already begins a path, query, or fragment on this origin.
+ */
+function hasLocalPathPrefix(text: string): boolean {
+  return /^\/[a-z\d._~?#-]/i.test(text) && !/[\\\t\n\r]/.test(text);
 }
 
 /**
@@ -297,7 +370,7 @@ const AST_FLOW_SINKS: readonly AstFlowSink[] = [
     ruleId: "security.xxe-candidate",
     sinkKind: "xml-entity-expansion",
     shouldReportSameLine: true,
-    isSink: ({ callee, call, unsafeXmlParsers }) => isXxeSink(callee, call, unsafeXmlParsers),
+    isSink: ({ callee, call, sourceFile, unsafeXmlParsers }) => isXxeSink(sourceFile, callee, call, unsafeXmlParsers),
   },
 ];
 
@@ -599,7 +672,7 @@ function collectRedirectAliases(namedBindings: TsNamedImportBindings, callees: S
 
 /**
  * Collect syntax-only source-to-sink findings. A local script parse increments the shared parse count.
- * An unavailable parse or failed traversal leaves findings unchanged; full scans retain the separate same-line pass.
+ * An unavailable parse or a recovery-tree error leaves findings unchanged. Full scans retain the separate same-line pass.
  * Invariant: this pass never uses TypeScript type-checking, emit, or schema changes.
  *
  * @param file - discovered script file whose display path anchors emitted fingerprints
@@ -607,6 +680,7 @@ function collectRedirectAliases(namedBindings: TsNamedImportBindings, callees: S
  * @param findings - accumulator that receives additional AST flow findings
  * @param sharedSourceFile - the run's shared parse result. Null or undefined triggers a local parse.
  * @returns Nothing. Appends AST flow findings after a successful traversal.
+ * @throws {RangeError} When traversal exhausts the stack, so the file scanner can retry a worker failure.
  */
 export function analyseSecurityFlow(file: SourceFile, source: string, findings: Finding[], sharedSourceFile?: TsSourceFile | null): void {
   // Reuse the run's AST when available to avoid parsing and counting the script twice.
@@ -615,7 +689,7 @@ export function analyseSecurityFlow(file: SourceFile, source: string, findings: 
     return;
   }
   // Recovery-tree text or position access can throw, so publish the local buffer only after traversal succeeds.
-  // This optional pass reports security evidence; recovery failures add no reliable evidence, so they stay silent.
+  // Recovery failures add no reliable evidence. Stack exhaustion must reach the file scanner so a worker can retry.
   // Discarding the buffer avoids partial results, while full scans retain separate same-line candidates.
   const flowFindings: Finding[] = [];
   try {
@@ -633,7 +707,10 @@ export function analyseSecurityFlow(file: SourceFile, source: string, findings: 
     for (const scope of scopes) {
       analyseFlowScope(parsedSource, scope, frameworkRedirectCallees, fileReadCallees, file, flowFindings);
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof RangeError && error.message.includes("Maximum call stack size exceeded")) {
+      throw error;
+    }
     return;
   }
   for (const flow of flowFindings) {
@@ -801,6 +878,8 @@ function recordUnsafeXmlParser(parsedSource: TsSourceFile, node: TsNode, unsafeX
 /**
  * Check redirect assignments and sink calls for request-derived input.
  * Same-line invariant: legacy scanners own these cases except for opted-in sink rules and unshadowed imported framework redirects.
+ * Check the redirect's destination before following its inputs because a fixed local path can contain request data
+ * without letting that data choose the site. Keep the other sinks on their own input rules.
  *
  * @param parsedSource - parsed file used to read expressions and locate them in source
  * @param node - source node checked for an assignment or call
@@ -829,6 +908,10 @@ function reportSink(
   const isFrameworkRedirectCallee = frameworkRedirectCallees.has(callee) && !isImportedCalleeShadowed(call, callee);
   const sink = AST_FLOW_SINKS.find((candidate) => candidate.isSink({ callee, call, sourceFile: parsedSource, unsafeXmlParsers, isFrameworkRedirectCallee }));
   if (!sink) {
+    return;
+  }
+  const destination = call.arguments?.length === 1 ? call.arguments[0] : undefined;
+  if (sink.ruleId === "security.open-redirect-candidate" && destination && fixedRedirectDestination(destination)) {
     return;
   }
   // A request-controlled filename proves path influence, not control of the bytes read.
@@ -876,14 +959,15 @@ function unsafeDeserializationSinkForm(callee: string): DeserializationSinkForm 
  *
  * @param call - AST call use site from which enclosing scopes are walked upward
  * @param callee - source spelling of the callee whose root identifier is checked
+ * @param bindingScope - declaration's lexical scope when checking a locally bound runner
  * @returns True if callee's root name is shadowed by an enclosing binding, or false if unshadowed or root is empty.
  */
-function isImportedCalleeShadowed(call: TsNode, callee: string): boolean {
+export function isImportedCalleeShadowed(call: TsNode, callee: string, bindingScope?: TsNode): boolean {
   const rootName = callee.split(".", 1)[0];
   if (!rootName) {
     return false;
   }
-  for (let ancestor = call.parent; ancestor && !typescriptSyntax.isSourceFile(ancestor); ancestor = ancestor.parent) {
+  for (let ancestor = call.parent; ancestor && ancestor !== bindingScope && !typescriptSyntax.isSourceFile(ancestor); ancestor = ancestor.parent) {
     if (functionLikeBindsName(ancestor, rootName) || lexicalStatementsBindName(ancestor, rootName) || loopOrCatchBindsName(ancestor, rootName)) {
       return true;
     }
@@ -1023,6 +1107,7 @@ function reportRedirectAssignmentSink(parsedSource: TsSourceFile, node: TsNode, 
   if (!/^(?:location|window\.location)\.href$/.test(left)) {
     return;
   }
+  if (fixedRedirectDestination(node.right)) return;
   const hit = taintedExpression(node.right, parsedSource, tainted);
   if (!hit) {
     return;
@@ -1173,17 +1258,18 @@ function hasSafeYamlSchema(call: TsCallLikeExpression, parsedSource: TsSourceFil
 /**
  * Check callee text and call options for XXE sink syntax, including locals initialized by flagged parser constructions.
  *
- * @param callee - source text of the call target checked for parser methods or inline construction
+ * @param parsedSource - parsed syntax tree used to read an inline parser construction
+ * @param callee - source text of the call target checked for parser methods
  * @param call - call expression whose arguments are checked for unsafe libxml options
  * @param unsafeXmlParsers - local parser variable names recorded as constructed with entity expansion enabled
  * @returns True for flagged libxml options, recorded parser methods, or inline unsafe parser constructions; otherwise false.
  */
-function isXxeSink(callee: string, call: TsCallLikeExpression, unsafeXmlParsers: ReadonlySet<string>): boolean {
+function isXxeSink(parsedSource: TsSourceFile, callee: string, call: TsCallLikeExpression, unsafeXmlParsers: ReadonlySet<string>): boolean {
   const parserMethod = callee.match(/^([A-Za-z_$][A-Za-z0-9_$]*)\.(?:parse|parseFromString)$/);
   return (
     (isLibxmlEntityExpandingCall(callee) && hasUnsafeXmlParserOption(call)) ||
     (parserMethod !== null && unsafeXmlParsers.has(parserMethod[1] ?? "")) ||
-    isInlineUnsafeXmlParserCall(callee)
+    isInlineUnsafeXmlParserCall(parsedSource, call)
   );
 }
 
@@ -1199,34 +1285,36 @@ function isLibxmlEntityExpandingCall(callee: string): boolean {
 }
 
 /**
- * Perform textual option checks on call arguments for unsafe XML entity-expansion flags.
+ * Perform option checks on call arguments for unsafe XML entity-expansion flags.
  *
- * @param call - call expression whose arguments are inspected as source text
- * @returns True if any argument contains noent, dtdload, or processEntities set to true, or a resolveEntity property; missing arguments return false.
+ * @param call - call expression whose arguments are inspected
+ * @returns True if any argument sets noent, dtdload, or processEntities to true, or sets a resolveEntity that can expand entities;
+ *   missing arguments return false.
  */
 function hasUnsafeXmlParserOption(call: TsCallLikeExpression): boolean {
-  return (call.arguments ?? []).some((argument) => /\b(?:noent|dtdload|processEntities)\s*:\s*true\b|\bresolveEntity\s*:/.test(argument.getText()));
+  return (call.arguments ?? []).some((argument) => /\b(?:noent|dtdload|processEntities)\s*:\s*true\b/.test(argument.getText()) || setsExpandingResolveEntity(argument));
 }
 
 /**
- * Check whether callee text matches an inline XMLParser or DOMParser call with entity-expansion option syntax.
+ * Check whether a call parses XML with a parser constructed inline, as in `new DOMParser({ ... }).parseFromString(text)`.
  *
- * @param callee - source text of the call target
- * @returns True for inline new XMLParser(...).parse with processEntities: true or new DOMParser(...).parseFromString with resolveEntity; else false.
+ * @param parsedSource - parsed syntax tree used to inspect the construction
+ * @param call - call expression whose target is checked
+ * @returns True when the call's `parse` or `parseFromString` method belongs to an unsafe parser construction; else false.
  */
-function isInlineUnsafeXmlParserCall(callee: string): boolean {
-  return (
-    /\bnew\s+XMLParser\s*\([^)]*\bprocessEntities\s*:\s*true[^)]*\)\.parse$/.test(callee) ||
-    /\bnew\s+DOMParser\s*\([^)]*\bresolveEntity\s*:[^)]*\)\.parseFromString$/.test(callee)
-  );
+function isInlineUnsafeXmlParserCall(parsedSource: TsSourceFile, call: TsCallLikeExpression): boolean {
+  const target = call.expression;
+  return typescriptSyntax.isPropertyAccessExpression(target)
+    && (target.name.text === "parse" || target.name.text === "parseFromString")
+    && isUnsafeXmlParserConstruction(parsedSource, skipParentheses(target.expression));
 }
 
 /**
- * Check whether an expression constructs XMLParser (with processEntities: true) or DOMParser (with resolveEntity).
+ * Check whether an expression constructs XMLParser (with processEntities: true) or DOMParser (with an entity-expanding resolveEntity).
  *
  * @param parsedSource - parsed syntax tree used to inspect constructor callee and argument text
  * @param expr - AST expression tested as a NewExpression parser construction
- * @returns True for recognized XMLParser or DOMParser constructions containing unsafe-option syntax; other expressions return false.
+ * @returns True for recognized XMLParser or DOMParser constructions containing unsafe options; other expressions return false.
  */
 function isUnsafeXmlParserConstruction(parsedSource: TsSourceFile, expr: TsNode): boolean {
   if (!typescriptSyntax.isNewExpression(expr)) {
@@ -1236,8 +1324,124 @@ function isUnsafeXmlParserConstruction(parsedSource: TsSourceFile, expr: TsNode)
   const text = expr.getText(parsedSource);
   return (
     (/^(?:XMLParser|fastXmlParser\.XMLParser)$/.test(callee) && /\bprocessEntities\s*:\s*true\b/.test(text)) ||
-    (/^(?:DOMParser|xmldom\.DOMParser)$/.test(callee) && /\bresolveEntity\s*:/.test(text))
+    (/^(?:DOMParser|xmldom\.DOMParser)$/.test(callee) && setsExpandingResolveEntity(expr))
   );
+}
+
+/**
+ * Check whether an expression sets a `resolveEntity` option, at any depth, whose value can expand entities.
+ * `false`, `null`, `undefined` and a resolver that returns nothing, `null`, `undefined` or an empty string are hardened values.
+ * Any other value still counts, including a function this expression only names, because its body is not read.
+ *
+ * @param expr - parser construction or option argument to search
+ * @returns True when some `resolveEntity` member holds a value other than a hardened one.
+ */
+function setsExpandingResolveEntity(expr: TsNode): boolean {
+  let isExpanding = false;
+  /**
+   * Visits a syntax node and its descendants, recording the first expanding `resolveEntity` member.
+   *
+   * @param node - AST node to inspect and traverse recursively.
+   * @returns Nothing. Sets `isExpanding` when a member's value can expand entities.
+   */
+  const visit = (node: TsNode): void => {
+    if (isExpanding) {
+      return;
+    }
+    if (isResolveEntityMember(node) && !isHardenedResolveEntity(node)) {
+      isExpanding = true;
+      return;
+    }
+    node.forEachChild(visit);
+  };
+  visit(expr);
+  return isExpanding;
+}
+
+/**
+ * Check whether a node is an object member named `resolveEntity`: a property, a method or a shorthand property.
+ *
+ * @param node - AST node to test
+ * @returns True for a `resolveEntity` property assignment, method declaration or shorthand property.
+ */
+function isResolveEntityMember(node: TsNode): boolean {
+  if (!typescriptSyntax.isPropertyAssignment(node) && !typescriptSyntax.isMethodDeclaration(node) && !typescriptSyntax.isShorthandPropertyAssignment(node)) {
+    return false;
+  }
+  const name = node.name;
+  return (typescriptSyntax.isIdentifier(name) || typescriptSyntax.isStringLiteral(name)) && name.text === "resolveEntity";
+}
+
+/**
+ * Check whether a `resolveEntity` member holds a hardened value: `false`, `null`, `undefined`, or a resolver that resolves nothing.
+ * A shorthand property names a value defined elsewhere, so it is never proven hardened.
+ *
+ * @param member - `resolveEntity` property assignment, method declaration or shorthand property
+ * @returns True when the member cannot expand entities; false when it can or the value is unresolved.
+ */
+function isHardenedResolveEntity(member: TsNode): boolean {
+  if (typescriptSyntax.isMethodDeclaration(member)) {
+    return member.body !== undefined && isNoOpResolverBody(member.body);
+  }
+  if (!typescriptSyntax.isPropertyAssignment(member)) {
+    return false;
+  }
+  const resolver = skipParentheses(member.initializer);
+  if (resolver.kind === typescriptSyntax.SyntaxKind.FalseKeyword || isNullishValue(resolver)) {
+    return true;
+  }
+  return (typescriptSyntax.isArrowFunction(resolver) || typescriptSyntax.isFunctionExpression(resolver)) && isNoOpResolverBody(resolver.body);
+}
+
+/**
+ * Check whether a resolver body resolves nothing: an empty block, bare returns, or returns of a nullish value or an empty string.
+ *
+ * @param body - block body or arrow-function expression body
+ * @returns True when every path yields no entity text.
+ */
+function isNoOpResolverBody(body: TsNode): boolean {
+  if (!typescriptSyntax.isBlock(body)) {
+    return isNullishOrEmptyText(skipParentheses(body));
+  }
+  return body.statements.every((statement) => typescriptSyntax.isEmptyStatement(statement)
+    || (typescriptSyntax.isReturnStatement(statement) && (statement.expression === undefined || isNullishOrEmptyText(skipParentheses(statement.expression)))));
+}
+
+/**
+ * Check whether an expression is `null`, `undefined` or a `void` expression.
+ *
+ * @param expr - expression to test, with parentheses already removed
+ * @returns True for a nullish value.
+ */
+function isNullishValue(expr: TsNode): boolean {
+  return expr.kind === typescriptSyntax.SyntaxKind.NullKeyword
+    || (typescriptSyntax.isIdentifier(expr) && expr.text === "undefined")
+    || typescriptSyntax.isVoidExpression(expr);
+}
+
+/**
+ * Check whether an expression is nullish or an empty string literal, the values a resolver returns to resolve nothing.
+ *
+ * @param expr - expression to test, with parentheses already removed
+ * @returns True for `null`, `undefined`, `void ...`, `""`, `''` or an empty template.
+ */
+function isNullishOrEmptyText(expr: TsNode): boolean {
+  return isNullishValue(expr)
+    || ((typescriptSyntax.isStringLiteral(expr) || typescriptSyntax.isNoSubstitutionTemplateLiteral(expr)) && expr.text === "");
+}
+
+/**
+ * Remove any parentheses around an expression.
+ *
+ * @param expr - expression that may be parenthesized
+ * @returns The innermost non-parenthesized expression.
+ */
+function skipParentheses(expr: TsNode): TsNode {
+  let current = expr;
+  while (typescriptSyntax.isParenthesizedExpression(current)) {
+    current = current.expression;
+  }
+  return current;
 }
 
 /**

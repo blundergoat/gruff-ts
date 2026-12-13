@@ -1,4 +1,4 @@
-// Precision-floor M14: size and complexity findings report in two bands (FAMILY-CONTRACT.md section 12, search `Size and
+// Size and complexity findings report in two bands (FAMILY-CONTRACT.md section 12, search `Size and
 // complexity findings in two bands`), and four more function forms are measured by the size and complexity rules only.
 import assert from "node:assert/strict";
 import test from "node:test";

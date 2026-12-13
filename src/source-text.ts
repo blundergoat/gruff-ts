@@ -584,6 +584,10 @@ function defaultMaskState(): MaskState {
 function maskNonCodeCharacter(source: string, index: number, state: MaskState): MaskStep {
   const character = source[index] ?? "";
   const next = source[index + 1] ?? "";
+  // Keep a CRLF ending intact even inside a comment, so masked and original lines split to the same lengths.
+  if (character === "\r" && next === "\n") {
+    return { text: "\r", skip: 0 };
+  }
   if (character === "\n") {
     return maskNewline(state);
   }

@@ -1,12 +1,38 @@
 ---
 category: parser
-last_reviewed: 2026-11-28
+last_reviewed: 2026-12-13
 hallucination-risk: high
 ---
 
 # Parser footguns (`src/source-text.ts`, `src/parsed-script.ts`)
 
 Static-analysis surfaces that look like a real TS parser may still be regex/character heuristics, syntax-only parser passes, or single-file text scans. Agents reading the code from names alone (`functionBlocks`, `parseDiagnostics`, `analyseDeadCode`) tend to over-trust them - that is the trap.
+
+## Footgun: function traversal crosses lexical binding boundaries
+
+**Status:** active | **Created:** 2026-12-13 | **Evidence:** ACTUAL_MEASURED
+**Decision changed:** Use `walkScope` to collect a function's calls and returns. Use `ScopeReader.declarationOf` to identify the declaration visible at each use.
+**Trigger phase:** ACT
+
+**Prevention:** Keep nested blocks in the function walk so returns inside branches still count. Resolve identifiers from the use outward. A parameter or an unknown local value stops the search. For `var`, stop at the enclosing function, namespace, class static block or file.
+
+Pass the use site to `ScopeReader.isReassigned`. A write from a closure can change the outer value, while a write to a same-named parameter in another function cannot. Check declaration identity when matching reads as well as writes.
+
+At `91e7105`, the reader put an outer `url` and a block-local `url` in the same table. It discarded both initializers and missed the inner request. The timing rule attributed a module helper's result to a callback parameter with the same name.
+
+**Evidence:** `src/security-rubric-scopes.ts` at `bindingOwner` and `enclosingScope`, `src/security-timing-rule.ts` at `DigestReader.callDigest`, `src/security-jwt-rule.ts` at `namedReads` and `verificationKeys`, and `src/security-rubric-rules.test.ts` (search: `only writes to the same binding`).
+
+## Footgun: a shadowed import can still spell the module name
+
+**Status:** active | **Created:** 2026-12-13 | **Evidence:** ACTUAL_MEASURED
+**Decision changed:** Stop building a qualified path when a local declaration shadows an import.
+**Trigger phase:** ACT
+
+**Prevention:** Test a namespace import whose local name matches the module, alongside an aliased import. Keep a genuine module call in the same fixture.
+
+When a parameter hid the `crypto` import, returning its raw spelling still produced `crypto.createHmac` after property lookup. Renaming only the parameter and its uses removed the spurious warning. Returning `undefined` for the hidden import keeps the caller from rebuilding the module path.
+
+**Evidence:** `src/security-rubric-scopes.ts` at `ScopeReader.qualifiedName` and `src/security-rubric-rules.test.ts` (search: `timing comparisons ignore a shadowed namespace`).
 
 ## Footgun: `functionBlocks` is AST-backed only when its caller supplies the shared parse
 

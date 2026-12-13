@@ -89,7 +89,11 @@ function dedupeKey(finding: Finding): string {
   if (finding.ruleId === "docs.missing-public-doc" && finding.symbol) {
     return [finding.ruleId, finding.filePath, finding.symbol].join("\0");
   }
-  // A column means the scanner pinpointed the occurrence; same-line occurrences stay distinct.
+  // Keep both findings when nested casts start at the same column but have different types or end positions.
+  if (finding.column !== undefined && finding.ruleId === "modernisation.double-cast") {
+    return JSON.stringify([finding.fingerprint, finding.column, finding.endLine, finding.metadata.sourceType, finding.metadata.targetType]);
+  }
+  // For other precisely located findings, the column distinguishes multiple occurrences on one line.
   if (finding.column !== undefined) {
     return [finding.fingerprint, String(finding.column)].join("\0");
   }

@@ -119,7 +119,7 @@ test("provider-shaped API keys use the fixed family marker vocabulary", () => {
   providerTokenCases.forEach(({ matchedValue }) => assert.equal(JSON.stringify(report).includes(matchedValue), false));
 });
 
-test("M26 URL credentials and payment-card PII fire with deterministic redaction", () => {
+test("URL credentials and payment-card PII fire with deterministic redaction", () => {
   const report = analyseFixture(
     `REMOTE_CONTROL_URL=${URL_CREDENTIAL_FIXTURE_VALUE}
 PAYMENT_CARD=${CREDIT_CARD_FIXTURE_VALUE}
@@ -163,7 +163,7 @@ PAYMENT_CARD=${CREDIT_CARD_FIXTURE_VALUE}
   );
 });
 
-test("M26 PHI (MBI/MRN) and GCP service-account detectors fire and redact across every renderer", () => {
+test("PHI (MBI/MRN) and GCP service-account detectors fire and redact across every renderer", () => {
   const phiReport = analyseFixture(`PATIENT_MBI=${MBI_FIXTURE_VALUE}\nMRN: ${MRN_FIXTURE_VALUE}\n`, { fileName: ".env" });
   const gcpReport = analyseFixture(
     JSON.stringify({
@@ -283,7 +283,7 @@ void gdpByCountry; void cardNumber; void formatted; void irregularStatistic;
 });
 
 test("a marker word silences a URL password but not a fixed-shape key, and a masked key stays quiet", () => {
-  // Family decision of 2026-09-20, amended 2026-09-26 (M10 D33): a marker word inside a fixed-shape key begins no
+  // Family decision of 2026-09-20, amended 2026-09-26: a marker word inside a fixed-shape key begins no
   // token, so it silences nothing, but AWS's documented example key is a vendor-documented sample and never reports.
   // Redaction fixtures still use REDACTED, and a masked key names no credential.
   const awsDocExampleKey = ["AKIAIOSFODNN7", "EXAMPLE"].join("");
@@ -389,10 +389,10 @@ const mixed = "${AWS_ACCESS_KEY_FIXTURE_VALUE}"; const other = "${GOOGLE_API_KEY
   assert.equal(ruleIds.has("sensitive-data.api-key-pattern"), true);
 });
 
-// M22 hunt shape (zod `template-literal.test.ts`): a URL written as a template literal type describes a shape. A
+// Zod regression (`template-literal.test.ts`): a URL written as a template literal type describes a shape. A
 // runtime template, the family redaction corpus's connection string at `db.example.invalid`, the sample fixture and a
 // JSDoc documentation-host URL all still report at error: the documentation-host half waits for ratified host semantics.
-test("M22 database-url-password skips template literal types and keeps every runtime credential", () => {
+test("database-url-password skips template literal types and keeps every runtime credential", () => {
   // Returns a synthetic URL with scheme as its protocol, user as username, secret as password and rest as its host/path suffix.
   // The parts are joined at runtime so this helper contains no complete credential-shaped literal.
   const credential = (scheme: string, user: string, secret: string, rest: string): string => [scheme, "://", user, ":", secret, "@", rest].join("");
@@ -436,10 +436,10 @@ test("sensitive-data findings default to the warning their descriptors publish",
   assert.equal(sensitive.every((entry) => entry.severity === "warning"), true);
 });
 
-// M22 code review fixture: a template literal type is skipped only when its password is wholly a type interpolation
+// A template literal type is skipped only when its password is wholly a type interpolation
 // straight after the user. A literal password written beside a `${string}` user, or before a `:${string}` suffix,
 // still reports, because the type shapes the rest of the URL, not the secret.
-test("M22 database-url-password still reports a literal password beside a type-level user", () => {
+test("database-url-password still reports a literal password beside a type-level user", () => {
   // Returns a synthetic PostgreSQL URL with user as username and secret as password, assembling parts without a full credential literal.
   const credential = (user: string, secret: string): string => ["postgres://", user, ":", secret, "@db.internal/app"].join("");
   const report = analyseFixture([
