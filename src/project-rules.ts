@@ -117,7 +117,7 @@ export function analyseArchitectureRules(index: ProjectIndex, config: Config, fi
 }
 
 export const CIRCULAR_IMPORT_RULE_ID = "design.circular-import";
-const LARGE_MODULE_CONCENTRATION_RULE_ID = "design.large-module-concentration";
+export const LARGE_MODULE_CONCENTRATION_RULE_ID = "design.large-module-concentration";
 
 /**
  * Records one finding for each cyclic runtime-import component in deterministic `importCycles` order, skipping components without an anchor.
@@ -184,7 +184,7 @@ function circularImportLine(index: ProjectIndex, anchorPath: string, cycle: Impo
  * @param findings - destination for the finding if the largest file qualifies
  * @returns Nothing. Appends a finding only when the project and largest file meet the rule's conditions.
  */
-function analyseLargeModuleConcentration(index: ProjectIndex, config: Config, findings: Finding[]): void {
+export function analyseLargeModuleConcentration(index: ProjectIndex, config: Config, findings: Finding[]): void {
   const candidate = largeModuleCandidate(index, largeModuleThresholds(config));
   if (!candidate) {
     return;

@@ -6,6 +6,10 @@
 
 - `gruff-ts init` now seeds `paths.ignore` with local agent-tooling globs (`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, `.goat-flow/**`), leaving `.github/**` unignored so workflow security rules run. Existing `paths.ignore` entries stay preserved on `init --force`.
 
+### Fixed
+
+- `analyse --diff -` and `hook --diff -` now resolve nested `--relative` and `--no-relative` patches (ties resolve to repo root), analyse pure rename-only destinations whole-file, skip unrelated broken files on zero-match `hook <dir> --diff -`, and report diff-scoped `analysedFiles`.
+
 ## v0.7.0 - 2026-12-12
 
 ### Added

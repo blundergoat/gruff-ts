@@ -20,7 +20,7 @@ import { makeFinding } from "./findings.ts";
 import { applyConfiguredSeverity, finding, parameterNames } from "./findings-helpers.ts";
 import { commentRecords, type CommentRecord } from "./comment-scanner.ts";
 import { catalogueConfidence } from "./rules.ts";
-import { analyseArchitectureRules, analyseCircularImportRule, buildProjectIndex, CIRCULAR_IMPORT_RULE_ID, extractImportStatements, importEdgesForSource, isProductionSourcePath, isTestPath, type ProjectSource } from "./project-rules.ts";
+import { analyseArchitectureRules, analyseCircularImportRule, analyseLargeModuleConcentration, buildProjectIndex, CIRCULAR_IMPORT_RULE_ID, extractImportStatements, importEdgesForSource, isProductionSourcePath, isTestPath, LARGE_MODULE_CONCENTRATION_RULE_ID, type ProjectSource } from "./project-rules.ts";
 import { analyseBlockMeasures, analyseBlockRules, type BlockRuleContext, blockRuleContext, type FunctionBlock, functionBlocks, measuredOnlyFunctionBlocks } from "./blocks.ts";
 import { bandedFields, LOWER_BAND_FILE, SPLIT_FILE } from "./limit-band.ts";
 import { analyseClassRules } from "./class-rules.ts";
@@ -76,7 +76,8 @@ export function analyse(requestedOptions: AnalysisOptions): AnalysisReport {
     }
     return failedRunReport(preparation.projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, error.message);
   }
-  const run = completeAnalysis(preparation, options, "diagnose", changedScope, true);
+  const scoped = options.generateBaseline ? { preparation, narrowed: false } : narrowPreparationForDiff(preparation, changedScope);
+  const run = completeAnalysis(scoped.preparation, options, "diagnose", changedScope, true, scoped.narrowed);
   const changedResult = filterChangedFindings(run.baselineResult.findings, changedScope, run.scanned.sources);
 
   // Generation uses the full scan, so errors anywhere in that scan must stay visible.
@@ -127,7 +128,8 @@ function filterChangedSuppressedFindings(
 
 /**
  * Build the full and changed-region views the hook needs to distinguish a new finding from one already covered by a baseline.
- * Both views use one read of the user's files. With no change selector, both fields point to that full scan.
+ * Invariant: active diffs intersect discovered files before scanning so zero-match diffs skip unrelated files and report exact `analysedFiles`.
+ * Both views share one read of the user's files; with no change selector, both fields point to that full scan.
  *
  * @param currentOptions - full-scan options resolved from the launch directory
  * @param scopedOptions - change-scoped options providing the diff or range selector and formatting choices
@@ -139,7 +141,14 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   scopedOptions = targetsFromLaunchDirectory(scopedOptions);
   // A hook without `--diff`, `--since`, or `--changed-ranges` has no narrower view to resolve.
   const scopedChangedScope = hasChangedRegion ? changedRegionScope(scopedOptions, projectRootFromTargets(scopedOptions.paths)) : undefined;
-  const run = completeAnalysis(prepareAnalysis(currentOptions), currentOptions, "throw", scopedChangedScope);
+  const preparation = prepareAnalysis(currentOptions);
+  const diffScoped = narrowPreparationForDiff(preparation, scopedChangedScope);
+  // Skip parsing unrelated files when a diff selects zero files, or when no file baseline needs full-tree occurrence counts.
+  const useDiffScopedScan = scopedChangedScope !== undefined
+    && scopedChangedScope.explicitRanges === undefined
+    && (diffScoped.preparation.discovery.files.length === 0 || currentOptions.baseline === undefined);
+  const scanPreparation = useDiffScopedScan ? diffScoped.preparation : preparation;
+  const run = completeAnalysis(scanPreparation, currentOptions, "throw", scopedChangedScope, false, useDiffScopedScan && diffScoped.narrowed);
   const currentReport = reportFromRun(run, currentOptions, run.baselineResult);
   // An unscoped hook presents the same findings it uses for baseline comparison.
   if (!hasChangedRegion) {
@@ -147,14 +156,52 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   }
   const scopedChangedResult = filterChangedFindings(run.baselineResult.findings, scopedChangedScope, run.scanned.sources);
   const scopedSuppressedFindings = filterChangedSuppressedFindings(run.suppressedFindings, scopedChangedScope, run.scanned.sources);
+  const scopedDiscovery = useDiffScopedScan ? run.discovery : diffScoped.preparation.discovery;
+  const scopedScanned = useDiffScopedScan
+    ? run.scanned
+    : {
+        ...run.scanned,
+        unreadableFiles: scopedDiscovery.files.filter((file) => run.scanned.unreadablePaths.has(file.displayPath)).length,
+        evaluatedFiles: scopedDiscovery.files.filter((file) => run.scanned.evaluatedPaths.has(file.displayPath)).length,
+      };
   // Same file-scoped diagnostics policy as diff-scoped analyse, so both surfaces agree.
   const scopedReport = reportFromRun(
-    { ...run, diagnostics: filterScopedDiagnostics(run.diagnostics, scopedChangedScope), suppressedFindings: scopedSuppressedFindings },
+    {
+      ...run,
+      discovery: scopedDiscovery,
+      scanned: scopedScanned,
+      diagnostics: filterScopedDiagnostics(run.diagnostics, scopedChangedScope),
+      suppressedFindings: scopedSuppressedFindings,
+    },
     scopedOptions,
     { ...run.baselineResult, findings: scopedChangedResult.findings },
     scopedChangedResult.suppressedCount,
   );
   return { currentReport, scopedReport };
+}
+
+/**
+ * Intersects discovered source files with an active diff scope before parsing so zero-match diffs skip unrelated broken files
+ * and `analysedFiles` counts only diff-selected files intersected with operands.
+ *
+ * @param preparation - Prepared project root, config, diagnostics, and full discovery result.
+ * @param changedScope - Resolved changed-region scope, or undefined when running an unscoped scan.
+ * @returns The original or diff-narrowed preparation and whether any discovered file was filtered out before scanning.
+ */
+function narrowPreparationForDiff(
+  preparation: AnalysisPreparation,
+  changedScope: ChangedRegionScope | undefined,
+): { preparation: AnalysisPreparation; narrowed: boolean } {
+  if (!changedScope || changedScope.explicitRanges !== undefined) {
+    return { preparation, narrowed: false };
+  }
+  const files = preparation.discovery.files.filter(
+    (file) => changedScope.changedFiles.has(file.displayPath) || changedScope.wholeFiles.has(file.displayPath),
+  );
+  return {
+    preparation: { ...preparation, discovery: { ...preparation.discovery, files } },
+    narrowed: files.length < preparation.discovery.files.length,
+  };
 }
 
 /**
@@ -332,6 +379,7 @@ function withCatalogueConfidence(finding: Finding): Finding {
  * @param unusableBaseline - `throw` lets the hook report a refusal. `diagnose` keeps findings and adds a fatal baseline diagnostic.
  * @param changedScope - optional changed-region scope indicating which files need retained source and AST snapshots for symbol expansion
  * @param mayUseWorkers - true lets an unscoped scan use worker threads; the hook leaves it false and scans on the main thread
+ * @param isDiffNarrowed - true when discovery was pre-filtered to a subset of project files by an active diff
  * @returns Findings, diagnostics, and suppression counts for rendering. An empty findings list can still have diagnostics.
  * @throws {BaselineFileError} - a baseline file failure in throw mode.
  */
@@ -341,6 +389,7 @@ function completeAnalysis(
   unusableBaseline: "throw" | "diagnose" = "throw",
   changedScope?: ChangedRegionScope,
   mayUseWorkers = false,
+  isDiffNarrowed = false,
 ): AnalysisRun {
   const { projectRoot, config, diagnostics, discovery } = preparation;
   pushMissingPathDiagnostics(discovery.missingPaths, diagnostics);
@@ -348,7 +397,7 @@ function completeAnalysis(
   const scanned = scanDiscoveredSources(discovery.files, config, diagnostics, changedScope, mayUseWorkers);
   const allFindings = sortedUniqueFindings([
     ...scanned.findings,
-    ...analyseProjectIndex(projectRoot, options, discovery.files, scanned.projectSources, config).filter((finding) => ruleEnabled(config, finding.ruleId)),
+    ...analyseProjectIndex(projectRoot, options, discovery.files, scanned.projectSources, config, isDiffNarrowed).filter((finding) => ruleEnabled(config, finding.ruleId)),
   ].map((finding) => applyConfiguredSeverity(config, withCatalogueConfidence(finding))));
   // An approved sensitive exclusion removes the finding from the report and gate, but its audit count still covers the full scan.
   const excluded = partitionSensitiveExclusions(allFindings, config.sensitiveExclusions);
@@ -361,8 +410,8 @@ function completeAnalysis(
   const inline = applyInlineSuppressions(namedFindings, testPathSkipped.suppressions, scanned.sources);
   // A missing file or parse error makes `--generate-baseline` unsafe because it would save a partial review.
   const scanInvalid = diagnostics.some((diagnostic) => diagnostic.invalidatesRun !== false);
-  // A budget limit or skipped non-text file can hide an existing finding even when the run itself succeeds.
-  const sourcesComplete = !scanInvalid && !diagnostics.some((diagnostic) => diagnostic.diagnosticType === "bounded-deep-scan")
+  // A budget limit, skipped non-text file, or diff-narrowed file set can hide an existing finding even when the run succeeds.
+  const sourcesComplete = !isDiffNarrowed && !scanInvalid && !diagnostics.some((diagnostic) => diagnostic.diagnosticType === "bounded-deep-scan")
     && !scanned.notes.some((note) => note.noteType === "non-text-file");
   const baselineResult = options.generateBaseline && scanInvalid
     ? { findings: inline.findings, diagnostics: [] }
@@ -505,8 +554,10 @@ export interface FileScan {
 interface SourceScanResult {
   findings: Finding[];
   evaluatedFiles: number;
+  evaluatedPaths: Set<string>;
   // Files skipped as non-text, or that could not be read; the report leaves them out of its analysed-file count.
   unreadableFiles: number;
+  unreadablePaths: Set<string>;
   projectSources: ProjectSource[];
   sources: Map<string, { file: SourceFile; source: string; parsed?: ParsedScript }>;
   declarationSpans: Map<string, DeclarationSpan[]>;
@@ -580,7 +631,9 @@ function scanDiscoveredSources(
   const result: SourceScanResult = {
     findings: [],
     evaluatedFiles: 0,
+    evaluatedPaths: new Set(),
     unreadableFiles: 0,
+    unreadablePaths: new Set(),
     projectSources: [],
     sources: new Map(),
     declarationSpans: new Map(),
@@ -629,6 +682,7 @@ function mergeFileScan(result: SourceScanResult, diagnostics: RunDiagnostic[], f
   }
   if (scan.isUnreadable) {
     result.unreadableFiles += 1;
+    result.unreadablePaths.add(file.displayPath);
   }
   if (scan.projectSource) {
     result.projectSources.push({ ...scan.projectSource, file });
@@ -641,6 +695,7 @@ function mergeFileScan(result: SourceScanResult, diagnostics: RunDiagnostic[], f
   }
   if (scan.isEvaluated) {
     result.evaluatedFiles += 1;
+    result.evaluatedPaths.add(file.displayPath);
   }
 }
 
@@ -981,32 +1036,45 @@ function isGeneratedSource(source: string): boolean {
  * @param scopedFiles - discovered files whose paths define which root cycles to keep
  * @param projectSources - scanned source snapshots for the scoped project index
  * @param config - enables cross-file rules and supplies their settings
+ * @param isDiffNarrowed - true when an active diff narrowed discovery before scanning so root circular-import context stays available
  * @returns Cross-file findings under the scoped reporting contract, or an empty list if no pass runs or produces a finding.
  */
-function analyseProjectIndex(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[], projectSources: ProjectSource[], config: Config): Finding[] {
-  const shouldUseRootCircularContext = ruleEnabled(config, CIRCULAR_IMPORT_RULE_ID) && shouldBuildRootCircularContext(projectRoot, options, scopedFiles);
-  const shouldUseScopedIndex = isAnyRuleEnabled(config, SCOPED_PROJECT_INDEX_RULE_IDS) || (ruleEnabled(config, CIRCULAR_IMPORT_RULE_ID) && !shouldUseRootCircularContext);
-  if (!shouldUseScopedIndex && !shouldUseRootCircularContext) {
-    return [];
-  }
+function analyseProjectIndex(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[], projectSources: ProjectSource[], config: Config, isDiffNarrowed = false): Finding[] {
+  const shouldUseRootCircularContext = ruleEnabled(config, CIRCULAR_IMPORT_RULE_ID) && shouldBuildRootCircularContext(projectRoot, options, scopedFiles, isDiffNarrowed);
+  // Under diff narrowing, evaluate concentration over all production files so balanced projects avoid FPs while dominant touched files still fire.
+  const shouldUseRootConcentrationContext = isDiffNarrowed && scopedFiles.length > 0 && ruleEnabled(config, LARGE_MODULE_CONCENTRATION_RULE_ID);
+  const shouldUseScopedIndex = (!isDiffNarrowed && ruleEnabled(config, LARGE_MODULE_CONCENTRATION_RULE_ID))
+    || (ruleEnabled(config, CIRCULAR_IMPORT_RULE_ID) && !shouldUseRootCircularContext);
+  if (!shouldUseScopedIndex && !shouldUseRootCircularContext && !shouldUseRootConcentrationContext) return [];
   const findings: Finding[] = [];
-  if (shouldUseScopedIndex) {
-    const index = buildProjectIndex(projectSources);
-    analyseArchitectureRules(index, config, findings, { shouldSkipCircularImports: shouldUseRootCircularContext });
-  }
-  if (shouldUseRootCircularContext) {
-    findings.push(...rootCircularImportFindings(projectRoot, options, scopedFiles, config));
-  }
+  if (shouldUseScopedIndex) analyseArchitectureRules(buildProjectIndex(projectSources), config, findings, { shouldSkipCircularImports: shouldUseRootCircularContext });
+  if (shouldUseRootCircularContext) findings.push(...rootCircularImportFindings(projectRoot, options, scopedFiles, config));
+  if (shouldUseRootConcentrationContext) findings.push(...rootLargeModuleConcentrationFindings(projectRoot, options, scopedFiles, config));
   return findings;
 }
 
-const PROJECT_INDEX_RULE_IDS = [
-  CIRCULAR_IMPORT_RULE_ID,
-  "design.large-module-concentration",
-] as const;
-const SCOPED_PROJECT_INDEX_RULE_IDS = [
-  "design.large-module-concentration",
-] as const;
+/**
+ * Evaluates `design.large-module-concentration` against full-project production scripts during a diff-narrowed scan.
+ * Invariant: supplemental reads never inflate `analysedFiles`, add unread diagnostics, bump the cycle-read counter, or report untouched files.
+ *
+ * @param projectRoot - Project root directory for full-project production discovery.
+ * @param options - Discovery settings to preserve while clearing narrowed path operands.
+ * @param scopedFiles - Diff-selected files eligible to receive concentration findings.
+ * @param config - Rule configuration providing thresholds, deep-scan budget, and ignore rules.
+ * @returns Concentration findings whose file belongs to `scopedFiles`, or an empty list when no touched file dominates the project.
+ */
+function rootLargeModuleConcentrationFindings(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[], config: Config): Finding[] {
+  const requestedFiles = new Set(scopedFiles.map((file) => file.displayPath));
+  const rootDiscovery = discoverSources(projectRoot, { ...options, paths: [] }, config);
+  const sources = rootDiscovery.files
+    .filter((file) => file.isScript && isProductionSourcePath(file.displayPath))
+    .flatMap((file) => readSupplementalProjectSource(file, config) ?? []);
+  const findings: Finding[] = [];
+  analyseLargeModuleConcentration(buildProjectIndex(sources), config, findings);
+  return findings.filter((finding) => requestedFiles.has(finding.filePath));
+}
+
+const PROJECT_INDEX_RULE_IDS = [CIRCULAR_IMPORT_RULE_ID, LARGE_MODULE_CONCENTRATION_RULE_ID] as const;
 
 /**
  * Determine whether a scoped scan needs extra graph context rooted at projectRoot to find cycles through scopedFiles.
@@ -1014,10 +1082,17 @@ const SCOPED_PROJECT_INDEX_RULE_IDS = [
  * @param projectRoot - project root directory used to resolve requested target paths
  * @param options - scan options whose explicit path operands determine if the scan is already root-wide
  * @param scopedFiles - files discovered for the requested targets
- * @returns True when scopedFiles and explicit paths are non-empty and none resolve to projectRoot; false otherwise.
+ * @param isDiffNarrowed - true when an active diff narrowed discovery to a subset of files
+ * @returns True when scopedFiles is non-empty and either diff-narrowed or explicit paths stay below projectRoot; false otherwise.
  */
-function shouldBuildRootCircularContext(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[]): boolean {
-  if (scopedFiles.length === 0 || options.paths.length === 0) {
+function shouldBuildRootCircularContext(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[], isDiffNarrowed = false): boolean {
+  if (scopedFiles.length === 0) {
+    return false;
+  }
+  if (isDiffNarrowed) {
+    return true;
+  }
+  if (options.paths.length === 0) {
     return false;
   }
   return options.paths.every((input) => displayPath(projectRoot, absolutize(projectRoot, input)) !== ".");
@@ -1106,6 +1181,17 @@ function readGraphSource(reader: GraphSourceReader, path: string): ProjectSource
  */
 function graphProjectSource(file: SourceFile, config: Config): ProjectSource | undefined {
   rootGraphSourceReads += 1;
+  return readSupplementalProjectSource(file, config);
+}
+
+/**
+ * Read one supplemental root script into a project-index snapshot without recording primary-scan diagnostics.
+ *
+ * @param file - Discovered script to read from disk.
+ * @param config - Scan configuration supplying deep-scan budget limits.
+ * @returns The script snapshot when readable, within budget, and retained; otherwise undefined.
+ */
+function readSupplementalProjectSource(file: SourceFile, config: Config): ProjectSource | undefined {
   try {
     const source = readFileSync(file.absolutePath, "utf8");
     return !deepScanBudgetDiagnostic(file, source, config) && shouldRetainProjectSource(file, source) ? projectSource(file, source) : undefined;

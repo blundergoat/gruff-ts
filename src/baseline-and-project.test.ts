@@ -236,7 +236,8 @@ test("working-tree diff treats untracked files as whole-file changed", () => {
 
       const report = analyse({ ...baselineRoundTripOptions(), diff: "working-tree" });
       assert.deepEqual([...evalFindingFiles(report)], ["untracked.ts"]);
-      assert.equal(report.suppressedCount !== undefined && report.suppressedCount > 0, true);
+      assert.equal(report.paths.analysedFiles, 1);
+      assert.equal(report.suppressedCount, 0);
     },
   );
 });
