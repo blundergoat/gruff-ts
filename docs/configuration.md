@@ -132,7 +132,10 @@ the family fallback also skips `.fleet`, `.idea`, `.vscode`, `build`, `coverage`
 and `node_modules` at any depth. Once a `.gitignore` exists in that chain, it
 owns those names for the subtree. Committed control metadata such
 as `.agents`, `.claude`, `.codex`, `.github`, and `.goat-flow` stays scannable
-unless Git or config excludes it.
+in built-in discovery unless Git or config excludes it; `gruff-ts init` seeds
+`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, and
+`.goat-flow/**` into `paths.ignore` while leaving `.github/**` unignored so
+GitHub Actions security rules run.
 
 Use `--include-ignored` when you intentionally want to scan third-party,
 fallback and Git-ignored paths. An explicit supported file also bypasses those
