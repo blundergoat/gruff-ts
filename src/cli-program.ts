@@ -49,6 +49,7 @@ const SCAN_TIMEOUT_DESCRIPTION = "Parsed and accepted for cross-port compatibili
 // Shared `--profile` flag help for analyse/report/summary/dashboard. The value is a built-in profile
 // name or a profile file path; it overrides any config-file `profile:` block (CLI wins, per ADR-010).
 const PROFILE_OPTION_DESCRIPTION = "Apply a built-in profile (gruff.minimal, gruff.recommended, gruff.strict) or a profile file path. Overrides a config-file profile:.";
+const FAMILY_PROFILE_DESCRIPTION = `Use default for configured rules or security to run and score only security and sensitive-data. ${PROFILE_OPTION_DESCRIPTION}`;
 
 /**
  * Writes output to stdout unless suppressed by the program's flags, ensuring a trailing newline.
@@ -349,7 +350,7 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .argument("[paths...]", "Files or directories to analyse.")
     .option("--config <path>", "Path to a gruff YAML config file.")
     .option("--no-config", "Skip auto-applying the default .gruff-ts.yaml file for this run.")
-    .option("--profile <spec>", PROFILE_OPTION_DESCRIPTION)
+    .option("--profile <spec>", FAMILY_PROFILE_DESCRIPTION)
     .option("--deep-scan-budget <lines:bytes|off>", "Override both deep-scan bounds as LINES:BYTES, or disable the budget with off.", parseDeepScanBudget)
     .option("--format <format>", "Output format: text, json, html, markdown, github, hotspot, or sarif.", parseAnalyseFormat, "text")
     .option("--fail-on <severity>", "Finding severity that fails the run: advisory, warning, error, or none.", parseFailOn, "advisory")
@@ -387,7 +388,7 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
       await runWithConfigErrorHandling(async () => {
         // Validate display selector names before scanning so a typo exits 2 without writing a baseline or running analysis.
         validateDisplaySelectors(displaySelectorsFrom(rawOptions));
-        const baseOptions = normalizeOptions(paths, rawOptions, { shouldAllowBaselineFlag: true });
+        const baseOptions = normalizeOptions(paths, familyProfileOptions(rawOptions), { shouldAllowBaselineFlag: true });
         const configured = configuredSeverities(baseOptions, "analyse", command);
         const options = configured.options;
         await maybePromptInitConfig(program, projectRootFromTargets(options.paths), promptOptionsFromAnalysis(options));
@@ -696,7 +697,7 @@ function registerReportCommand(program: Command, runAnalyse: AnalyseRunner): voi
     .option("--output <path>", "Write report to a file.")
     .option("--config <path>", "Path to a gruff YAML config file.")
     .option("--no-config", "Skip auto-applying the default .gruff-ts.yaml file for this run.")
-    .option("--profile <spec>", PROFILE_OPTION_DESCRIPTION)
+    .option("--profile <spec>", FAMILY_PROFILE_DESCRIPTION)
     .option("--deep-scan-budget <lines:bytes|off>", "Override both deep-scan bounds as LINES:BYTES, or disable the budget with off.", parseDeepScanBudget)
     .option("--fail-on <severity>", "Finding severity that fails the run: advisory, warning, error, or none.", parseFailOn, "none")
     .option("--include-ignored", "Include files under default and Git ignored paths; config ignores still apply.")
@@ -709,7 +710,7 @@ function registerReportCommand(program: Command, runAnalyse: AnalyseRunner): voi
       }
       await runWithConfigErrorHandling(async () => {
         const format = rawOptions.format === "json" ? "json" : "html";
-        const baseOptions = normalizeOptions(paths, { ...rawOptions, format }, { shouldAllowBaselineFlag: false });
+        const baseOptions = normalizeOptions(paths, familyProfileOptions({ ...rawOptions, format }), { shouldAllowBaselineFlag: false });
         const { options, displayFloor } = configuredSeverities(baseOptions, "report", command);
         await maybePromptInitConfig(program, projectRootFromTargets(options.paths), promptOptionsFromAnalysis(options));
         const report = runAnalyse(options);
@@ -858,6 +859,7 @@ function collectSelectorList(rawValue: string, previous: string[]): string[] {
  */
 function executionSelectorsFrom(rawOptions: Record<string, unknown>): ExecutionSelectors {
   return {
+    ...(rawOptions.securityProfile === true ? { securityProfile: true } : {}),
     includeRules: selectorList(rawOptions.includeRule),
     excludeRules: selectorList(rawOptions.excludeRule),
     includePillars: selectorList(rawOptions.includePillar),
@@ -1107,7 +1109,7 @@ function assertFullScanHistoryOptions(rawOptions: Record<string, unknown>): void
   // Execution selectors score only a subset of the rule catalogue and cannot append to full-scan trend history.
   if (isExecutionRequested(executionSelectorsFrom(rawOptions))) {
     throw new ConfigLoadError(
-      "`--history-file` requires a full scan and cannot be combined with `--include-rule`, `--exclude-rule`, `--include-pillar`, or `--exclude-pillar`.",
+      "`--history-file` requires a full scan and cannot be combined with `--profile security`, `--include-rule`, `--exclude-rule`, `--include-pillar`, or `--exclude-pillar`.",
       "Remove the execution selector option, or omit `--history-file` for this partial-catalogue scan.",
       false,
     );
@@ -1194,6 +1196,20 @@ function hookDiffBase(options: AnalysisOptions): Partial<{ diffBase: string; isD
  */
 function configOption(rawOptions: Record<string, unknown>): Partial<Pick<AnalysisOptions, "config">> {
   return typeof rawOptions.config === "string" ? { config: rawOptions.config } : {};
+}
+
+/**
+ * Resolve family names before treating a CLI profile as a local file.
+ *
+ * @param rawOptions - analyse or report options from Commander
+ * @returns Options preserving project profiles for default and applying security as an execution restriction.
+ */
+function familyProfileOptions(rawOptions: Record<string, unknown>): Record<string, unknown> {
+  const { profile, ...rest } = rawOptions;
+  if (profile === "security") {
+    return { ...rest, securityProfile: true };
+  }
+  return profile === "default" ? rest : rawOptions;
 }
 
 /**

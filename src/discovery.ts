@@ -3,7 +3,8 @@
 // Owns the single allowlist of scannable extensions (`pushSourceFile`), applies ignore rules in precedence order
 // (`paths.ignore`, VCS directories, `.gitignore`, third-party/minified defaults, and fallback directories), and normalizes display paths.
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { ConfigLoadError } from "./config-load-error.ts";
 import type { AnalysisOptions, Config, IgnoreSource, ScanSurfaceNote, SkippedPath } from "./types.ts";
 
 // `absolutePath` is what `node:fs` operates on; `displayPath` is project-relative inside the run root and absolute outside it.
@@ -205,9 +206,15 @@ export const EXACT_SECRET_TEXT_FILES: readonly string[] = [".npmrc", ".pypirc", 
  * @param absolutePath - candidate file path checked against the script and text allowlists
  * @param files - accumulator receiving a source record for supported files; unsupported paths leave it unchanged
  * @returns Nothing. Adds the source record for a supported path to files.
+ * @throws {ConfigLoadError} when a source name has no unambiguous portable form.
  */
 function pushSourceFile(projectRoot: string, absolutePath: string, files: SourceFile[]): void {
   if (isScannableSourceFile(absolutePath)) {
+    const path = relative(projectRoot, absolutePath);
+    // POSIX permits literal backslashes. Translating one to a slash can merge two different source files.
+    if ((sep === "/" && path.includes("\\")) || /^[A-Za-z]:/u.test(path)) {
+      throw new ConfigLoadError("A source path has a drive prefix or literal backslash.", "Rename it or exclude it from the scan.");
+    }
     files.push({ absolutePath, displayPath: displayPath(projectRoot, absolutePath), isScript: isScriptFile(absolutePath) });
   }
 }

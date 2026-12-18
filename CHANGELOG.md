@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `analyse` and `report` accept `--profile security` to run and score only security and sensitive-data rules. `--profile default` preserves the configured selection. Use a path such as `./default.json` or `./security.yaml` to load a profile file.
+- JSON analysis reports list the files counted in `paths.analysedFiles` under `paths.extensions.ts.paths.scanned`.
+
 ### Changed
 
 - `gruff-ts init` now seeds `paths.ignore` with local agent-tooling globs (`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, `.goat-flow/**`), leaving `.github/**` unignored so workflow security rules run. Existing `paths.ignore` entries stay preserved on `init --force`.

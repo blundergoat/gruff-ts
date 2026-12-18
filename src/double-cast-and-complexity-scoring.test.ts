@@ -35,7 +35,7 @@ const COMPLEXITY_CLUSTER_REPORT: AnalysisReport = {
   tool: { name: "gruff-ts", version: "0.3.0-test" },
   run: { projectRoot: "/tmp/project", format: "text", failOn: "none", generatedAt: "2026-05-31T00:00:00.000Z" },
   summary: { advisory: 0, warning: CLUSTER_FINDINGS.length, error: 0, total: CLUSTER_FINDINGS.length },
-  paths: { analysedFiles: 1, ignoredPaths: [], skipped: [], missingPaths: [] },
+  paths: { analysedFiles: 1, scanned: ["bad.ts"], ignoredPaths: [], skipped: [], missingPaths: [] },
   diagnostics: [],
   suppressions: [],
   findings: CLUSTER_FINDINGS,

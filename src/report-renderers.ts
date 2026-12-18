@@ -129,7 +129,7 @@ interface MachineEnvelopeCore {
     topOffenders: Array<{ file: string; score: number | null; penalty: number; findings: number }>;
   };
   diagnostics: MachineDiagnostic[];
-  paths: { analysedFiles: number; details: MachinePathDetail[]; ignoredPaths: string[]; missingPaths: string[] };
+  paths: { analysedFiles: number; extensions: { ts: { paths: { scanned: string[] } } }; details: MachinePathDetail[]; ignoredPaths: string[]; missingPaths: string[] };
   suppressions: MachineSuppression[];
   baseline?: { applied: boolean; generated: boolean; path?: string; source: string; suppressedFindings: number; entries: number; newFindings: number; unchangedFindings: number; resolvedFindings: number };
   diff?: { enabled: true; filteredFindings: number; mode: "changed-regions" };
@@ -178,6 +178,9 @@ function toJsonSummary(report: AnalysisReport, exitCode?: number): JsonSummaryRe
 function machineEnvelopeCore(report: AnalysisReport, exitCode = exitFor(report, report.run.failOn)): MachineEnvelopeCore {
   const { details, ignoredPaths } = machinePathProjection(report);
   const missingPaths = machinePaths(report.paths.missingPaths, report.run.projectRoot);
+  // Match the other ports' UTF-8 ordering even for names outside the Unicode basic multilingual plane.
+  const scanned = machinePaths(report.paths.scanned, report.run.projectRoot)
+    .sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
   return {
     tool: report.tool,
     run: machineRun(report),
@@ -199,6 +202,7 @@ function machineEnvelopeCore(report: AnalysisReport, exitCode = exitFor(report, 
     diagnostics: report.diagnostics.map((diagnostic) => machineDiagnostic(diagnostic, report.run.projectRoot)),
     paths: {
       analysedFiles: report.paths.analysedFiles,
+      extensions: { ts: { paths: { scanned } } },
       details,
       ignoredPaths,
       missingPaths,

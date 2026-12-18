@@ -161,7 +161,6 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
     ? run.scanned
     : {
         ...run.scanned,
-        unreadableFiles: scopedDiscovery.files.filter((file) => run.scanned.unreadablePaths.has(file.displayPath)).length,
         evaluatedFiles: scopedDiscovery.files.filter((file) => run.scanned.evaluatedPaths.has(file.displayPath)).length,
       };
   // Same file-scoped diagnostics policy as diff-scoped analyse, so both surfaces agree.
@@ -438,6 +437,7 @@ function completeAnalysis(
  */
 function reportFromRun(run: AnalysisRun, options: AnalysisOptions, baselineResult: BaselineApplication, suppressedCount?: number): AnalysisReport {
   const findings = baselineResult.findings;
+  const scanned = run.discovery.files.map((file) => file.displayPath).filter((path) => !run.scanned.unreadablePaths.has(path));
   return {
     schemaVersion: "gruff.analysis.v3",
     tool: { name: "gruff-ts", version: VERSION },
@@ -455,7 +455,8 @@ function reportFromRun(run: AnalysisRun, options: AnalysisOptions, baselineResul
     summary: summarize(findings),
     paths: {
       // Files skipped as non-text, or that could not be read, were discovered but never analysed.
-      analysedFiles: run.discovery.files.length - run.scanned.unreadableFiles,
+      analysedFiles: scanned.length,
+      scanned,
       ignoredPaths: run.discovery.ignoredPaths,
       skipped: run.discovery.skipped,
       missingPaths: run.discovery.missingPaths,
@@ -511,7 +512,7 @@ export function failedRunReport(projectRoot: string, format: OutputFormat, diagn
     // Use the analyse default threshold because the caller handles the refusal status separately.
     run: { projectRoot, format, failOn: "advisory", generatedAt: new Date().toISOString() },
     summary: summarize([]),
-    paths: { analysedFiles: 0, ignoredPaths: [], skipped: [], missingPaths: [] },
+    paths: { analysedFiles: 0, scanned: [], ignoredPaths: [], skipped: [], missingPaths: [] },
     diagnostics: [{ diagnosticType, message }],
     suppressions: [],
     findings: [],
@@ -556,7 +557,6 @@ interface SourceScanResult {
   evaluatedFiles: number;
   evaluatedPaths: Set<string>;
   // Files skipped as non-text, or that could not be read; the report leaves them out of its analysed-file count.
-  unreadableFiles: number;
   unreadablePaths: Set<string>;
   projectSources: ProjectSource[];
   sources: Map<string, { file: SourceFile; source: string; parsed?: ParsedScript }>;
@@ -632,7 +632,6 @@ function scanDiscoveredSources(
     findings: [],
     evaluatedFiles: 0,
     evaluatedPaths: new Set(),
-    unreadableFiles: 0,
     unreadablePaths: new Set(),
     projectSources: [],
     sources: new Map(),
@@ -681,7 +680,6 @@ function mergeFileScan(result: SourceScanResult, diagnostics: RunDiagnostic[], f
     result.findings.push(finding);
   }
   if (scan.isUnreadable) {
-    result.unreadableFiles += 1;
     result.unreadablePaths.add(file.displayPath);
   }
   if (scan.projectSource) {

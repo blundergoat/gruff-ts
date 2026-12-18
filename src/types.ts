@@ -93,6 +93,7 @@ export interface AnalysisOptions {
  * Every list is empty when the user asked for nothing, which leaves the full catalogue running.
  */
 export interface ExecutionSelectors {
+  securityProfile?: boolean;
   includeRules: string[];
   excludeRules: string[];
   includePillars: string[];
@@ -303,7 +304,7 @@ export interface AnalysisReport {
     includeIgnored?: true;
   };
   summary: { advisory: number; warning: number; error: number; total: number };
-  paths: { analysedFiles: number; ignoredPaths: string[]; skipped: SkippedPath[]; missingPaths: string[] };
+  paths: { analysedFiles: number; scanned: string[]; ignoredPaths: string[]; skipped: SkippedPath[]; missingPaths: string[] };
   diagnostics: RunDiagnostic[];
   /** Missing means the scan produced no non-fatal surface notes. */
   notes?: ScanSurfaceNote[];
