@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `hook --report-size-crossings` reports oversized functions that reach the upper size band.
+- `analyse` and `report` accept `--profile security` to run and score only security and sensitive-data rules. `--profile default` preserves the configured selection. Use a path such as `./default.json` or `./security.yaml` to load a profile file.
+- JSON analysis reports list the files counted in `paths.analysedFiles` under `paths.extensions.ts.paths.scanned`.
+
+### Changed
+
+- `gruff-ts init` now seeds `paths.ignore` with local agent-tooling globs (`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, `.goat-flow/**`), leaving `.github/**` unignored so workflow security rules run. Existing `paths.ignore` entries stay preserved on `init --force`.
+
+### Fixed
+
+- Plain comments can describe the return value directly. When plain prose needs both parameter and return tags, Gruff now requests both together.
+- Internal function documentation checks skip method signatures in types. The `@throws` check and missing-comment advice ignore locally caught errors.
+- A parameter with the same name as an import no longer counts as a use of that import. The advice now explains how to preserve module side effects.
+- `analyse --diff -` and `hook --diff -` now resolve nested `--relative` and `--no-relative` patches (ties resolve to repo root), analyse pure rename-only destinations whole-file, skip unrelated broken files on zero-match `hook <dir> --diff -`, and report diff-scoped `analysedFiles`.
+
 ## v0.7.0 - 2026-12-12
 
 ### Added

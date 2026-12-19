@@ -7,7 +7,7 @@
  * Use `--show-rule` to focus the report while keeping the score and exit status of the evaluated scan.
  */
 import { ConfigLoadError } from "./config-load-error.ts";
-import { isKnownRuleId, isPillarName } from "./profiles.ts";
+import { isKnownRuleId, isPillarName, SECURITY_PILLARS } from "./profiles.ts";
 import { ruleDescriptors } from "./rules.ts";
 import type { Config, ExecutionSelectors, Finding, Pillar, Severity } from "./types.ts";
 
@@ -29,10 +29,10 @@ export interface DisplaySelectors {
  * Checks whether execution selectors request any rule or pillar filtering, preserving configured enablement when false.
  *
  * @param selectors - execution include and exclude lists for rules and pillars
- * @returns True if any include or exclude list is non-empty; false preserves configured rule enablement.
+ * @returns True for the security profile or any non-empty include or exclude list.
  */
 export function isExecutionRequested(selectors: ExecutionSelectors): boolean {
-  return selectors.includeRules.length > 0 || selectors.excludeRules.length > 0
+  return selectors.securityProfile === true || selectors.includeRules.length > 0 || selectors.excludeRules.length > 0
     || selectors.includePillars.length > 0 || selectors.excludePillars.length > 0;
 }
 
@@ -48,11 +48,12 @@ export function isDisplayRequested(selectors: DisplaySelectors): boolean {
 }
 
 /**
- * Limits the scan before scoring when the user passes rule or pillar execution flags.
+ * Apply execution flags before scanning because the findings, exit gate and score must use the same rule set.
+ * The security profile replaces configured enablement. Explicit includes can then narrow it to a subset of its two pillars.
  *
  * @param config - analysis settings whose rule map is updated in place
  * @param selectors - execution filters for rules and pillars. Missing or inactive selectors leave the config unchanged.
- * @returns - Nothing. Disables excluded rules in the config while preserving their other settings.
+ * @returns Nothing. Changes rule enablement in place and preserves thresholds and options.
  * @throws {ConfigLoadError} when a selector is unknown or leaves no enabled rules.
  */
 export function applyExecutionSelectors(config: Config, selectors: ExecutionSelectors | undefined): void {
@@ -73,10 +74,17 @@ export function applyExecutionSelectors(config: Config, selectors: ExecutionSele
   const descriptors = ruleDescriptors();
   // Evaluate the user's include and exclude flags against every rule in the catalogue.
   for (const descriptor of descriptors) {
-    // An excluded rule is switched off outright; every other setting the user configured for it survives.
-    if (!executionAllows(selectors, descriptor.ruleId, descriptor.pillar)) {
-      const existing = config.rules.get(descriptor.ruleId);
-      config.rules.set(descriptor.ruleId, { ...existing, options: existing?.options ?? new Map(), enabled: false });
+    const { ruleId, pillar } = descriptor;
+    const allowed = !selectors.securityProfile || SECURITY_PILLARS.includes(pillar);
+    if (!allowed && (selectors.includeRules.includes(ruleId) || selectors.includePillars.includes(pillar))) {
+      const flag = selectors.includeRules.includes(ruleId) ? `--include-rule ${ruleId}` : `--include-pillar ${pillar}`;
+      throw new ConfigLoadError(`${flag} is outside --profile security.`, "Remove the profile or include only security and sensitive-data rules.", false);
+    }
+    const enabled = allowed && executionAllows(selectors, ruleId, pillar);
+    // A profile replaces configured enablement. Ordinary selectors only narrow it.
+    if (selectors.securityProfile || !enabled) {
+      const existing = config.rules.get(ruleId);
+      config.rules.set(ruleId, { ...existing, options: existing?.options ?? new Map(), enabled });
     }
   }
   // If these flags and project settings leave no active rule, the scan cannot produce a meaningful score.

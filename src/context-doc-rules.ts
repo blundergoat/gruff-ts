@@ -137,8 +137,8 @@ function sideEffectContextDocFinding(block: FunctionBlock, body: string, comment
 }
 
 /**
- * Checks whether a function with a throw in its own scope lacks an `@throws` tag in its comment.
- * A throw inside a nested callback belongs to that callback, so it never asks the outer function for `@throws`.
+ * Asks for `@throws` when an explicit throw can reach the caller.
+ * Locally handled failures and throws inside nested callbacks do not create a requirement on this function.
  *
  * @param block - Function block supplying the symbol name for findings, plus the syntax node and body searched for its own throw.
  * @param commentText - Leading comment text inspected for an `@throws` marker.

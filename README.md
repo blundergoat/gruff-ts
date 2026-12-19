@@ -108,6 +108,8 @@ Global console options match the broader gruff CLI surface: `--silent`, `--quiet
 
 ## Output Formats
 
+In the JSON analysis report, `paths.extensions.ts.paths.scanned` lists the project-relative paths counted in `paths.analysedFiles`, sorted with each file listed once.
+
 `analyse --format <fmt>` accepts:
 
 | Format | Use it for |
@@ -197,6 +199,12 @@ See [Configuration](docs/configuration.md) for the full config shape.
 
 ## Profiles
 
+On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables security and sensitive-data rules even when project settings disable them. CLI filters then narrow the selection. Only pillars with active rules count toward the grade. The command exits with code `2` if the filters remove every rule or `--include-rule` names a rule outside the profile.
+
+To load a profile file, include its extension, for example `--profile ./default.json` or `--profile ./security.yaml`.
+
+### Named profiles and files
+
 A `profile:` selects a named bundle of rules instead of enumerating every rule by hand. Three profiles ship with the binary:
 
 | Profile | Intent |
@@ -226,11 +234,11 @@ profile:
     - "examples/**"
 ```
 
-`--profile <name-or-path>` applies a profile for one run (on `analyse`, `report`, `summary`, and `dashboard`) and overrides a config-file `profile:`. The value is a built-in name (the bare `minimal` / `recommended` / `strict` short forms are accepted too) or a path to a `.yaml`/`.yml`/`.json` profile file.
+For named profiles and files, `--profile <name-or-path>` applies a profile for one run (on `analyse`, `report`, `summary`, and `dashboard`) and overrides a config-file `profile:`. The value is a built-in name (the bare `minimal` / `recommended` / `strict` short forms are accepted too) or a path to a `.yaml`/`.yml`/`.json` profile file.
 
 Semantics:
 
-- **Precedence (highest first):** `--profile` flag, config `profile:` block, the `extends:` base chain, the built-in default `gruff.recommended`. A top-level `rules:` entry still overrides the profile for that rule.
+- **Named profile precedence (highest first):** `--profile` flag, config `profile:` block, the `extends:` base chain, the built-in default `gruff.recommended`. A top-level `rules:` entry still overrides the profile for that rule.
 - **`extends:`** accepts a built-in name or a relative file path - never a remote URL, never shell. A shared profile file's top level is itself a profile spec (`extends` / `rules` / `ignoredPaths`).
 - **Last-wins, deterministic:** a child profile's per-rule fields override the parent's same-rule fields, and a child `ignoredPaths` array replaces (does not concatenate) the parent's.
 - **Validated at load time:** an unknown built-in name resolved as a missing file, a missing `extends:` file, an `extends:` cycle, and a rule id outside the catalogue all fail with a clear error before any scan runs.

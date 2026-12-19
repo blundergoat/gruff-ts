@@ -269,8 +269,8 @@ test("a narrow run reads only the scripts its requested files reach when it buil
 
 test("changed-region diff keeps a cycle through a changed member and suppresses unrelated cycles", () => {
   // Fixture covers project-relationship changed-region attribution: the diff touches only the
-  // alpha cycle's non-anchor member, so that cycle must stay visible while the untouched beta
-  // cycle is suppressed into `suppressedCount`.
+  // alpha cycle's non-anchor member, so that cycle stays visible via root graph context while
+  // out-of-region findings in the changed file are counted in `suppressedCount` and untouched beta files stay unscanned.
   const report = analyseProject(
     {
       "src/alpha/a.ts": `import { fromB } from "./b";

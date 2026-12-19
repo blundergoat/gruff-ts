@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { loadConfig } from "./config.ts";
-import { DEFAULT_CONFIG_FILE_NAME, RULE_OPTION_DEFAULTS, renderDefaultConfig, shouldPromptForInit } from "./init-config.ts";
+import { DEFAULT_CONFIG_FILE_NAME, DEFAULT_IGNORED_PATHS, RULE_OPTION_DEFAULTS, renderDefaultConfig, shouldPromptForInit } from "./init-config.ts";
 import type { InitPromptContext } from "./init-config.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { REPO_ROOT } from "./test-fixtures.ts";
@@ -107,9 +107,26 @@ test("renderDefaultConfig round-trips through loadConfig with every rule registe
     writeFileSync(join(projectRoot, DEFAULT_CONFIG_FILE_NAME), renderDefaultConfig());
     const config = loadConfig(projectRoot, baseOptions());
     assertLoadedConfigContainsEveryRule(config.rules);
+    assert.deepEqual(config.ignoredPaths, [...DEFAULT_IGNORED_PATHS]);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
   }
+});
+
+test("renderDefaultConfig seeds the cross-port agent-harness ignore globs and omits .github/", () => {
+  const yaml = renderDefaultConfig();
+  assert.deepEqual([...DEFAULT_IGNORED_PATHS], [
+    ".agents/**",
+    ".antigravitycli/**",
+    ".claude/**",
+    ".codex/**",
+    ".goat-flow/**",
+  ]);
+  assert.match(
+    yaml,
+    /paths:\n(?:  #.*\n)+  ignore:\n    - "\.agents\/\*\*"\n    - "\.antigravitycli\/\*\*"\n    - "\.claude\/\*\*"\n    - "\.codex\/\*\*"\n    - "\.goat-flow\/\*\*"\n/,
+  );
+  assert.equal(yaml.includes(".github/"), false);
 });
 
 test("gruff-ts init writes the default config, refuses to overwrite, and respects --force", () => {
@@ -172,6 +189,23 @@ test("gruff-ts init --force preserves the existing paths.ignore entries", () => 
     const newContent = readFileSync(configPath, "utf8");
     assert.equal(newContent, renderDefaultConfig([".agents/**", ".goat-flow/**", "fixtures/**"]));
     assert.match(newContent, /  ignore:\n    - "\.agents\/\*\*"\n    - "\.goat-flow\/\*\*"\n    - "fixtures\/\*\*"/);
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("gruff-ts init --force preserves an explicit empty paths.ignore list", () => {
+  const projectRoot = mkdtempSync(join(tmpdir(), "gruff-init-preserve-empty-ignore-"));
+  try {
+    const configPath = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
+    writeFileSync(configPath, renderDefaultConfig([]));
+
+    const overwritten = execFileSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot, encoding: "utf8" });
+    assert.match(overwritten, /^Overwrote /);
+
+    const newContent = readFileSync(configPath, "utf8");
+    assert.equal(newContent, renderDefaultConfig([]));
+    assert.match(newContent, /  ignore: \[\]\n/);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
   }

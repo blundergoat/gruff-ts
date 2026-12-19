@@ -6,6 +6,9 @@
 import { ruleDescriptors } from "./rules.ts";
 import type { Pillar, ProfileDefinition, ProfileRuleSetting, Severity } from "./types.ts";
 
+// CLI selectors may narrow these pillars further. Only pillars with active rules contribute to the grade.
+export const SECURITY_PILLARS: readonly Pillar[] = ["security", "sensitive-data"];
+
 // Eleven pillars listed explicitly so `recommended` and `strict` stay greppable here instead of deriving an implicit "all rules" default.
 const ALL_PILLARS: readonly Pillar[] = [
   "complexity",
@@ -61,7 +64,7 @@ const BUILT_IN_PROFILE_SPECS: readonly BuiltInProfile[] = [
   {
     name: "gruff.minimal",
     description: "Security and sensitive-data rules only - the smallest sanity gate for adopting gruff incrementally.",
-    enabledPillars: ["security", "sensitive-data"],
+    enabledPillars: SECURITY_PILLARS,
     thresholds: {},
     severities: {},
   },

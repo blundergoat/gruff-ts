@@ -88,10 +88,18 @@ test("stdin paths from Git select only changes inside the nested project", { ski
     const project = join(root, "nested");
     mkdirSync(project);
     const patch = ["app.ts", "nested/app.ts"].map((file, index) =>
-      "--- a/" + file + "\n+++ b/" + file + "\n@@ -0,0 +" + (index + 1) + " @@\n+change\n").join("");
+      `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -0,0 +${index + 1} @@\n+change\n`).join("");
     const scope = changedRegionScope({ ...BASE_OPTIONS, diffPatch: patch }, project);
     assert.ok(scope);
     assert.deepEqual([...scope.rangesByFile], [["app.ts", [{ start: 2, end: 2 }]]]);
+
+    // A plain unified diff without `diff --git` headers stays project-relative even inside a nested Git directory.
+    writeFileSync(join(root, "app.ts"), "export const rootCopy = 1;\n");
+    writeFileSync(join(project, "app.ts"), "export const nestedCopy = 1;\n");
+    const plainPatch = "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-export const nestedCopy = 0;\n+export const nestedCopy = 1;\n";
+    const plainScope = changedRegionScope({ ...BASE_OPTIONS, diffPatch: plainPatch }, project);
+    assert.ok(plainScope);
+    assert.deepEqual([...plainScope.rangesByFile], [["app.ts", [{ start: 1, end: 1 }]]]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -130,7 +138,7 @@ test("Git mode changes and empty additions select the surviving files in the pro
   const scope = changedRegionScope({ ...BASE_OPTIONS, diffPatch: patch, changedScope: "file" });
   assert.ok(scope);
   assert.deepEqual([...scope.changedFiles], ["pkg/run b/tool.ts", "pkg/café.ts", "pkg/after.ts"]);
-  assert.deepEqual([...scope.wholeFiles], ["pkg/café.ts"]);
+  assert.deepEqual([...scope.wholeFiles], ["pkg/café.ts", "pkg/after.ts"]);
   assert.equal(scope.rangesByFile.size, 0);
 });
 
@@ -199,10 +207,58 @@ test("changedRegionScope accepts an empty stdin patch as no change", () => {
   assert.equal(scope?.changedFiles.size, 0);
 });
 
-test("changedRegionScope accepts a rename-only stdin patch", () => {
+test("changedRegionScope accepts a rename-only stdin patch and selects its destination whole-file", () => {
   const renameOnly = "diff --git a/src/old.ts b/src/app.ts\nsimilarity index 100%\nrename from src/old.ts\nrename to src/app.ts\n";
 
-  assert.notEqual(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: renameOnly }), undefined);
+  const scope = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: renameOnly });
+  assert.ok(scope);
+  assert.deepEqual([...scope.wholeFiles], ["src/app.ts"]);
+});
+
+test("nested stdin patches resolve --relative, --no-relative, blob matches, and repo-root ties", { skip: !gitAvailable() }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-nested-stdin-"));
+  const inRoot = { cwd: root, stdio: "ignore" as const };
+  try {
+    execFileSync("git", ["init", "--quiet"], inRoot);
+    execFileSync("git", ["config", "user.email", "fixture@example.test"], inRoot);
+    execFileSync("git", ["config", "user.name", "Fixture"], inRoot);
+    mkdirSync(join(root, "pkg/src"), { recursive: true });
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "pkg/edited.ts"), "export const a = 1;\n");
+    writeFileSync(join(root, "src/twin.ts"), "export const a = 1;\n");
+    writeFileSync(join(root, "pkg/src/twin.ts"), "export const a = 1;\n");
+    writeFileSync(join(root, "src/distinct.ts"), "export const clean = 1;\n");
+    writeFileSync(join(root, "pkg/src/distinct.ts"), "export const a = 1;\n");
+    execFileSync("git", ["add", "."], inRoot);
+    execFileSync("git", ["commit", "--quiet", "-m", "base"], inRoot);
+
+    const pkg = join(root, "pkg");
+    // 1. Relative and no-relative edits both resolve to edited.ts.
+    writeFileSync(join(pkg, "edited.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
+    const relPatch = execFileSync("git", ["diff", "--relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
+    const repoPatch = execFileSync("git", ["diff", "--no-relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
+    assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: relPatch }, pkg)?.changedFiles ?? [])], ["edited.ts"]);
+    assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: repoPatch }, pkg)?.changedFiles ?? [])], ["edited.ts"]);
+
+    // 2. Collision tie resolves to repo root (outside pkg -> empty).
+    writeFileSync(join(root, "src/twin.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
+    writeFileSync(join(pkg, "src/twin.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
+    const tiePatch = execFileSync("git", ["diff", "--relative", "--unified=0", "--", "src/twin.ts"], { cwd: pkg, encoding: "utf8" });
+    assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: tiePatch }, pkg)?.changedFiles ?? [])], []);
+
+    // 3. Mixed-root tie (1 blob match at root vs 1 in pkg, even with 2 paths present in pkg) resolves to repo root (empty in pkg).
+    writeFileSync(join(pkg, "src/twin.ts"), "export const a = 1;\n");
+    const mixedPatch = execFileSync("git", ["diff", "--no-relative", "--unified=0", "--", "src/twin.ts"], { cwd: root, encoding: "utf8" })
+      + execFileSync("git", ["diff", "--relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
+    assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: mixedPatch }, pkg)?.changedFiles ?? [])], []);
+
+    // 4. Distinct blob match in pkg resolves to pkg/src/distinct.ts.
+    writeFileSync(join(pkg, "src/distinct.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
+    const distinctPatch = execFileSync("git", ["diff", "--relative", "--unified=0", "--", "src/distinct.ts"], { cwd: pkg, encoding: "utf8" });
+    assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: distinctPatch }, pkg)?.changedFiles ?? [])], ["src/distinct.ts"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // The user's Git config reaches the diff Gruff reads from Git. A textconv driver that hid an edit left a mode change with no hunk,
@@ -290,6 +346,146 @@ test("CLI supports --diff-base - from stdin and treats --diff-base staged and --
     assert.equal(diffModeRun.status, 0, diffModeRun.stderr);
     const diffModeReport = JSON.parse(diffModeRun.stdout) as { findings: Array<{ ruleId: string }> };
     assert.equal(diffModeReport.findings.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Fixture purpose: confirms a plain non-Git unified diff in a nested package stays project-relative without stripping the Git subdir prefix.
+// Side effects: writes a temporary Git repository, spawns git, and cleans up the filesystem.
+test("plain non-Git unified diff in a nested Git subdirectory stays project-relative", () => {
+  if (!gitAvailable()) {
+    return;
+  }
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-plain-nested-diff-"));
+  const pkg = join(root, "pkg");
+  try {
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(root, "app.ts"), "export const rootVal = 1;\n");
+    writeFileSync(join(pkg, "app.ts"), "export const pkgVal = 1;\n");
+    execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "fixture@example.test"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Fixture"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: root, stdio: "ignore" });
+
+    const plainPatch = "--- app.ts\n+++ app.ts\n@@ -1 +1 @@\n-export const pkgVal = 1;\n+export const pkgVal = 2;\n";
+    const scope = changedRegionScope(
+      { paths: [pkg], format: "json", failOn: "none", shouldIncludeIgnored: false, shouldSkipConfig: true, shouldSkipBaseline: true, diff: "-", diffPatch: plainPatch, changedScope: "symbol" },
+      pkg,
+    );
+    assert.ok(scope);
+    assert.equal(scope.changedFiles.has("app.ts"), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Stable contract: diff-narrowed scans do not emit false-positive design.large-module-concentration findings on balanced projects.
+// Side effects: writes a temporary multi-file project, spawns gruff-ts analyse, and deletes the temporary directory.
+test("diff-narrowed scan skips design.large-module-concentration on a small patch in a balanced project", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-large-mod-diff-"));
+  const bin = join(REPO_ROOT, "bin/gruff-ts");
+  try {
+    const body = Array.from({ length: 120 }, (_, i) => `export const v${i} = ${i};`).join("\n");
+    for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+      writeFileSync(join(root, name), `// File overview: balanced module ${name}.\n${body}\n`);
+    }
+    const patch = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -2,1 +2,1 @@",
+      "-export const v0 = 0;",
+      "+export const v0 = 0;",
+      "",
+    ].join("\n");
+    const run = spawnSync("bash", [bin, "analyse", ".", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
+      cwd: root,
+      input: patch,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout) as { findings: Array<{ ruleId: string }>; paths: { analysedFiles: number } };
+    assert.equal(report.paths.analysedFiles, 1);
+    assert.equal(report.findings.some((finding) => finding.ruleId === "design.large-module-concentration"), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Stable contract: git diff --relative piped from an unmarked subdirectory inside a marked project resolves to the edited file.
+// Side effects: writes files to a temporary Git repository, spawns git and gruff-ts subprocesses, and deletes the temporary directory.
+test("stdin git diff --relative launched inside an unmarked subdirectory resolves changed files", () => {
+  if (!gitAvailable()) {
+    return;
+  }
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-subdir-relative-"));
+  const srcDir = join(root, "src");
+  const bin = join(REPO_ROOT, "bin/gruff-ts");
+  try {
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(join(root, "package.json"), '{"name":"fixture","version":"1.0.0"}\n');
+    writeFileSync(join(srcDir, "app.ts"), "// File overview: subdir app.\nexport function run(x: string): string {\n  return x;\n}\n");
+    execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "fixture@example.test"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Fixture"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: root, stdio: "ignore" });
+    writeFileSync(join(srcDir, "app.ts"), "// File overview: subdir app.\nexport function run(x: string): unknown {\n  return eval(x);\n}\n");
+    const relPatch = execFileSync("git", ["diff", "--relative"], { cwd: srcDir, encoding: "utf8" });
+
+    const run = spawnSync("bash", [bin, "analyse", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
+      cwd: srcDir,
+      input: relPatch,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout) as { findings: Array<{ ruleId: string }>; paths: { analysedFiles: number } };
+    assert.equal(report.paths.analysedFiles, 1);
+    assert.equal(report.findings.some((finding) => finding.ruleId === "security.eval-call"), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Stable contract: stdin patches with path traversal or unmapped mnemonic prefixes fail closed with exit 2 and a changed-region diagnostic.
+// Side effects: writes files to a temporary directory, spawns gruff-ts subprocesses, and deletes the temporary directory.
+test("stdin patch refuses path traversal and unmapped mnemonic prefixes", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-stdin-refusal-"));
+  const bin = join(REPO_ROOT, "bin/gruff-ts");
+  try {
+    writeFileSync(join(root, "app.ts"), "// File overview: clean.\nexport const ok = 1;\n");
+    const cases = [
+      "diff --git a/../outside.ts b/../outside.ts\n--- a/../outside.ts\n+++ b/../outside.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "diff --git a/my file.ts b/../escape.ts\n--- a/my file.ts\n+++ b/../escape.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/\n@@ -1 +1 @@\n-a\n+b\n",
+      "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ ./\n@@ -1 +1 @@\n-a\n+b\n",
+      "diff --git a/old.ts b/app.ts\nsimilarity index 74%\nrename from old.ts\nrename to app.ts\n",
+      "--- ../outside.ts\n+++ ../outside.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "diff --git i/app.ts w/app.ts\n--- i/app.ts\n+++ w/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
+    ];
+    for (const patch of cases) {
+      const analyseRun = spawnSync("bash", [bin, "analyse", ".", "--no-config", "--no-baseline", "--format=json", "--diff", "-"], {
+        cwd: root,
+        input: patch,
+        encoding: "utf8",
+      });
+      assert.equal(analyseRun.status, 2, `analyse should exit 2 for: ${patch}`);
+      const analyseReport = JSON.parse(analyseRun.stdout) as { diagnostics: Array<{ type: string }>; findings: unknown[] };
+      assert.equal(analyseReport.findings.length, 0);
+      assert.equal(analyseReport.diagnostics.some((diag) => diag.type === "changed-region"), true);
+
+      const hookRun = spawnSync("bash", [bin, "hook", ".", "--no-config", "--diff", "-"], {
+        cwd: root,
+        input: patch,
+        encoding: "utf8",
+      });
+      assert.equal(hookRun.status, 2, `hook should exit 2 for: ${patch}`);
+      const hookReport = JSON.parse(hookRun.stdout) as { diagnostics: Array<{ type: string; severity: string }>; findings: unknown[] };
+      assert.equal(hookReport.findings.length, 0);
+      assert.equal(hookReport.diagnostics.some((diag) => diag.type === "changed-region" && diag.severity === "fatal"), true);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

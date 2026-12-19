@@ -7,9 +7,10 @@ import { ConfigLoadError } from "./config-load-error.ts";
 import { parseSensitiveExclusions } from "./sensitive-exclusions.ts";
 import type { FailThreshold, MinimumSeverityCommand, SensitiveExclusion } from "./types.ts";
 
-// Settings recovered for `init --force`. Each empty collection leaves the new config with its generated settings.
+// Settings recovered for `init --force`. `hasIgnoredPaths` separates an explicit empty `paths.ignore: []` from an absent key.
 interface PreservedConfigFields {
   ignoredPaths: string[];
+  hasIgnoredPaths: boolean;
   failOn: Map<MinimumSeverityCommand, FailThreshold>;
   sensitiveExclusions: SensitiveExclusion[];
 }
@@ -19,14 +20,16 @@ interface PreservedConfigFields {
  * The regeneration caller proceeds with empty fields if reading or parsing fails.
  *
  * @param configPath - path to the existing config to read
- * @returns - preserved ignore globs, command thresholds, and sensitive exclusions, with empty collections for unavailable entries
+ * @returns - preserved ignore globs, whether `paths.ignore` was present, command thresholds, and sensitive exclusions
  * @throws {ConfigLoadError} - for a missing file, unsupported extension, invalid syntax, or a root value that is not a mapping
  * @throws {Error} - when another filesystem read error occurs
  */
 export function extractPreservedConfigFields(configPath: string): PreservedConfigFields {
   const raw = parseConfigFile(configPath);
+  const extractedIgnoredPaths = extractIgnoredPaths(raw);
   return {
-    ignoredPaths: extractIgnoredPaths(raw),
+    ignoredPaths: extractedIgnoredPaths ?? [],
+    hasIgnoredPaths: extractedIgnoredPaths !== undefined,
     failOn: extractFailOn(raw),
     sensitiveExclusions: extractSensitiveExclusions(raw),
   };
@@ -75,11 +78,11 @@ function extractSensitiveExclusions(raw: Record<string, unknown>): SensitiveExcl
  * Extracts glob strings from `paths.ignore` in a parsed config for regeneration, skipping non-string entries.
  *
  * @param raw - parsed existing config mapping to inspect for a `paths.ignore` list
- * @returns glob strings from `paths.ignore`, or an empty list when missing or not an array
+ * @returns glob strings from `paths.ignore`, or `undefined` when missing or not an array
  */
-function extractIgnoredPaths(raw: Record<string, unknown>): string[] {
+function extractIgnoredPaths(raw: Record<string, unknown>): string[] | undefined {
   const ignore = objectValue(raw.paths)?.ignore;
-  return Array.isArray(ignore) ? ignore.filter((entry): entry is string => typeof entry === "string") : [];
+  return Array.isArray(ignore) ? ignore.filter((entry): entry is string => typeof entry === "string") : undefined;
 }
 
 /**

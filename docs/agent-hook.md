@@ -58,6 +58,27 @@ git diff | npx gruff-ts analyse --diff - --fail-on=warning
 
 Changed-region scans keep only findings tied to the changed hunk, its enclosing symbol, or a project relationship touching the requested file. In `hook` mode, whole-file rules like `size.file-length` stay suppressed under changed-region attribution (counted in `suppressed.count`) and appear only in full scans or when `--baseline` / `--diff` shows their identity is new. Circular-import findings still appear when a requested file joins a strongly connected component (SCC), keeping the canonical SCC anchor rather than moving to the edited file. In `analyse`, pass `--changed-scope file` when a CI job wants every finding from touched files.
 
+## Report size crossings
+
+Check `hook --capabilities` for `supports.sizeBandCrossings` and use the
+option in `flags.sizeBandCrossings`. Existing commands keep their behaviour.
+
+```bash
+./bin/gruff-ts hook --report-size-crossings --diff working-tree --fail-on warning --min-confidence medium .
+```
+
+This compares the working tree with `HEAD`. Use `--diff <ref>` to select a
+single commit. The hook reports an already oversized function once when
+its length moves from below 1.5 times the `size.function-length` limit
+to that boundary or above. Both measurements must use the same limit
+and uniquely match the same declaration in the changed scope.
+Growth within a band adds no finding. First violations follow the usual rules.
+
+Use this option without `--baseline` or `--fail-on-new`. Staged, unstaged,
+stdin, range and mixed selectors are unsupported. An invalid request or
+unusable Git base exits with code 2. A crossing keeps its severity and
+confidence. It exits with code 0 by default or 1 when the gate blocks it.
+
 ## Respect the project's ignore policy
 
 Hooks pass changed file paths directly, so `paths.ignore` must hold for explicit paths too - otherwise the agent wastes cycles editing generated or vendored files the repo intentionally skips. `paths.ignore` applies in every mode (explicit operands, diffs, and changed regions); skipped files produce no findings and appear in `paths.details` with their `source` and `pattern`. `--include-ignored` opts into Git and default ignores only and never overrides `paths.ignore`.

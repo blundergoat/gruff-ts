@@ -83,10 +83,10 @@ test("hook capabilities advertises gruff.hook.v2", () => {
 
   assert.equal(capabilities.contractVersion, "gruff.hook.v2");
   assert.deepEqual(capabilities.analyzer.name, "gruff-ts");
-  // The twelve family capabilities, each true only because the behaviour behind it exists here.
+  // The family capabilities, each true only because the behaviour behind it exists here.
   assert.deepEqual(Object.keys(capabilities.supports ?? {}).sort(), [
     "baseline", "baselineV3", "changedRanges", "confidenceGate", "deepScanBudget",
-    "diagnostics", "diff", "ignoreReport", "metadata", "newOnly", "scopeField", "stableIdentity",
+    "diagnostics", "diff", "ignoreReport", "metadata", "newOnly", "scopeField", "sizeBandCrossings", "stableIdentity",
   ]);
   assert.equal(Object.values(capabilities.supports ?? {}).every((supported) => supported === true), true);
   assert.deepEqual(capabilities.flags, {
@@ -96,6 +96,7 @@ test("hook capabilities advertises gruff.hook.v2", () => {
     diff: "--diff",
     failOnDiagnostics: "--fail-on-diagnostics",
     minConfidence: "--min-confidence",
+    sizeBandCrossings: "--report-size-crossings",
   });
   assert.equal(capabilities.flagOrder, "any");
 });
@@ -472,6 +473,36 @@ test("hook diff new-only keeps each occurrence beyond the base count", () => {
 
     const equal = runHook(dir, ["hook", "--format", "json", "--no-config", "--diff", "working-tree", "tasks.ts"]);
     assert.deepEqual(asyncForEachLines(equal), []);
+  });
+});
+
+test("size crossings reject multiple diff selectors in either order before reading Git", () => {
+  for (const selectors of [["--diff", "staged", "--diff", "HEAD"], ["--diff=HEAD", "--diff=staged"]]) {
+    const result = spawnSync("bash", [BIN, "hook", "--report-size-crossings", ...selectors], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(result.status, 2, result.stderr);
+    const payload = JSON.parse(result.stdout) as HookPayload;
+    assert.deepEqual(payload.findings, []);
+    assert.deepEqual(payload.diagnostics?.map((row) => row.type), ["usage-error"]);
+  }
+});
+
+test("size crossing opt-in reports only the matched function reaching the upper band", () => {
+  if (!gitAvailable()) {
+    return;
+  }
+  // The signature, return and closing brace count toward `lines`. The documentation above the function does not.
+  const source = (lines: number) => `/** Grow the value. */\nexport function grow(value: number): number {\n${"  value += 1;\n".repeat(lines - 3)}  return value;\n}\n`;
+  withProject({ "growth.ts": source(240) }, (dir) => {
+    initGitCommit(dir);
+    const args = ["hook", "--no-config", "--diff", "working-tree", "growth.ts"];
+    const requested = [...args, "--report-size-crossings"];
+    // The original 240-line function already exceeds the limit. Only the 300-line edit reaches the upper band.
+    writeProjectFile(dir, "growth.ts", source(299));
+    assert.equal(runHook(dir, requested).findings.some((row) => row.ruleId === "size.function-length"), false);
+    writeProjectFile(dir, "growth.ts", source(300));
+    assert.equal(runHook(dir, args).findings.some((row) => row.ruleId === "size.function-length"), false);
+    const after = runHook(dir, requested);
+    assert.deepEqual(after.findings.filter((row) => row.ruleId === "size.function-length").map((row) => row.metadata.measured), [300]);
   });
 });
 
@@ -1036,4 +1067,131 @@ test("hook exits 2 for a missing or unreadable target and keeps parse errors in-
   assert.equal(hookExitCode(envelopeWith("read-error"), gate), 2);
   assert.equal(hookExitCode(envelopeWith("parse-error"), gate), 0);
   assert.equal(hookExitCode(envelopeWith("parse-error"), { ...gate, shouldFailOnDiagnostics: true }), 1);
+});
+
+test("hook <dir> --diff - skips syntax-broken files when the diff selects nothing and refuses malformed stdin", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-hook-zero-match-"));
+  try {
+    mkdirSync(join(root, "pkg"), { recursive: true });
+    mkdirSync(join(root, "other"), { recursive: true });
+    writeFileSync(join(root, "pkg/clean.ts"), "/** Clean fixture. */\nexport const cleanValue = 1;\n");
+    writeFileSync(join(root, "pkg/broken.ts"), "export function broken( {\n");
+    writeFileSync(join(root, "other/outside.ts"), "/** Outside. */\nexport const outside = 1;\n");
+
+    const unscoped = spawnSync("bash", [BIN, "hook", "--no-config", "--format", "json", "pkg"], { cwd: root, encoding: "utf8" });
+    const unscopedPayload = JSON.parse(unscoped.stdout) as HookPayload;
+    assert.equal((unscopedPayload.diagnostics ?? []).some((entry) => entry.type === "parse-error" && entry.severity === "fatal"), true);
+
+    const deletionPatch = "diff --git a/pkg/removed.ts b/pkg/removed.ts\ndeleted file mode 100644\n--- a/pkg/removed.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-export const x = 1;\n";
+    const outsidePatch = "diff --git a/other/outside.ts b/other/outside.ts\n--- a/other/outside.ts\n+++ b/other/outside.ts\n@@ -2 +2 @@\n-export const outside = 1;\n+export const outside = 2;\n";
+    for (const [label, patch] of [["empty", ""], ["deletion", deletionPatch], ["outside", outsidePatch]] as const) {
+      const result = spawnSync("bash", [BIN, "hook", "--no-config", "--diff", "-", "--format", "json", "--fail-on-diagnostics", "pkg"], {
+        cwd: root,
+        input: patch,
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+      const payload = JSON.parse(result.stdout) as HookPayload;
+      assert.equal(payload.run?.analysedFiles, 0, label);
+      assert.equal(payload.findings.length, 0, label);
+      assert.equal((payload.diagnostics ?? []).length, 0, label);
+    }
+
+    const malformed = spawnSync("bash", [BIN, "hook", "--no-config", "--diff", "-", "--format", "json", "pkg"], {
+      cwd: root,
+      input: "upstream patch unavailable\n",
+      encoding: "utf8",
+    });
+    assert.equal(malformed.status, 2);
+    const malformedPayload = JSON.parse(malformed.stdout) as HookPayload;
+    assert.equal(malformedPayload.findings.length, 0);
+    const malformedDiagnostics = malformedPayload.diagnostics ?? [];
+    assert.equal(malformedDiagnostics.length, 1);
+    assert.equal(malformedDiagnostics[0]?.type, "changed-region");
+    assert.equal(malformedDiagnostics[0]?.severity, "fatal");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Fixture purpose: verifies the hook analysedFiles invariant and large-module concentration under diff narrowing with and without a baseline.
+// Side effects: writes temporary directories, invokes analyseHookReports and the CLI binary, and removes the directories.
+test("hook --diff - with --baseline counts scoped analysedFiles without subtracting unrelated non-text files", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-hook-baseline-nontext-"));
+  try {
+    writeFileSync(join(root, "app.ts"), "/** Fixture. */\nexport const value = 1;\n");
+    writeFileSync(join(root, "binary1.json"), Buffer.from([0x00, 0xff, 0xfe]));
+    writeFileSync(join(root, "binary2.json"), Buffer.from([0x00, 0xaa, 0xbb]));
+    writeBaseline(root, []);
+
+    const patch = "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -2 +2 @@\n-export const value = 0;\n+export const value = 1;\n";
+    // Exercise the direct full-scan baseline + diff path in analyseHookReports so scopedScanned recomputation is covered.
+    const currentOptions = {
+      paths: [root],
+      shouldSkipConfig: true,
+      format: "json" as const,
+      failOn: "none" as const,
+      shouldIncludeIgnored: false,
+      changedScope: "symbol" as const,
+      shouldSkipBaseline: false,
+      baseline: join(root, "gruff-baseline.json"),
+    };
+    const reports = analyseHookReports(currentOptions, { ...currentOptions, diff: "-", diffPatch: patch }, true);
+    assert.equal(reports.scopedReport.paths.analysedFiles, 1);
+
+    const result = spawnSync("bash", [BIN, "hook", "--no-config", "--diff", "-", "--baseline", "gruff-baseline.json", "--format", "json", "."], {
+      cwd: root,
+      input: patch,
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(result.stdout) as HookPayload;
+    assert.equal(payload.run?.analysedFiles, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Fixture purpose: verifies diff-narrowed scans keep design.large-module-concentration on dominant touched files without FPs on balanced projects.
+// Side effects: writes temporary project directories, spawns the CLI binary, and removes the directories.
+test("diff-narrowed analysis reports large-module concentration on a dominant touched file without false positives on balanced projects", () => {
+  const dominant = mkdtempSync(join(tmpdir(), "gruff-diff-dominant-"));
+  const balanced = mkdtempSync(join(tmpdir(), "gruff-diff-balanced-"));
+  try {
+    mkdirSync(join(dominant, "src"), { recursive: true });
+    mkdirSync(join(balanced, "src"), { recursive: true });
+    const bigLines = ["/** Large module fixture. */", ...Array.from({ length: 90 }, (_, idx) => `export const v${idx} = ${idx};`), ""].join("\n");
+    writeFileSync(join(dominant, "src/large.ts"), bigLines);
+    for (const small of ["a.ts", "b.ts", "c.ts"]) {
+      writeFileSync(join(dominant, "src", small), "/** Small module. */\nexport const x = 1;\n");
+    }
+    const renameLarge = "diff --git a/src/old-large.ts b/src/large.ts\nsimilarity index 100%\nrename from src/old-large.ts\nrename to src/large.ts\n";
+    const dominantRun = spawnSync("bash", [BIN, "analyse", ".", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
+      cwd: dominant,
+      input: renameLarge,
+      encoding: "utf8",
+    });
+    assert.equal(dominantRun.status, 0, dominantRun.stderr);
+    const dominantReport = JSON.parse(dominantRun.stdout) as { findings: Array<{ ruleId: string; file: string }>; paths: { analysedFiles: number } };
+    assert.equal(dominantReport.paths.analysedFiles, 1);
+    assert.equal(dominantReport.findings.some((item) => item.ruleId === "design.large-module-concentration" && item.file === "src/large.ts"), true);
+
+    const balancedLines = ["/** Balanced module fixture. */", ...Array.from({ length: 85 }, (_, idx) => `export const b${idx} = ${idx};`), ""].join("\n");
+    for (const file of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+      writeFileSync(join(balanced, "src", file), balancedLines);
+    }
+    const renameBalanced = "diff --git a/src/old-a.ts b/src/a.ts\nsimilarity index 100%\nrename from src/old-a.ts\nrename to src/a.ts\n";
+    const balancedRun = spawnSync("bash", [BIN, "analyse", ".", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
+      cwd: balanced,
+      input: renameBalanced,
+      encoding: "utf8",
+    });
+    assert.equal(balancedRun.status, 0, balancedRun.stderr);
+    const balancedReport = JSON.parse(balancedRun.stdout) as { findings: Array<{ ruleId: string }>; paths: { analysedFiles: number } };
+    assert.equal(balancedReport.paths.analysedFiles, 1);
+    assert.equal(balancedReport.findings.some((item) => item.ruleId === "design.large-module-concentration"), false);
+  } finally {
+    rmSync(dominant, { recursive: true, force: true });
+    rmSync(balanced, { recursive: true, force: true });
+  }
 });
