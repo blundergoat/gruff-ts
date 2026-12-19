@@ -63,6 +63,8 @@ export interface AnalysisOptions {
   failOn: FailThreshold;
   shouldIncludeIgnored: boolean;
   diff?: string;
+  /** Commit already resolved for a working-tree comparison that also selects untracked files. */
+  workingTreeCommit?: string;
   /** True when `diff` came from `--diff-base` and names an explicit Git revision rather than a `--diff` mode keyword. */
   isDiffExplicitRef?: boolean;
   since?: string;

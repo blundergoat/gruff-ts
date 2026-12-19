@@ -515,6 +515,27 @@ test("a scan of one file leaves reviewed findings in unscanned files unresolved"
   });
 });
 
+test("a security-only scan leaves reviews from other pillars unresolved", () => {
+  withTwoFileBaseline((baseline) => {
+    const execution = { securityProfile: true, includeRules: [], excludeRules: [], includePillars: [], excludePillars: [] };
+    const review = analyse({ ...baselineRoundTripOptions(), baseline, shouldSkipBaseline: false, execution });
+    assert.ok((review.baseline?.unchangedFindings ?? 0) > 0);
+    assert.equal(review.baseline?.resolvedFindings, 0);
+  });
+});
+
+test("baseline generation saves both files while a diff reports only the selected file", () => {
+  withTwoFileBaseline((baseline) => {
+    const diffPatch = "--- a/a.ts\n+++ b/a.ts\n@@ -2 +2 @@\n-old();\n+  eval(value);\n";
+    const generated = analyse({ ...baselineRoundTripOptions(), generateBaseline: baseline, diffPatch });
+    assert.equal(generated.paths.analysedFiles, 1);
+    assert.deepEqual(generated.paths.scanned, ["a.ts"]);
+    assert.equal(generated.baseline?.generated, true);
+    const review = analyse({ ...baselineRoundTripOptions(), baseline, shouldSkipBaseline: false });
+    assert.deepEqual(review.findings, []);
+  });
+});
+
 test("incomplete root scans leave reviewed findings unresolved", () => {
   withTwoFileBaseline((baselinePath, projectDir) => {
     const options = { ...baselineRoundTripOptions(), shouldSkipBaseline: false, baseline: baselinePath };

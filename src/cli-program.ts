@@ -26,9 +26,8 @@ import { exitFor, summarize } from "./scoring.ts";
 import { applyDisplaySelectors, isExecutionRequested, validateDisplaySelectors, type DisplaySelectors } from "./selectors.ts";
 import type { AnalysisOptions, AnalysisReport, Confidence, DeepScanBudgetOverride, ExecutionSelectors, MinimumSeverityCommand, Severity } from "./types.ts";
 
-type HookAnalysisViews = { currentReport: AnalysisReport; scopedReport: AnalysisReport };
 type AnalyseRunner = ((options: AnalysisOptions) => AnalysisReport) & {
-  hookViews?: (currentOptions: AnalysisOptions, scopedOptions: AnalysisOptions, hasChangedRegion: boolean) => HookAnalysisViews;
+  hookViews?: typeof import("./analyser.ts").analyseHookReports;
 };
 
 // The `report` command intentionally rejects `--baseline` because its output is meant to reflect
@@ -494,9 +493,10 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
         const sizeCommit = rawOptions.reportSizeCrossings === true
           ? resolveSizeCommit(projectRootFromTargets(scopedOptions.paths), scopedOptions.diff ?? "")
           : undefined;
-        // Working-tree discovery also includes untracked files. Keep that mode and pass the pinned HEAD separately for the prior scan.
-        if (sizeCommit && scopedOptions.diff !== "working-tree") {
-          scopedOptions.diff = sizeCommit;
+        // Keep working-tree mode so untracked files stay in scope. Pin the commit separately so a moving HEAD cannot change the comparison.
+        if (sizeCommit) {
+          if (scopedOptions.diff === "working-tree") scopedOptions.workingTreeCommit = sizeCommit;
+          else scopedOptions.diff = sizeCommit;
         }
         const currentOptions = hookCurrentOptions(scopedOptions);
         const rendered = renderHookReport(runAnalyse, {
@@ -1134,16 +1134,16 @@ function assertFullScanHistoryOptions(rawOptions: Record<string, unknown>): void
 }
 
 /**
- * The hook contract requires a Git base for size crossings. A patch supplies changed lines but no earlier measurements.
+ * Size comparisons must use one `--diff` so the changed lines and earlier function lengths share a single base commit.
  * Reject incompatible selectors before normalization can read stdin.
  *
  * @param options - Original CLI options, including the selector and baseline flags.
  * @param paths - Positional arguments, which can include the stdin marker.
- * @returns True when the options select a working tree or revision. resolveSizeCommit checks the revision itself.
+ * @returns True for a compatible working-tree or single-revision request. resolveSizeCommit verifies that the revision exists.
  */
 function validSizeComparison(options: Record<string, unknown>, paths: string[]): boolean {
   const mode = options.diff === true ? (paths[0] === "-" ? "-" : "working-tree") : options.diff;
-  return options.diffCount === 1 && typeof mode === "string" && !["", "-", "unstaged", "staged"].includes(mode)
+  return options.diffCount === 1 && typeof mode === "string" && !mode.includes("..") && !["", "-", "unstaged", "staged"].includes(mode)
     && options.baseline === undefined && options.changedRanges === undefined && options.since === undefined
     && options.diffBase === undefined && options.failOnNew !== true;
 }

@@ -954,21 +954,27 @@ function unsafeDeserializationSinkForm(callee: string): DeserializationSinkForm 
 }
 
 /**
- * Check whether an imported callee's root name is rebound around a call by a parameter, local declaration, loop binding, or catch binding.
- * Scans ancestors below the source file.
+ * Check whether a closer binding hides a name at a call or another reference, such as an imported identifier in a computed key.
+ * Stop at the supplied scope or the source file so the original declaration cannot shadow itself.
  *
- * @param call - AST call use site from which enclosing scopes are walked upward
- * @param callee - source spelling of the callee whose root identifier is checked
- * @param bindingScope - declaration's lexical scope when checking a locally bound runner
- * @returns True if callee's root name is shadowed by an enclosing binding, or false if unshadowed or root is empty.
+ * @param call - Syntax node where the name is used.
+ * @param callee - Name or dotted expression whose first identifier is checked.
+ * @param bindingScope - Enclosing scope that owns the binding. Omit to search up to the source file.
+ * @returns True when a parameter or local binding hides the name. An empty root name returns false.
  */
 export function isImportedCalleeShadowed(call: TsNode, callee: string, bindingScope?: TsNode): boolean {
   const rootName = callee.split(".", 1)[0];
   if (!rootName) {
     return false;
   }
+  let parameterOwnerToSkip: TsNode | undefined;
   for (let ancestor = call.parent; ancestor && ancestor !== bindingScope && !typescriptSyntax.isSourceFile(ancestor); ancestor = ancestor.parent) {
-    if (functionLikeBindsName(ancestor, rootName) || lexicalStatementsBindName(ancestor, rootName) || loopOrCatchBindsName(ancestor, rootName)) {
+    // In `constructor(@inject() inject: Service)` the decorator uses the outer inject. Computed keys follow the same rule.
+    // Skip only the owner's parameters so a closure inside the expression can still bind its own names.
+    if (typescriptSyntax.isComputedPropertyName(ancestor) || typescriptSyntax.isDecorator(ancestor)) {
+      parameterOwnerToSkip = typescriptSyntax.isParameter(ancestor.parent) ? ancestor.parent.parent : ancestor.parent;
+    }
+    if ((ancestor !== parameterOwnerToSkip && functionLikeBindsName(ancestor, rootName)) || lexicalStatementsBindName(ancestor, rootName) || loopOrCatchBindsName(ancestor, rootName)) {
       return true;
     }
   }

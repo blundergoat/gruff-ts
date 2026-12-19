@@ -12,6 +12,8 @@ import { ChangedRegionError, changedRegionScope } from "./changed-regions.ts";
 import { gitAvailable, REPO_ROOT } from "./test-fixtures.ts";
 import type { AnalysisOptions } from "./types.ts";
 
+// Keep the patch paths stable even when a contributor's Git config changes or removes the usual prefixes.
+const PATCH_COMMAND = ["diff", "--src-prefix=a/", "--dst-prefix=b/"];
 const BASE_OPTIONS: AnalysisOptions = {
   paths: ["src/app.ts"],
   shouldSkipConfig: true,
@@ -235,27 +237,81 @@ test("nested stdin patches resolve --relative, --no-relative, blob matches, and 
     const pkg = join(root, "pkg");
     // 1. Relative and no-relative edits both resolve to edited.ts.
     writeFileSync(join(pkg, "edited.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
-    const relPatch = execFileSync("git", ["diff", "--relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
-    const repoPatch = execFileSync("git", ["diff", "--no-relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
+    const relPatch = execFileSync("git", [...PATCH_COMMAND, "--relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
+    const repoPatch = execFileSync("git", [...PATCH_COMMAND, "--no-relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
     assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: relPatch }, pkg)?.changedFiles ?? [])], ["edited.ts"]);
     assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: repoPatch }, pkg)?.changedFiles ?? [])], ["edited.ts"]);
 
     // 2. Collision tie resolves to repo root (outside pkg -> empty).
     writeFileSync(join(root, "src/twin.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
     writeFileSync(join(pkg, "src/twin.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
-    const tiePatch = execFileSync("git", ["diff", "--relative", "--unified=0", "--", "src/twin.ts"], { cwd: pkg, encoding: "utf8" });
-    assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: tiePatch }, pkg)?.changedFiles ?? [])], []);
+    const tiePatch = execFileSync("git", [...PATCH_COMMAND, "--relative", "--unified=0", "--", "src/twin.ts"], { cwd: pkg, encoding: "utf8" });
+    const tie = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: tiePatch }, pkg);
+    assert.ok(tie);
+    assert.deepEqual([...tie.changedFiles], []);
 
     // 3. Mixed-root tie (1 blob match at root vs 1 in pkg, even with 2 paths present in pkg) resolves to repo root (empty in pkg).
     writeFileSync(join(pkg, "src/twin.ts"), "export const a = 1;\n");
-    const mixedPatch = execFileSync("git", ["diff", "--no-relative", "--unified=0", "--", "src/twin.ts"], { cwd: root, encoding: "utf8" })
-      + execFileSync("git", ["diff", "--relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
-    assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: mixedPatch }, pkg)?.changedFiles ?? [])], []);
+    const mixedPatch = execFileSync("git", [...PATCH_COMMAND, "--no-relative", "--unified=0", "--", "src/twin.ts"], { cwd: root, encoding: "utf8" })
+      + execFileSync("git", [...PATCH_COMMAND, "--relative", "--unified=0", "--", "edited.ts"], { cwd: pkg, encoding: "utf8" });
+    const mixed = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: mixedPatch }, pkg);
+    assert.ok(mixed);
+    assert.deepEqual([...mixed.changedFiles], []);
 
     // 4. Distinct blob match in pkg resolves to pkg/src/distinct.ts.
     writeFileSync(join(pkg, "src/distinct.ts"), "export const a = 1;\nexport function edited() { return 1; }\n");
-    const distinctPatch = execFileSync("git", ["diff", "--relative", "--unified=0", "--", "src/distinct.ts"], { cwd: pkg, encoding: "utf8" });
+    const distinctPatch = execFileSync("git", [...PATCH_COMMAND, "--relative", "--unified=0", "--", "src/distinct.ts"], { cwd: pkg, encoding: "utf8" });
     assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: distinctPatch }, pkg)?.changedFiles ?? [])], ["src/distinct.ts"]);
+    // Config-excluded content cannot break a tie between two surviving destinations.
+    const ignored = changedRegionScope({ ...BASE_OPTIONS, diffPatch: distinctPatch }, pkg, ["src/distinct.ts"]);
+    assert.ok(ignored);
+    assert.deepEqual([...ignored.changedFiles], []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("nested SHA-256 patches can match the index after a second edit to a quoted filename", { skip: !gitAvailable() }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-index-path-"));
+  try {
+    const init = spawnSync("git", ["init", "--object-format=sha256", "--quiet"], { cwd: root });
+    if (init.status !== 0) return t.skip("Git does not support SHA-256 repositories");
+    const pkg = join(root, "pkg");
+    mkdirSync(pkg);
+    const file = process.platform === "win32" ? "row.ts" : "two\nlines.ts";
+    writeFileSync(join(root, file), "export const value = 0;\n");
+    writeFileSync(join(pkg, file), "export const value = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: root });
+    const diffPatch = execFileSync("git", [...PATCH_COMMAND, "--cached", "--relative", "--full-index"], { cwd: pkg, encoding: "utf8" });
+    writeFileSync(join(pkg, file), "export const value = 2;\n");
+    // Both paths exist, neither disk copy matches the staged content, and only the nested index entry does.
+    const staged = changedRegionScope({ ...BASE_OPTIONS, diffPatch }, pkg);
+    assert.ok(staged);
+    assert.deepEqual([...staged.changedFiles], [file]);
+    const unstaged = changedRegionScope({ ...BASE_OPTIONS, diff: "unstaged" }, pkg);
+    assert.ok(unstaged);
+    assert.deepEqual([...unstaged.changedFiles], [file]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a pinned working-tree diff keeps the original commit and untracked files after HEAD moves", { skip: !gitAvailable() }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-pinned-"));
+  const options = { cwd: root, encoding: "utf8" as const };
+  try {
+    execFileSync("git", ["init", "--quiet"], options);
+    for (const revision of [1, 2]) {
+      writeFileSync(join(root, "tracked.ts"), `export const value = ${revision};\n`);
+      execFileSync("git", ["add", "tracked.ts"], options);
+      execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--quiet", "-m", String(revision)], options);
+    }
+    const workingTreeCommit = execFileSync("git", ["rev-parse", "HEAD~1"], options).trim();
+    writeFileSync(join(root, "new.ts"), "export const added = 1;\n");
+    const scope = changedRegionScope({ ...BASE_OPTIONS, diff: "working-tree", workingTreeCommit }, root);
+    assert.ok(scope);
+    assert.deepEqual(scope.rangesByFile.get("tracked.ts"), [{ start: 1, end: 1 }]);
+    assert.deepEqual([...scope.wholeFiles], ["new.ts"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -381,6 +437,51 @@ test("plain non-Git unified diff in a nested Git subdirectory stays project-rela
   }
 });
 
+// Fixture purpose: verifies diff-narrowed scans keep design.large-module-concentration on dominant touched files without FPs on balanced projects.
+// Side effects: writes temporary project directories, spawns the CLI binary, and removes the directories.
+test("diff-narrowed analysis reports large-module concentration on a dominant touched file without false positives on balanced projects", () => {
+  const bin = join(REPO_ROOT, "bin/gruff-ts");
+  const dominant = mkdtempSync(join(tmpdir(), "gruff-diff-dominant-"));
+  const balanced = mkdtempSync(join(tmpdir(), "gruff-diff-balanced-"));
+  try {
+    mkdirSync(join(dominant, "src"), { recursive: true });
+    mkdirSync(join(balanced, "src"), { recursive: true });
+    const bigLines = ["/** Large module fixture. */", ...Array.from({ length: 90 }, (_, idx) => `export const v${idx} = ${idx};`), ""].join("\n");
+    writeFileSync(join(dominant, "src/large.ts"), bigLines);
+    for (const small of ["a.ts", "b.ts", "c.ts"]) {
+      writeFileSync(join(dominant, "src", small), "/** Small module. */\nexport const x = 1;\n");
+    }
+    const renameLarge = "diff --git a/src/old-large.ts b/src/large.ts\nsimilarity index 100%\nrename from src/old-large.ts\nrename to src/large.ts\n";
+    const dominantRun = spawnSync("bash", [bin, "analyse", ".", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
+      cwd: dominant,
+      input: renameLarge,
+      encoding: "utf8",
+    });
+    assert.equal(dominantRun.status, 0, dominantRun.stderr);
+    const dominantReport = JSON.parse(dominantRun.stdout) as { findings: Array<{ ruleId: string; file: string }>; paths: { analysedFiles: number } };
+    assert.equal(dominantReport.paths.analysedFiles, 1);
+    assert.equal(dominantReport.findings.some((item) => item.ruleId === "design.large-module-concentration" && item.file === "src/large.ts"), true);
+
+    const balancedLines = ["/** Balanced module fixture. */", ...Array.from({ length: 85 }, (_, idx) => `export const b${idx} = ${idx};`), ""].join("\n");
+    for (const file of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+      writeFileSync(join(balanced, "src", file), balancedLines);
+    }
+    const renameBalanced = "diff --git a/src/old-a.ts b/src/a.ts\nsimilarity index 100%\nrename from src/old-a.ts\nrename to src/a.ts\n";
+    const balancedRun = spawnSync("bash", [bin, "analyse", ".", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
+      cwd: balanced,
+      input: renameBalanced,
+      encoding: "utf8",
+    });
+    assert.equal(balancedRun.status, 0, balancedRun.stderr);
+    const balancedReport = JSON.parse(balancedRun.stdout) as { findings: Array<{ ruleId: string }>; paths: { analysedFiles: number } };
+    assert.equal(balancedReport.paths.analysedFiles, 1);
+    assert.equal(balancedReport.findings.some((item) => item.ruleId === "design.large-module-concentration"), false);
+  } finally {
+    rmSync(dominant, { recursive: true, force: true });
+    rmSync(balanced, { recursive: true, force: true });
+  }
+});
+
 // Stable contract: diff-narrowed scans do not emit false-positive design.large-module-concentration findings on balanced projects.
 // Side effects: writes a temporary multi-file project, spawns gruff-ts analyse, and deletes the temporary directory.
 test("diff-narrowed scan skips design.large-module-concentration on a small patch in a balanced project", () => {
@@ -416,12 +517,12 @@ test("diff-narrowed scan skips design.large-module-concentration on a small patc
 
 // Stable contract: git diff --relative piped from an unmarked subdirectory inside a marked project resolves to the edited file.
 // Side effects: writes files to a temporary Git repository, spawns git and gruff-ts subprocesses, and deletes the temporary directory.
-test("stdin git diff --relative launched inside an unmarked subdirectory resolves changed files", () => {
+test("stdin git diff --relative in an unmarked ..tools subdirectory resolves changed files", () => {
   if (!gitAvailable()) {
     return;
   }
   const root = mkdtempSync(join(tmpdir(), "gruff-ts-subdir-relative-"));
-  const srcDir = join(root, "src");
+  const srcDir = join(root, "..tools");
   const bin = join(REPO_ROOT, "bin/gruff-ts");
   try {
     mkdirSync(srcDir, { recursive: true });
@@ -433,7 +534,7 @@ test("stdin git diff --relative launched inside an unmarked subdirectory resolve
     execFileSync("git", ["add", "."], { cwd: root, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "init"], { cwd: root, stdio: "ignore" });
     writeFileSync(join(srcDir, "app.ts"), "// File overview: subdir app.\nexport function run(x: string): unknown {\n  return eval(x);\n}\n");
-    const relPatch = execFileSync("git", ["diff", "--relative"], { cwd: srcDir, encoding: "utf8" });
+    const relPatch = execFileSync("git", [...PATCH_COMMAND, "--relative"], { cwd: srcDir, encoding: "utf8" });
 
     const run = spawnSync("bash", [bin, "analyse", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
       cwd: srcDir,
@@ -464,6 +565,7 @@ test("stdin patch refuses path traversal and unmapped mnemonic prefixes", () => 
       "diff --git a/old.ts b/app.ts\nsimilarity index 74%\nrename from old.ts\nrename to app.ts\n",
       "--- ../outside.ts\n+++ ../outside.ts\n@@ -1 +1 @@\n-a\n+b\n",
       "diff --git i/app.ts w/app.ts\n--- i/app.ts\n+++ w/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "diff --git w/app.ts i/app.ts\n--- w/app.ts\n+++ i/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
     ];
     for (const patch of cases) {
       const analyseRun = spawnSync("bash", [bin, "analyse", ".", "--no-config", "--no-baseline", "--format=json", "--diff", "-"], {

@@ -247,8 +247,6 @@ function removeReferencedImports(node: Node, unused: Set<string>): void {
  */
 function referencesImport(node: Identifier): boolean {
   const parent = node.parent;
-  // A computed key is evaluated before the method binds its parameters. Outer functions can still hide the import.
-  if (syntax.isComputedPropertyName(parent)) return !isImportedCalleeShadowed(parent.parent, node.text);
   if (syntax.isQualifiedName(parent)) return parent.left === node;
   if (syntax.isBindingElement(parent) && parent.propertyName === node) return false;
   if (syntax.isExportSpecifier(parent) && parent.propertyName && parent.name === node) return false;
@@ -256,7 +254,22 @@ function referencesImport(node: Identifier): boolean {
     || syntax.isTypeElement(parent) || syntax.isMethodDeclaration(parent)) && parent.name === node) return false;
   // In `price: price`, the parameter hides a value, but its annotation can still use the imported type.
   if (syntax.isTypeReferenceNode(parent)) return true;
+  // Interfaces and implements clauses use types. A class's extends expression reads a runtime value.
+  if (isTypeHeritageReference(parent)) return true;
   return !isImportedCalleeShadowed(node, node.text);
+}
+
+/**
+ * Distinguish type heritage from the constructor expression a class extends at runtime.
+ *
+ * @param node - parent of the potential type name
+ * @returns True for a class's `implements` clause or an interface's `extends` clause, where a value parameter cannot hide the imported type.
+ */
+function isTypeHeritageReference(node: Node): boolean {
+  // A qualified type such as Models.Shape reads the imported namespace at the left edge.
+  while (syntax.isPropertyAccessExpression(node)) node = node.parent;
+  return syntax.isExpressionWithTypeArguments(node) && syntax.isHeritageClause(node.parent)
+    && (node.parent.token === syntax.SyntaxKind.ImplementsKeyword || syntax.isInterfaceDeclaration(node.parent.parent));
 }
 
 /**

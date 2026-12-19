@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## v0.8.0 - 2026-12-20
 
 ### Added
 
@@ -10,10 +10,13 @@
 
 ### Changed
 
+- **BREAKING:** Gruff rejects project-relative source paths starting with a drive prefix such as `C:` and, on POSIX, paths containing a literal backslash. Rename or exclude these files because normalising their paths can merge distinct files in reports.
 - `gruff-ts init` now seeds `paths.ignore` with local agent-tooling globs (`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, `.goat-flow/**`), leaving `.github/**` unignored so workflow security rules run. Existing `paths.ignore` entries stay preserved on `init --force`.
 
 ### Fixed
 
+- Hooks compare module concentration across the project, including unchanged modules whose share grows when another file shrinks or disappears.
+- Selective scans leave reviews for skipped rules unresolved. Generating a baseline with a diff saves the full review and reports only the files selected by the diff.
 - Plain comments can describe the return value directly. When plain prose needs both parameter and return tags, Gruff now requests both together.
 - Internal function documentation checks skip method signatures in types. The `@throws` check and missing-comment advice ignore locally caught errors.
 - A parameter with the same name as an import no longer counts as a use of that import. The advice now explains how to preserve module side effects.

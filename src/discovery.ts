@@ -237,7 +237,7 @@ function isScannableSourceFile(absolutePath: string): boolean {
  * @param absolutePath - candidate file path whose lowercase extension is checked
  * @returns true when the extension belongs to the script file allowlist
  */
-function isScriptFile(absolutePath: string): boolean {
+export function isScriptFile(absolutePath: string): boolean {
   return SCRIPT_FILE_EXTENSIONS.includes(extname(absolutePath).slice(1).toLowerCase());
 }
 
@@ -910,7 +910,7 @@ function isInsideProject(projectRoot: string, path: string): boolean {
  * @param path - candidate display path to test
  * @returns true when the candidate path matches the config ignore pattern
  */
-function pathMatches(pattern: string, path: string): boolean {
+export function pathMatches(pattern: string, path: string): boolean {
   if (pattern === path) {
     return true;
   }

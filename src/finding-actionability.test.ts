@@ -880,6 +880,15 @@ export class BareStore {
   assert.equal(missingDocMessages.some((line) => line.includes("describe the return value")), false);
 });
 
+test("plain return prose leaves only the parameter request even when missing returns are errors", () => {
+  const report = analyseFixture("// Returns the total in cents.\nexport function total(qty: number) { return qty * 100; }\n", {
+    config: { rules: { "docs.missing-return-tag": { severity: "error" } } },
+  });
+  const tags = report.findings.filter((row) => row.ruleId === "docs.missing-param-tag" || row.ruleId === "docs.missing-return-tag");
+  assert.deepEqual(tags.map((row) => [row.ruleId, row.severity]), [["docs.missing-param-tag", "advisory"]]);
+  assert.doesNotMatch(tags[0]?.message ?? "", /@returns/);
+});
+
 test("docs.missing-param-tag and docs.missing-return-tag close both // and /* */ comment loopholes on non-test source", () => {
   // Fixture purpose: slash and plain block comments (including fake tag text) beside a compliant JSDoc helper.
   const source = `// File overview: non-JSDoc comment loophole coverage.

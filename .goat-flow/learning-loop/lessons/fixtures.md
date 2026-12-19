@@ -1,6 +1,6 @@
 ---
 category: fixtures
-last_reviewed: 2026-12-06
+last_reviewed: 2026-12-20
 ---
 
 # Fixture and test-data lessons
@@ -19,6 +19,14 @@ Split out of `verification.md` on 2026-08-11 when that bucket passed the 40000-b
 ## Lesson: self-scan new CLI fixtures before settling their test file
 
 **Created:** 2026-06-03
+**Incident count:** 2
+**Latest occurrence:** 2026-12-20
+**Trigger phase:** ACT
+**Caught at:** VERIFY
+
+**Prevention:** Check the destination file's size before adding CLI tests. After moving a fixture, check
+its imports, local helpers and CLI path, then run the moved test and type-check the project.
+Keep fixture-purpose comments directly above the `test(...)` declaration.
 
 **What happened:** During the `security.new-function` config regression, the first CLI test landed in
 `src/cli.test.ts`, pushing that already-near-threshold file over `size.file-length`. Moving it to
@@ -31,9 +39,10 @@ leading the test declaration.
 `src/fixture-purpose-rules.ts` (search: `function hasFixturePurposeComment`). The `security.process-exec` check that
 fired here was retired by precision-floor M02 (ADR-021).
 
-**Prevention:** Before closing a new CLI regression, run a changed-range gruff scan on the touched
-test file. Put fixture-purpose comments directly above the `test(...)` declaration, and prefer block
-comments when multiple marker words matter.
+**Recurrence 2026-12-20:** The project comparison tests pushed `src/hook-contract.test.ts` over
+`size.file-length`. Moving the analysis fixture cleared that finding, but TypeScript caught two
+references to the old file's `BIN` constant. The test now resolves its own CLI path in
+`src/changed-regions.test.ts` (search for `diff-narrowed analysis reports large-module concentration`).
 
 ## Lesson: positive scanner fixtures and repo self-scan do not prove false-positive safety
 

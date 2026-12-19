@@ -1,6 +1,6 @@
 {
   "name": "@blundergoat/gruff-ts",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Governs AI-generated code so a human can verify it: a TypeScript/JavaScript static analyzer - 84 rules across 11 quality pillars, SARIF output, baselines, and a local dashboard.",
   "license": "MIT",
   "author": "Matthew Hansen (https://www.blundergoat.com/about)",
@@ -63,11 +63,11 @@
   },
   "dependencies": {
     "commander": "^15.1.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.3"
   },
   "devDependencies": {
     "@blundergoat/goat-flow": "^1.22.0",
-    "@types/node": "^22.20.7"
+    "@types/node": "^22.20.8"
   }
 }

@@ -40,6 +40,23 @@ export { value as alias };`);
   assert.deepEqual(unused.map((row) => row.symbol).sort(), ["Label", "alias", "entry", "field", "local"]);
 });
 
+test("compound keys, decorators and type heritage use names outside method parameters", () => {
+  // The outer parameter hides the imported runtime value, and the arrow parameter hides `hidden` inside the computed key.
+  // The type references, decorators and method key still use their imports.
+  const report = analyseFixture(`import { makeKey, inject, tag, hidden, runtime, type Shape, type Base, type Models } from "./helpers";
+export function make(Shape: number, Base: number, Models: number, runtime: any) {
+  interface Derived extends Base, Models.Row {}
+  class Row extends runtime implements Shape {
+    constructor(@inject() inject: unknown) { super(); }
+    @tag() [makeKey()](tag: string, makeKey: string) {}
+    [((hidden: string) => hidden)("key")]() {}
+  }
+  return Row;
+}`);
+  const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import");
+  assert.deepEqual(unused.map((row) => row.symbol).sort(), ["hidden", "runtime"]);
+});
+
 test("decorators protect only their own private methods", () => {
   const report = analyseFixture(`class Width {
   @listen(
