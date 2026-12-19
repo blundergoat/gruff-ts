@@ -2,13 +2,14 @@
 //
 // Compares the user's edit with a Git base or reviewed baseline when one is supplied.
 // Uses published findings and diagnostics to decide whether the edit can proceed.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { chdir, cwd } from "node:process";
 import { tmpdir } from "node:os";
 import { applyBaseline, BASELINE_SCHEMA_VERSION } from "./baseline-file.ts";
+import { ChangedRegionError } from "./changed-regions.ts";
 import { defaultConfigPath } from "./config.ts";
 import { absolutize, displayPath } from "./discovery.ts";
 import { VERSION } from "./constants.ts";
@@ -30,6 +31,7 @@ interface HookReportInput {
   scopedOptions: AnalysisOptions;
   baselinePath?: string;
   diffBase?: string;
+  sizeCommit?: string;
   isDiffExplicitRef?: boolean;
   hasChangedRegion: boolean;
 }
@@ -171,6 +173,7 @@ export function renderHookCapabilities(): string {
       metadata: true,
       newOnly: true,
       scopeField: true,
+      sizeBandCrossings: true,
       stableIdentity: true,
     },
     flags: {
@@ -180,6 +183,7 @@ export function renderHookCapabilities(): string {
       diff: "--diff",
       failOnDiagnostics: "--fail-on-diagnostics",
       minConfidence: "--min-confidence",
+      sizeBandCrossings: "--report-size-crossings",
     },
     flagOrder: "any" satisfies FlagOrder,
   }, null, 2) + "\n";
@@ -199,8 +203,8 @@ export function renderHookReport(runAnalyse: HookAnalysisRunner, input: HookRepo
   const views = hookAnalysisViews(runAnalyse, input);
   const { currentReport, scopedReport } = views;
   const statuses = hookBaselineStatuses(views, input.baselinePath);
-  const baseIdentities = hookDiffBaseIdentities(runAnalyse, input, currentReport);
-  const kept = hookFindings(currentReport, scopedReport, input, baseIdentities, statuses);
+  const coveredOccurrences = hookDiffBaseIdentities(runAnalyse, input, currentReport);
+  const kept = hookFindings(currentReport, scopedReport, input, coveredOccurrences, statuses);
   const suppressedCount = hookSuppressedCount(scopedReport, kept, input.hasChangedRegion);
   // A finding with no matching status stays new when the user supplied a baseline. Otherwise it has no review status.
   const findings = kept.map((finding) => toHookFinding(finding, statuses.get(hookOccurrenceKey(finding)) ?? (input.baselinePath === undefined ? null : "new")));
@@ -473,11 +477,12 @@ function analyzerInfo(): { name: "gruff-ts"; version: string } {
 
 /**
  * Build the findings to publish, using prior coverage to distinguish inherited issues from findings the hook can attribute to this edit.
+ * Invariant: each prior occurrence covers at most one current finding. A qualifying size crossing stays visible once.
  *
  * @param currentReport - full scan that supplies file and project candidates for re-admission
  * @param scopedReport - scoped scan that supplies the initial candidates
  * @param input - hook request that supplies changed-region mode and whether a baseline was named
- * @param baseIdentities - stable match-key counts from the diff base, or undefined to skip diff-base filtering
+ * @param coveredOccurrences - Counts of current occurrences matched to the Git base. Undefined skips Git filtering.
  * @param statuses - baseline classifications. An empty map leaves the published list unfiltered by review.
  * @returns the findings shown to the user after scope and review filtering. An empty list means none remain to publish.
  */
@@ -485,20 +490,20 @@ function hookFindings(
   currentReport: AnalysisReport,
   scopedReport: AnalysisReport,
   input: HookReportInput,
-  baseIdentities: Map<string, number> | undefined,
+  coveredOccurrences: Map<string, number> | undefined,
   statuses: HookBaselineStatuses,
 ): Finding[] {
   const hasChangedRegion = input.hasChangedRegion;
   // In changed-region mode, a whole-file issue needs a prior base before the hook can attribute it to the edit.
   // A named baseline or a replayed diff base lets the hook reconsider whole-file findings.
-  const hasPriorBase = baseIdentities !== undefined || input.baselinePath !== undefined;
+  const hasPriorBase = coveredOccurrences !== undefined || input.baselinePath !== undefined;
   const scopedFindings = scopedReport.findings.filter((finding) => !hasChangedRegion || scopeForFinding(finding) !== "file");
-  const covered = baseCoveredOccurrences(currentReport, baseIdentities);
+  const covered = coveredOccurrences ?? new Map<string, number>();
   const withNewFileAndProject = hasChangedRegion && hasPriorBase
     ? [...scopedFindings, ...newFileAndProjectFindings(currentReport, scopedFindings, covered)]
     : scopedFindings;
   // Without replay counts, there is no earlier Git snapshot to match against the current edit.
-  const afterNewOnly = baseIdentities
+  const afterNewOnly = coveredOccurrences
     ? withNewFileAndProject.filter((finding) => !spendCoveredOccurrence(covered, finding))
     : withNewFileAndProject;
   // A finding marked unchanged has already been reviewed against the baseline, so it stays out of the published list.
@@ -768,23 +773,28 @@ function matchKeyComponent(finding: Finding, scope: HookScope): string {
 }
 
 /**
- * Computes stable match-key counts from the diff base using scan settings from `input` on paths from `currentReport`.
+ * Match findings by stable hook key, then return counts for the specific current occurrences the hook can hide.
  * Replay spawns Git, writes a temporary tree, and temporarily changes the process working directory.
  *
  * @param runAnalyse - Analysis runner used to scan materialized base files.
  * @param input - Hook request supplying `diffBase` and `currentOptions`.
  * @param currentReport - Current scan report supplying file paths to replay.
- * @returns Match-key count map (empty map still lets the hook reconsider whole-file findings), or undefined when `diffBase` is absent.
+ * @returns Counts by current occurrence key. An empty map lets the hook reconsider whole-file findings. Undefined means there is no Git base.
+ * @throws If the requested size comparison cannot read or analyse its Git base.
  */
 function hookDiffBaseIdentities(runAnalyse: HookAnalysisRunner, input: HookReportInput, currentReport: AnalysisReport): Map<string, number> | undefined {
   if (input.diffBase === undefined) {
     return undefined;
   }
-  return keysFromDiffBase(runAnalyse, input.currentOptions, input.diffBase, currentReport, input.isDiffExplicitRef === true);
+  // Working-tree discovery reads HEAD independently. Refuse to compare sizes if it moved during the scan.
+  if (input.sizeCommit && input.diffBase === "working-tree" && resolveSizeCommit(currentReport.run.projectRoot, "HEAD") !== input.sizeCommit) {
+    throw new ChangedRegionError("HEAD changed during the size comparison.");
+  }
+  return keysFromDiffBase(runAnalyse, input.currentOptions, input.sizeCommit ?? input.diffBase, currentReport, input.isDiffExplicitRef === true, input.sizeCommit !== undefined);
 }
 
 /**
- * Replays the diff base so new-only filtering can compare stable hook keys by occurrence count.
+ * Scan earlier versions of the files with findings. Each prior occurrence can hide one current occurrence with the same stable hook key.
  * Spawns Git and writes a temporary tree. Changes into it for analysis, then restores the working directory and removes the tree in finally.
  *
  * @param runAnalyse - runner that scans the materialized base files
@@ -792,7 +802,9 @@ function hookDiffBaseIdentities(runAnalyse: HookAnalysisRunner, input: HookRepor
  * @param diffBase - diff selector that identifies the revision or index to replay
  * @param currentReport - current findings that identify which file paths to replay
  * @param isExplicitRef - true when `diffBase` came from `--since` or `--diff-base` and names a Git revision directly
- * @returns Counts by hook match key, an empty map when no base files or findings exist, or undefined when the selector has no replayable Git base.
+ * @param reportCrossings - Compare measured function lengths against a pinned commit before hiding covered occurrences.
+ * @returns Counts by current occurrence key, an empty map when no base files or findings exist, or undefined when the selector has no replayable Git base.
+ * @throws If a pinned commit cannot supply a usable base report for a size comparison.
  */
 function keysFromDiffBase(
   runAnalyse: HookAnalysisRunner,
@@ -800,6 +812,7 @@ function keysFromDiffBase(
   diffBase: string,
   currentReport: AnalysisReport,
   isExplicitRef = false,
+  reportCrossings = false,
 ): Map<string, number> | undefined {
   const ref = diffBaseRef(diffBase, isExplicitRef);
   // A patch read from stdin has no Git revision to replay, so return undefined to avoid falsely enabling file-wide re-admission.
@@ -815,7 +828,7 @@ function keysFromDiffBase(
   const previous = cwd();
   const projectRoot = currentReport.run.projectRoot;
   try {
-    const baseFiles = materializeBaseFiles(ref, files, tempRoot, projectRoot);
+    const baseFiles = materializeBaseFiles(ref, files, tempRoot, projectRoot, reportCrossings);
     // New files may exist only in the current checkout, leaving no prior occurrences to spend.
     if (baseFiles.length === 0) {
       return new Map();
@@ -824,14 +837,79 @@ function keysFromDiffBase(
     chdir(tempRoot);
     const baseReport = runAnalyse(baseOptions);
     const counts = new Map<string, number>();
-    // Each prior match covers one occurrence so a duplicate introduced by this edit can still appear.
     for (const key of baseReport.findings.map(hookMatchKey)) {
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
-    return counts;
+    const covered = baseCoveredOccurrences(currentReport, counts);
+    if (reportCrossings) {
+      if (baseReport.diagnostics.some((diagnostic) => diagnostic.invalidatesRun !== false)) {
+        throw new ChangedRegionError("Unable to analyse prior function sizes.");
+      }
+      retainSizeCrossings(covered, baseReport.findings, currentReport.findings);
+    }
+    return covered;
   } finally {
     chdir(previous);
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Resolve one commit for both the changed lines and the prior size measurements.
+ * Spawns Git in the selected project directory.
+ *
+ * @param projectRoot - Repository directory selected by the operands.
+ * @param mode - Working tree or a revision supplied to --diff.
+ * @returns The immutable commit ID for this request.
+ * @throws ChangedRegionError when the revision is missing, ambiguous or cannot be read.
+ */
+export function resolveSizeCommit(projectRoot: string, mode: string): string {
+  const ref = mode === "working-tree" ? "HEAD" : mode;
+  const result = spawnSync("git", ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], { cwd: projectRoot, encoding: "utf8" });
+  // Git can choose a commit and still warn on stderr that a branch and a tag share the requested name.
+  if (result.status !== 0 || result.stderr.trim() !== "") {
+    throw new ChangedRegionError("The size comparison requires one unambiguous Git commit.");
+  }
+  return result.stdout.trim();
+}
+
+/**
+ * Keep only unambiguous measurements under the hook contract's declaration identity.
+ *
+ * @param findings - Complete findings before occurrence filtering.
+ * @returns One size finding per declaration identity. A repeated key maps to null so the hook cannot pair duplicates by guesswork.
+ */
+function uniqueSizes(findings: Finding[]): Map<string, Finding | null> {
+  const sizes = new Map<string, Finding | null>();
+  for (const finding of findings) {
+    const key = finding.baselineIdentity;
+    if (key && finding.symbol && finding.ruleId === "size.function-length") {
+      sizes.set(key, sizes.has(key) ? null : finding);
+    }
+  }
+  return sizes;
+}
+
+/**
+ * The hook contract keeps the original identity and review status when a function grows into the upper band.
+ * Remove its match from the counts that hide current findings so the original occurrence can appear once.
+ *
+ * @param covered - Counts to suppress for the current findings, modified in place.
+ * @param before - Prior findings under the same configuration.
+ * @param after - Live findings before narrowing to the changed region.
+ * @returns Nothing. The changed-region filter still decides which functions are in scope.
+ */
+function retainSizeCrossings(covered: Map<string, number>, before: Finding[], after: Finding[]): void {
+  const prior = uniqueSizes(before);
+  for (const [key, finding] of uniqueSizes(after)) {
+    const old = prior.get(key)?.metadata;
+    if (!finding || old?.limitBand !== "lower" || finding.metadata.limitBand !== "upper") {
+      continue;
+    }
+    const { threshold, lines } = finding.metadata;
+    if (typeof threshold === "number" && threshold === old.threshold && typeof lines === "number" && typeof old.lines === "number" && lines > old.lines) {
+      covered.delete(hookOccurrenceKey(finding));
+    }
   }
 }
 
@@ -877,15 +955,17 @@ function diffBaseRef(diffBase: string, isExplicitRef = false): string | undefine
 
 /**
  * Recreates the selected files from Git so the hook can compare what the user had before the edit.
- * Side effects: spawns `git show` and writes available files into the temporary comparison directory.
+ * Writes files from git show to the temporary comparison directory. In strict mode, git ls-tree checks whether a failed read means the file is new.
  *
  * @param ref - Git revision or empty string for the index from which to read prior file contents.
  * @param files - Relative file paths to materialize from the base snapshot.
  * @param root - Temporary comparison directory receiving the materialized files.
  * @param projectRoot - Repository root used as the working directory for `git show`.
+ * @param strict - Fail the requested comparison if a prior file exists but cannot be read.
+ * @throws ChangedRegionError for an unreadable prior file in strict mode.
  * @returns Relative paths of files that existed in the base snapshot and were written to `root`.
  */
-function materializeBaseFiles(ref: string, files: string[], root: string, projectRoot: string): string[] {
+function materializeBaseFiles(ref: string, files: string[], root: string, projectRoot: string, strict: boolean): string[] {
   const materialized: string[] = [];
   // Replay the prior versions of files associated with current findings, including related import-cycle files.
   for (const file of files) {
@@ -896,7 +976,13 @@ function materializeBaseFiles(ref: string, files: string[], root: string, projec
       writeFileSync(target, source);
       materialized.push(file);
     } catch {
-      // For example, a file created in this edit does not exist at HEAD, so there is no earlier match to apply.
+      // Only an absent path in a readable tree is a new file. An unreadable blob cannot establish a crossing.
+      if (strict) {
+        const entry = spawnSync("git", ["ls-tree", "-z", ref, "--", ":(literal)" + file], { cwd: projectRoot });
+        if (entry.status !== 0 || entry.stdout.length !== 0) {
+          throw new ChangedRegionError("Unable to read the prior version of " + file);
+        }
+      }
     }
   }
   return materialized;

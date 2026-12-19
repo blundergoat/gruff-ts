@@ -17,7 +17,7 @@ import { ConfigLoadError } from "./config-load-error.ts";
 import { loadConfig, minimumSeverityFor } from "./config.ts";
 import { VERSION } from "./constants.ts";
 import { startDashboard } from "./dashboard.ts";
-import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, type HookExitGate } from "./hook-contract.ts";
+import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, resolveSizeCommit, type HookExitGate } from "./hook-contract.ts";
 import { promptYesNo, shouldPromptForInit, writeDefaultConfig } from "./init-config.ts";
 import { migrateConfigText } from "./migrate-config.ts";
 import { renderReport, renderSummary, renderSummaryJson } from "./report-renderers.ts";
@@ -432,6 +432,7 @@ function registerCheckIgnoreCommand(program: Command): void {
 
 /**
  * Registers `hook` for coding agents to review an edit and apply a project gate using the JSON response.
+ * Validate selectors before reading the diff because a refused comparison must never read stdin or fall back to a full scan.
  * Invariant: a refused input or missing required baseline produces an envelope and exit 2; config failures include a suggested next step.
  *
  * @param program - root command that receives the `hook` subcommand
@@ -440,12 +441,13 @@ function registerCheckIgnoreCommand(program: Command): void {
  * @throws {unknown} - from the registered action when the caught failure is not an Error.
  */
 function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void {
-  program
-    .command("hook")
+  const hook = program.command("hook");
+  hook
     .description("Run the gruff agent-hook contract and emit gruff.hook.v2 JSON.")
     .argument("[paths...]", "Files or directories to analyse.")
     .option("--format <format>", "Output format: json.", parseHookFormat, "json")
     .option("--capabilities", "Print gruff.hook.v2 capability metadata and exit.")
+    .option("--report-size-crossings", "Report oversized functions entering the upper band with --diff working-tree or a commit ref.")
     .option("--fail-on <severity>", "Finding severity that blocks the edit: advisory, warning, error, or none. The hook default of none keeps findings advisory.", parseFailOn, "none")
     .option("--min-confidence <confidence>", "Lowest analyser confidence that may block the edit: low, medium, or high.", parseConfidence, "low")
     .option("--fail-on-new", "Block the edit when a finding the applied baseline calls new is published.")
@@ -457,6 +459,8 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
     .option("--changed-ranges <ranges>", "Filter hook findings to changed regions, for example 3-3,8-10.")
     .option("--since <ref>", "Filter hook findings to regions changed against a git base ref and compare against that ref.")
     .option("--diff [mode]", "Filter hook findings to changed regions. Use working-tree, staged, unstaged, a base ref, or - for unified diff on stdin.")
+    // Commander keeps the last value. Count parsed options so a second --diff cannot hide an incompatible selector.
+    .on("option:diff", () => hook.setOptionValue("diffCount", Number(hook.getOptionValue("diffCount") ?? 0) + 1))
     .option("--baseline <path>", "Compare hook findings against a gruff baseline JSON file using stableIdentity.")
     .option("--fail-on-diagnostics", "Exit 1 when parse diagnostics affect the analysed change; the default reports them in-band with exit 0. An unreadable input always exits 2.")
     .action((paths: string[], rawOptions: Record<string, unknown>) => {
@@ -467,6 +471,11 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
         return;
       }
       try {
+        if (rawOptions.reportSizeCrossings === true && !validSizeComparison(rawOptions, paths)) {
+          writeCommandOutput(program, renderHookFatal("usage-error", "--report-size-crossings requires only --diff working-tree or a commit ref."));
+          process.exitCode = USAGE_EXIT_CODE;
+          return;
+        }
         const scopedOptions = hookScopedOptions(paths, rawOptions);
         const outsideTarget = targetOutsideLaunchDirectory(scopedOptions.paths);
         // A request naming several files must be launched from a directory containing them all.
@@ -482,12 +491,20 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
           process.exitCode = USAGE_EXIT_CODE;
           return;
         }
+        const sizeCommit = rawOptions.reportSizeCrossings === true
+          ? resolveSizeCommit(projectRootFromTargets(scopedOptions.paths), scopedOptions.diff ?? "")
+          : undefined;
+        // Working-tree discovery also includes untracked files. Keep that mode and pass the pinned HEAD separately for the prior scan.
+        if (sizeCommit && scopedOptions.diff !== "working-tree") {
+          scopedOptions.diff = sizeCommit;
+        }
         const currentOptions = hookCurrentOptions(scopedOptions);
         const rendered = renderHookReport(runAnalyse, {
           currentOptions,
           scopedOptions,
           ...baseline,
           ...hookDiffBase(scopedOptions),
+          ...(sizeCommit ? { sizeCommit } : {}),
           hasChangedRegion: hasHookChangedRegion(scopedOptions),
         });
         writeCommandOutput(program, rendered);
@@ -1114,6 +1131,21 @@ function assertFullScanHistoryOptions(rawOptions: Record<string, unknown>): void
       false,
     );
   }
+}
+
+/**
+ * The hook contract requires a Git base for size crossings. A patch supplies changed lines but no earlier measurements.
+ * Reject incompatible selectors before normalization can read stdin.
+ *
+ * @param options - Original CLI options, including the selector and baseline flags.
+ * @param paths - Positional arguments, which can include the stdin marker.
+ * @returns True when the options select a working tree or revision. resolveSizeCommit checks the revision itself.
+ */
+function validSizeComparison(options: Record<string, unknown>, paths: string[]): boolean {
+  const mode = options.diff === true ? (paths[0] === "-" ? "-" : "working-tree") : options.diff;
+  return options.diffCount === 1 && typeof mode === "string" && !["", "-", "unstaged", "staged"].includes(mode)
+    && options.baseline === undefined && options.changedRanges === undefined && options.since === undefined
+    && options.diffBase === undefined && options.failOnNew !== true;
 }
 
 /**

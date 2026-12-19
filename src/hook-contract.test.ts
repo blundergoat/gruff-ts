@@ -83,10 +83,10 @@ test("hook capabilities advertises gruff.hook.v2", () => {
 
   assert.equal(capabilities.contractVersion, "gruff.hook.v2");
   assert.deepEqual(capabilities.analyzer.name, "gruff-ts");
-  // The twelve family capabilities, each true only because the behaviour behind it exists here.
+  // The family capabilities, each true only because the behaviour behind it exists here.
   assert.deepEqual(Object.keys(capabilities.supports ?? {}).sort(), [
     "baseline", "baselineV3", "changedRanges", "confidenceGate", "deepScanBudget",
-    "diagnostics", "diff", "ignoreReport", "metadata", "newOnly", "scopeField", "stableIdentity",
+    "diagnostics", "diff", "ignoreReport", "metadata", "newOnly", "scopeField", "sizeBandCrossings", "stableIdentity",
   ]);
   assert.equal(Object.values(capabilities.supports ?? {}).every((supported) => supported === true), true);
   assert.deepEqual(capabilities.flags, {
@@ -96,6 +96,7 @@ test("hook capabilities advertises gruff.hook.v2", () => {
     diff: "--diff",
     failOnDiagnostics: "--fail-on-diagnostics",
     minConfidence: "--min-confidence",
+    sizeBandCrossings: "--report-size-crossings",
   });
   assert.equal(capabilities.flagOrder, "any");
 });
@@ -472,6 +473,36 @@ test("hook diff new-only keeps each occurrence beyond the base count", () => {
 
     const equal = runHook(dir, ["hook", "--format", "json", "--no-config", "--diff", "working-tree", "tasks.ts"]);
     assert.deepEqual(asyncForEachLines(equal), []);
+  });
+});
+
+test("size crossings reject multiple diff selectors in either order before reading Git", () => {
+  for (const selectors of [["--diff", "staged", "--diff", "HEAD"], ["--diff=HEAD", "--diff=staged"]]) {
+    const result = spawnSync("bash", [BIN, "hook", "--report-size-crossings", ...selectors], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(result.status, 2, result.stderr);
+    const payload = JSON.parse(result.stdout) as HookPayload;
+    assert.deepEqual(payload.findings, []);
+    assert.deepEqual(payload.diagnostics?.map((row) => row.type), ["usage-error"]);
+  }
+});
+
+test("size crossing opt-in reports only the matched function reaching the upper band", () => {
+  if (!gitAvailable()) {
+    return;
+  }
+  // The signature, return and closing brace count toward `lines`. The documentation above the function does not.
+  const source = (lines: number) => `/** Grow the value. */\nexport function grow(value: number): number {\n${"  value += 1;\n".repeat(lines - 3)}  return value;\n}\n`;
+  withProject({ "growth.ts": source(240) }, (dir) => {
+    initGitCommit(dir);
+    const args = ["hook", "--no-config", "--diff", "working-tree", "growth.ts"];
+    const requested = [...args, "--report-size-crossings"];
+    // The original 240-line function already exceeds the limit. Only the 300-line edit reaches the upper band.
+    writeProjectFile(dir, "growth.ts", source(299));
+    assert.equal(runHook(dir, requested).findings.some((row) => row.ruleId === "size.function-length"), false);
+    writeProjectFile(dir, "growth.ts", source(300));
+    assert.equal(runHook(dir, args).findings.some((row) => row.ruleId === "size.function-length"), false);
+    const after = runHook(dir, requested);
+    assert.deepEqual(after.findings.filter((row) => row.ruleId === "size.function-length").map((row) => row.metadata.measured), [300]);
   });
 });
 

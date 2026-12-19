@@ -4,6 +4,7 @@
 
 ### Added
 
+- `hook --report-size-crossings` reports oversized functions that reach the upper size band.
 - `analyse` and `report` accept `--profile security` to run and score only security and sensitive-data rules. `--profile default` preserves the configured selection. Use a path such as `./default.json` or `./security.yaml` to load a profile file.
 - JSON analysis reports list the files counted in `paths.analysedFiles` under `paths.extensions.ts.paths.scanned`.
 
