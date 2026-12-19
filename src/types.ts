@@ -122,6 +122,8 @@ export interface Config {
   /** The `minimumSeverity:` display floor: findings below it are hidden from the report and still scored and gated. */
   displayFloor?: Severity;
   rules: Map<string, { enabled?: boolean; threshold?: number; severity?: Severity; options: Map<string, number | boolean> }>;
+  /** True when a CLI filter hid the parameter rule that owns a private helper's combined documentation request. */
+  paramTagFiltered?: boolean;
   deepScanBudget: DeepScanBudget;
   /** Reviewed sensitive-data suppressions in declaration order; an empty list means nothing is suppressed. */
   sensitiveExclusions: SensitiveExclusion[];

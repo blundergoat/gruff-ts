@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chdir, cwd } from "node:process";
 import { analyse } from "./cli.ts";
-import type { AnalysisReport, ChangedScopeMode, DeepScanBudgetOverride, Finding } from "./types.ts";
+import type { AnalysisReport, ChangedScopeMode, DeepScanBudgetOverride, ExecutionSelectors, Finding } from "./types.ts";
 
 export const REPO_ROOT = cwd();
 export const HIGH_ENTROPY_FIXTURE_VALUE = ["Zx7pQ9vLm3N8sT2r", "Y6wK1dF4gH5jC0bR2"].join("");
@@ -46,6 +46,7 @@ export interface AnalyseProjectOptions {
   shouldIncludeIgnored?: boolean;
   shouldSkipConfig?: boolean;
   paths?: string[];
+  execution?: ExecutionSelectors;
   diff?: string;
   diffPatch?: string;
   since?: string;
@@ -157,6 +158,7 @@ export function setupAnalyseProjectDirectory(dir: string, files: Record<string, 
 export function analyseProjectInCurrentDirectory(options: AnalyseProjectOptions): AnalysisReport {
   return analyse({
     paths: options.paths ?? ["."],
+    ...(options.execution ? { execution: options.execution } : {}),
     shouldSkipConfig: options.shouldSkipConfig ?? !(options.config || options.configPath),
     format: "json",
     failOn: "none",

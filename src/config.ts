@@ -150,7 +150,9 @@ function loadConfig(projectRoot: string, options: AnalysisOptions): Config {
   applyProfile(config, options, parsedConfig, projectRoot, path);
   applyDeepScanBudgetOverride(config, options.deepScanBudget);
   // The execution selectors choose which rules run, so they narrow the catalogue last, after every other source.
+  const paramTagEnabled = ruleEnabled(config, "docs.missing-param-tag");
   applyExecutionSelectors(config, options.execution);
+  if (paramTagEnabled && !ruleEnabled(config, "docs.missing-param-tag")) config.paramTagFiltered = true;
   return config;
 }
 

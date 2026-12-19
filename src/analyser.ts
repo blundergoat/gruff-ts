@@ -17,7 +17,7 @@ import { applyBuiltInTestPathSkip, partitionSensitiveExclusions } from "./sensit
 import { VERSION } from "./constants.ts";
 import { absolutize, discoverSources, displayPath, type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
-import { applyConfiguredSeverity, finding, parameterNames } from "./findings-helpers.ts";
+import { applyConfiguredSeverity, parameterNames } from "./findings-helpers.ts";
 import { commentRecords, type CommentRecord } from "./comment-scanner.ts";
 import { catalogueConfidence } from "./rules.ts";
 import { analyseArchitectureRules, analyseCircularImportRule, analyseLargeModuleConcentration, buildProjectIndex, CIRCULAR_IMPORT_RULE_ID, extractImportStatements, importEdgesForSource, isProductionSourcePath, isTestPath, LARGE_MODULE_CONCENTRATION_RULE_ID, type ProjectSource } from "./project-rules.ts";
@@ -1524,7 +1524,14 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   // Without a parse, skip docblock checks because they need reliable callable signatures.
   runRuleGroupPass(config, DOCBLOCK_RULE_IDS, () => {
     if (parsed) {
+      const severities = ["advisory", "warning", "error"];
+      const paramSeverity = ruleSeverity(config, "docs.missing-param-tag", "advisory");
+      const returnSeverity = ruleSeverity(config, "docs.missing-return-tag", "advisory");
       analyseDocRules(file, findings, parsed, {
+        paramTagEnabled: ruleEnabled(config, "docs.missing-param-tag"),
+        paramTagFiltered: config.paramTagFiltered === true,
+        returnTagEnabled: ruleEnabled(config, "docs.missing-return-tag"),
+        returnTagStricter: severities.indexOf(returnSeverity) > severities.indexOf(paramSeverity),
         isParamTagEveryCallable: optionBoolean(config, "docs.missing-param-tag", "everyCallable", true),
         isReturnTagEveryCallable: optionBoolean(config, "docs.missing-return-tag", "everyCallable", true),
       });

@@ -31,6 +31,7 @@ interface ParsedDocParamTag {
 // missing-param, missing-return) so the parser runs only once per source file.
 interface DocumentedCallableBlock {
   doc: string;
+  privateHelper: boolean;
   hasJsDoc: boolean;
   name: string;
   params: string[];
@@ -188,10 +189,13 @@ export function interfaceDeclarations(source: string, codeSource: string): Expor
 }
 
 /**
- * The tag rules' `rules.<id>.options.everyCallable` switches, read once per file from the user's config.
- * Both default to true; setting both false keeps the pack on documented exported function declarations.
+ * The everyCallable options select which declarations to inspect. Enablement and severity decide which request the user sees.
  */
 export interface DocTagRuleSwitches {
+  paramTagEnabled: boolean;
+  paramTagFiltered: boolean;
+  returnTagEnabled: boolean;
+  returnTagStricter: boolean;
   /** `docs.missing-param-tag`'s `everyCallable` option. */
   isParamTagEveryCallable: boolean;
   /** `docs.missing-return-tag`'s `everyCallable` option. */
@@ -201,7 +205,7 @@ export interface DocTagRuleSwitches {
 /**
  * Checks docblocks in stable order, reporting stale parameters, missing parameters, missing returns and bare tags in that order.
  * Skips `docs.missing-param-tag`, `docs.missing-return-tag`, and extra stale-parameter checks on test files (`isTestPath`),
- * while keeping fixture directories checked and enforcing `/** ... *\/` JSDoc blocks on `//` and `/* *\/` comments when `everyCallable` is enabled.
+ * while keeping fixture directories checked. Plain comments get one request when both tag checks need a JSDoc block.
  *
  * @param file - source file whose display path anchors findings and controls test-path skipping
  * @param findings - report accumulator that receives the docblock findings
@@ -222,12 +226,7 @@ export function analyseDocRules(file: SourceFile, findings: Finding[], parsed: P
       continue;
     }
     if (!isTestFile) {
-      if (everyCallable.isParamTagEveryCallable) {
-        pushMissingParamFindings(file, documentedExport, findings);
-      }
-      if (everyCallable.isReturnTagEveryCallable) {
-        pushMissingReturnFinding(file, documentedExport, findings);
-      }
+      pushEnabledTagFindings(file, documentedExport, findings, everyCallable);
     }
   }
   pushEveryCallableTagFindings(file, parsed, everyCallable, findings);
@@ -247,17 +246,13 @@ function pushEveryCallableTagFindings(file: SourceFile, parsed: ParsedScript, ev
   if ((!everyCallable.isParamTagEveryCallable && !everyCallable.isReturnTagEveryCallable) || isTestPath(file.displayPath)) {
     return;
   }
-  const callables = [...documentedExportConstants(parsed), ...documentedDefaultAndLaterExports(parsed), ...documentedMethods(parsed), ...documentedPrivateCallables(parsed)];
-  for (const block of documentedBlocks(callables)) {
+  const callables = [...documentedExportConstants(parsed), ...documentedDefaultAndLaterExports(parsed), ...documentedMethods(parsed)];
+  const helpers = documentedBlocks(documentedPrivateCallables(parsed), true);
+  for (const block of [...documentedBlocks(callables), ...helpers]) {
     if (block.hasJsDoc && everyCallable.isParamTagEveryCallable) {
       pushStaleParamFindings(file, block, findings, true);
     }
-    if (everyCallable.isParamTagEveryCallable) {
-      pushMissingParamFindings(file, block, findings);
-    }
-    if (everyCallable.isReturnTagEveryCallable) {
-      pushMissingReturnFinding(file, block, findings);
-    }
+    pushEnabledTagFindings(file, block, findings, everyCallable);
     if (block.hasJsDoc) {
       pushBareTagFindings(file, block, findings, everyCallable);
     }
@@ -268,13 +263,15 @@ function pushEveryCallableTagFindings(file: SourceFile, parsed: ParsedScript, ev
  * Keeps the parsed declaration details for each block, and extracts parameter tag names for the documentation checks.
  *
  * @param documentedCallables - Callable declarations and their documentation from the shared syntax tree.
+ * @param privateHelper - true for private or nested functions whose plain comment replaces one missing-comment finding
  * @returns One check record per input callable in the same order, or an empty array when there are none.
  */
-function documentedBlocks(documentedCallables: DocumentedExportFunction[]): DocumentedCallableBlock[] {
+function documentedBlocks(documentedCallables: DocumentedExportFunction[], privateHelper = false): DocumentedCallableBlock[] {
   return documentedCallables.map((documented) => {
     const parsedParamTags = documented.hasJsDoc ? docParsedParamTags(documented.docText) : [];
     return {
       doc: documented.docText,
+      privateHelper,
       hasJsDoc: documented.hasJsDoc,
       name: documented.name,
       params: documented.parameterNames,
@@ -457,15 +454,42 @@ function pushEveryStaleParamFinding(file: SourceFile, block: DocumentedCallableB
 }
 
 /**
- * Appends one stable `docs.missing-param-tag` finding for all parameters in `block` lacking a JSDoc `@param` tag, in signature order.
+ * Adding plain prose must replace a missing comment with at most one request for JSDoc.
+ * An attempted return tag outside JSDoc still needs its own correction.
+ *
+ * @param file - source file for the findings
+ * @param block - callable and its leading comment
+ * @param findings - collector for the enabled checks
+ * @param everyCallable - independent parameter and return switches
+ * @returns Nothing. Appends the missing tag requests.
+ */
+function pushEnabledTagFindings(file: SourceFile, block: DocumentedCallableBlock, findings: Finding[], everyCallable: DocTagRuleSwitches): void {
+  const params = everyCallable.isParamTagEveryCallable && block.params.length > 0;
+  const returns = everyCallable.isReturnTagEveryCallable && everyCallable.returnTagEnabled;
+  if (params && returns && !block.hasJsDoc && !/@returns?\b/.test(block.doc)) {
+    // A filter can hide a private helper's existing request. Disabling the parameter rule in the project leaves a separate return obligation.
+    if (block.privateHelper && everyCallable.paramTagFiltered && !everyCallable.returnTagStricter) return;
+    if (everyCallable.paramTagEnabled) {
+      const owner = everyCallable.returnTagStricter ? "docs.missing-return-tag" : "docs.missing-param-tag";
+      pushMissingParamFindings(file, block, findings, owner);
+      return;
+    }
+  }
+  if (params && everyCallable.paramTagEnabled) pushMissingParamFindings(file, block, findings);
+  if (returns) pushMissingReturnFinding(file, block, findings);
+}
+
+/**
+ * Lists missing parameters in signature order. A combined request uses the stricter rule so a configured error still fails the scan.
  * Enforces the contract that non-JSDoc (`//` or `/* *\/`) comments cannot satisfy parameter tags and receive an explicit JSDoc-block message.
  *
  * @param file - source file whose display path anchors the finding
  * @param block - callable signature and leading comment metadata
  * @param findings - report accumulator receiving the advisory finding
+ * @param combinedRule - rule that owns a request for both tags, omitted for a parameter-only request
  * @returns Nothing. Appends nothing when all declared parameters have JSDoc `@param` tags.
  */
-function pushMissingParamFindings(file: SourceFile, block: DocumentedCallableBlock, findings: Finding[]): void {
+function pushMissingParamFindings(file: SourceFile, block: DocumentedCallableBlock, findings: Finding[], combinedRule?: "docs.missing-param-tag" | "docs.missing-return-tag"): void {
   const missing = block.hasJsDoc ? block.params.filter((param) => !block.paramTags.includes(param)) : block.params;
   if (missing.length === 0) {
     return;
@@ -473,21 +497,24 @@ function pushMissingParamFindings(file: SourceFile, block: DocumentedCallableBlo
   const quoted = missing.map((param) => `\`${param}\``).join(", ");
   const message = block.hasJsDoc
     ? `Docblock for \`${block.name}\` is missing @param for ${quoted}.`
-    : `Comment for \`${block.name}\` must be a JSDoc block (\`/** ... */\`) with @param for ${quoted}.`;
-  findings.push(docFinding({ ruleId: "docs.missing-param-tag", message, file, line: block.line, symbol: block.name, parameter: missing.join(", ") }));
+    : `Comment for \`${block.name}\` must be a JSDoc block (\`/** ... */\`) with @param for ${quoted}${combinedRule ? " and @returns" : ""}.`;
+  findings.push(docFinding({ ruleId: combinedRule ?? "docs.missing-param-tag", message, file, line: block.line, symbol: block.name, parameter: missing.join(", ") }));
 }
 
 /**
- * Appends one stable `docs.missing-return-tag` finding whenever a checked callable lacks a JSDoc `@returns` tag, including `void` callables.
- * Enforces the contract that non-JSDoc (`//` or `/* *\/`) comments always report so slash or block comments cannot bypass return documentation.
+ * Checks the return contract, including for void callables. JSDoc requires a tag whose contents the bare-tag check verifies.
+ * Plain prose can directly state what comes back, such as “Returns the total in cents.”
  *
  * @param file - source file whose display path anchors the finding
  * @param block - callable signature and leading comment metadata
  * @param findings - report accumulator receiving the advisory finding
- * @returns Nothing. Appends a finding unless `block` carries a JSDoc block containing `@return` or `@returns`.
+ * @returns Nothing. Appends one finding when the comment lacks a return tag or a plain return description.
  */
 function pushMissingReturnFinding(file: SourceFile, block: DocumentedCallableBlock, findings: Finding[]): void {
-  if (block.hasJsDoc && /@returns?\b/.test(block.doc)) {
+  const described = block.hasJsDoc
+    ? /@returns?\b/.test(block.doc)
+    : /(?:^\s*(?:\/\/|\/\*|\*)|[.!?][ \t]+)\s*(?:never returns\b|returns[ \t]+(?!(?:early|immediately|when|if)\b)[\p{L}\p{N}_`"'])/imu.test(block.doc);
+  if (described) {
     return;
   }
   const message = block.hasJsDoc

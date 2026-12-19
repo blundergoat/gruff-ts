@@ -416,18 +416,117 @@ test("fixture-purpose-missing treats JSDoc and // run purpose comments identical
   assert.deepEqual(ruleFindings(lineRunVariant, "docs.fixture-purpose-missing", "recovery.test.ts"), []);
 });
 
-test("docblock tag rules require /** ... */ JSDoc instead of // comments when everyCallable is on", () => {
-  // Closing the // loophole: non-JSDoc comments on non-test source draw tag findings asking for /** ... */.
+test("a plain comment replaces one missing function comment with one request for both tags", () => {
   const untaggedBody = `export function formatLabel(value: string): string {
   return value.trim();
 }`;
   const variants = commentStyleVariants(["Formats a label for the report header."], untaggedBody);
   assert.equal(ruleFindings(variants.jsdoc, "docs.missing-param-tag").length, 1);
   assert.equal(ruleFindings(variants.jsdoc, "docs.missing-return-tag").length, 1);
-  assert.equal(ruleFindings(variants.lineRun, "docs.missing-param-tag").length, 1);
-  assert.equal(ruleFindings(variants.lineRun, "docs.missing-return-tag").length, 1);
-  assert.match(ruleFindings(variants.lineRun, "docs.missing-param-tag")[0]?.message ?? "", /must be a JSDoc block/);
-  assert.match(ruleFindings(variants.lineRun, "docs.missing-return-tag")[0]?.message ?? "", /must be a JSDoc block/);
+  const tags = analyseFixture(variants.lineRun).findings.filter((entry) => entry.symbol === "formatLabel" && entry.ruleId.startsWith("docs."));
+  assert.deepEqual(tags.map((entry) => entry.ruleId), ["docs.missing-param-tag"]);
+  assert.match(tags[0]?.message ?? "", /JSDoc block.*@param for `value`.*@returns/);
+  const returnOnly = analyseFixture(variants.lineRun, { config: { rules: { "docs.missing-param-tag": { options: { everyCallable: false } } } } });
+  assert.deepEqual(returnOnly.findings.filter((row) => row.symbol === "formatLabel").map((row) => row.ruleId), ["docs.missing-return-tag"]);
+});
+
+test("a single JSDoc request respects disabled rules and the stronger configured severity", () => {
+  const source = "// Formats a label.\nexport function formatLabel(value: string) { return value.trim(); }";
+  const param = "docs.missing-param-tag";
+  const result = "docs.missing-return-tag";
+  /** Compare the two tag checks on the same public function.
+   * @param rules - Project overrides for this scan.
+   * @returns Tag requests visible under those overrides.
+   */
+  const scan = (rules: Record<string, unknown>) => analyseFixture(source, { config: { rules } }).findings
+    .filter((row) => row.ruleId === param || row.ruleId === result);
+  assert.deepEqual(scan({ [param]: { enabled: false } }).map((row) => row.ruleId), [result]);
+  const paramOnly = scan({ [result]: { enabled: false } });
+  assert.deepEqual(paramOnly.map((row) => row.ruleId), [param]);
+  assert.doesNotMatch(paramOnly[0]?.message ?? "", /@returns/);
+  const strict = scan({ [result]: { severity: "error" } });
+  assert.deepEqual(strict.map((row) => [row.ruleId, row.severity]), [[result, "error"]]);
+  assert.match(strict[0]?.message ?? "", /@param.*@returns/);
+});
+
+test("return-only scans check exports and preserve the single replacement for internal helpers", () => {
+  // The combined request for a private helper belongs to the parameter rule unless the project disables it.
+  const source = `// Formats a label.
+export function formatLabel(value: string) { return clean(value); }
+// Removes padding.
+function clean(value: string) { return value.trim(); }`;
+  const result = "docs.missing-return-tag";
+  const execution = { includeRules: [result], excludeRules: [], includePillars: [], excludePillars: [] };
+  const report = analyseProject({ "label.ts": source }, { execution });
+  assert.deepEqual(report.findings.map((row) => [row.ruleId, row.symbol]), [[result, "formatLabel"]]);
+  const disabled = analyseFixture(source, { config: { rules: { "docs.missing-param-tag": { enabled: false } } } });
+  assert.deepEqual(disabled.findings.filter((row) => row.ruleId === result).map((row) => row.symbol), ["formatLabel", "clean"]);
+});
+
+test("a plain return description covers a result while a bare return word still needs an explanation", () => {
+  const source = `// Returns the total in cents.
+export function total(): number { return 20; }
+
+// Returns.
+export function price(): number { return 10; }
+
+// Returns no value.
+export function reset(): void {}
+
+// Computes total. Returns the total in cents.
+export function amount(): number { return 10; }
+
+// Returns "ok".
+export function status(): string { return "ok"; }
+
+// Returns early when the cache is warm.
+export function load(): number { return 20; }
+
+// Never returns.
+export function stop(): never { throw Error(); }`;
+  assert.deepEqual(ruleFindings(source, "docs.missing-return-tag").map((row) => row.symbol), ["price", "load"]);
+});
+
+test("type-only methods stay quiet while internal implementations and abstract methods still need comments", () => {
+  // Keep interface documentation independent of the method signatures in both kinds of type declarations.
+  const source = `interface Order { total(): number; }
+const order = {} as { amount(): number };
+class Invoice { total(): number { return 3; } }
+function amount(): number { return 4; }
+abstract class Payment { abstract cost(): number; }`;
+  const findings = analyseFixture(source).findings;
+  const internal = findings.filter((row) => row.ruleId === "docs.missing-internal-function-doc");
+  assert.deepEqual(internal.map((row) => [row.symbol, row.line]), [["total", 3], ["amount", 4], ["cost", 5]]);
+  assert.equal(findings.some((row) => row.ruleId === "docs.missing-interface-doc" && row.symbol === "Order"), true);
+});
+
+test("throw documentation follows errors through catches, cleanup and nested callables", () => {
+  // Each helper has the same explicit throw. Only the route out of the helper differs.
+  const source = `/** Uses the fallback. */
+function recovered() { try { throw Error(); } catch { return 0; } }
+/** Cleans up. */
+function cleanup() { try { throw Error(); } finally { close(); } }
+/** Reports the original failure. */
+function retry() { try { throw Error(); } catch (error) { throw error; } }
+/** Reports cleanup failure. */
+function finish() { try { throw Error(); } catch {} finally { throw Error(); } }
+/** Recovers after cleanup. */
+function outer() { try { try { throw Error(); } finally { close(); } } catch { return 0; } }
+/** Returns a helper that can fail. */
+function factory() {
+  /** Reads a value. */
+  function read() { throw Error(); }
+  return read;
+}`;
+  const warnings = ruleFindings(source, "docs.missing-error-behavior-doc");
+  assert.deepEqual(warnings.map((row) => row.symbol).sort(), ["cleanup", "finish", "read", "retry"]);
+});
+
+test("missing function comments ask about escaping errors only", () => {
+  const source = `export function local() { try { throw Error(); } catch { return 0; } }
+export function escape() { try { throw Error(); } catch (error) { throw error; } }`;
+  const warnings = ruleFindings(source, "docs.missing-exported-function-doc");
+  assert.deepEqual(warnings.map((row) => [row.symbol, row.message.includes("say when it throws")]), [["local", false], ["escape", true]]);
 });
 
 test("loop-in-test lets labeled data-driven loops opt out", () => {
@@ -857,14 +956,15 @@ export const sample = formatTwo("ok");
     analyseFixture(source, { fileName: "src/format.test.ts" }).findings.filter((entry) => tagRules.has(entry.ruleId)),
     [],
   );
-  assert.equal(
-    analyseFixture(source, { fileName: "fixtures/sample-format.ts" }).findings.filter((entry) => tagRules.has(entry.ruleId)).length,
-    4,
-  );
-  assert.equal(
-    analyseFixture(source, { fileName: "testdata/sample-format.ts" }).findings.filter((entry) => tagRules.has(entry.ruleId)).length,
-    4,
-  );
+  for (const fileName of ["fixtures/sample-format.ts", "testdata/sample-format.ts"]) {
+    const tags = analyseFixture(source, { fileName }).findings.filter((entry) => tagRules.has(entry.ruleId));
+    assert.deepEqual(tags.map((entry) => [entry.symbol, entry.ruleId]), [
+      ["formatOne", "docs.missing-param-tag"],
+      ["formatOne", "docs.missing-return-tag"],
+      ["formatTwo", "docs.missing-param-tag"],
+    ], fileName);
+    assert.match(tags[2]?.message ?? "", /@returns/, fileName);
+  }
 });
 
 test("docs.missing-error-behavior-doc keeps requiring explicit @throws on throwing source callables", () => {
