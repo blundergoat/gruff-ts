@@ -294,6 +294,48 @@ test("nested stdin patches resolve --relative, --no-relative, blob matches, and 
   }
 });
 
+test("nested stdin patches match a CRLF checkout only where Git normalizes the text", { skip: !gitAvailable() }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-nested-crlf-"));
+  try {
+    const pkg = join(root, "pkg");
+    mkdirSync(pkg);
+    execFileSync("git", ["init", "--quiet"], { cwd: root });
+    writeFileSync(join(root, ".gitattributes"), "*.ts -text\n");
+    writeFileSync(join(pkg, ".gitattributes"), "*.ts text eol=crlf\n");
+    const before = "export const value = 1;\r\n";
+    const after = "export const value = 2;\r\n";
+    writeFileSync(join(root, "sample.ts"), before);
+    writeFileSync(join(pkg, "sample.ts"), before);
+    execFileSync("git", ["add", "."], { cwd: root });
+    writeFileSync(join(pkg, "sample.ts"), after);
+    const diffPatch = execFileSync("git", [...PATCH_COMMAND, "--relative", "--", "sample.ts"], { cwd: pkg, encoding: "utf8" });
+    for (const other of [before, after]) {
+      // Even identical checkout bytes at the repository root stay CRLF because that path has -text.
+      writeFileSync(join(root, "sample.ts"), other);
+      const scope = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch }, pkg);
+      assert.ok(scope);
+      assert.deepEqual([...scope.changedFiles], ["sample.ts"]);
+    }
+    // The repository copy now matches exactly. A possible conversion in pkg cannot take the edit away from it.
+    writeFileSync(join(root, "sample.ts"), after.replaceAll("\r\n", "\n"));
+    const exact = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch }, pkg);
+    assert.ok(exact);
+    assert.deepEqual([...exact.changedFiles], []);
+
+    // The root file entered the index with CRLF. Automatic conversion respects that history, while forced text overrides it.
+    writeFileSync(join(root, "sample.ts"), after);
+    execFileSync("git", ["config", "core.autocrlf", "true"], { cwd: root });
+    for (const attr of ["text=auto", "!text", "text"]) {
+      writeFileSync(join(root, ".gitattributes"), "*.ts " + attr + "\n");
+      const scope = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch }, pkg);
+      assert.ok(scope);
+      assert.deepEqual([...scope.changedFiles], attr === "text" ? [] : ["sample.ts"], attr);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("nested SHA-256 patches can match the index after a second edit to a quoted filename", { skip: !gitAvailable() }, (t) => {
   const root = mkdtempSync(join(tmpdir(), "gruff-index-path-"));
   try {

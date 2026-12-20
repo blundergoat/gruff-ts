@@ -3,7 +3,8 @@
 // Use `analyse --diff staged` to review the next commit, or `--changed-ranges` for specific lines.
 // The analyser can read unchanged files for project context without counting them as changed.
 import { execFileSync } from "node:child_process";
-import { lstatSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { cwd } from "node:process";
@@ -1043,7 +1044,8 @@ function readGitHeaderToken(text: string, startCursor: number): { token: string;
 }
 
 /**
- * Counts how many destination files match their recorded Git new-side blob ID under projectRoot versus repoRoot.
+ * Count matching destination blobs under projectRoot and repoRoot to identify the base of a relative patch.
+ * Only retry with LF if neither disk nor index matches, because a possible conversion must not override an exact match.
  *
  * @param blobByDest - Map of patch destination paths to expected lowercase new-side blob hex prefixes.
  * @param projectRoot - Nested launch directory.
@@ -1071,18 +1073,60 @@ function countStdinBlobMatches(
   let below = 0;
   let atRoot = 0;
   for (const [index, [, expected]] of entries.entries()) {
-    const belowDisk = diskBlobs.get(belowDiskPaths[index] ?? "");
+    const belowPath = belowDiskPaths[index] ?? "";
+    const rootPath = rootDiskPaths[index] ?? "";
+    const belowDisk = diskBlobs.get(belowPath);
     const belowIdx = indexBlobs.get(belowIndexSpecs[index] ?? "");
-    if (belowDisk?.startsWith(expected) || belowIdx?.startsWith(expected)) {
-      below += 1;
-    }
-    const rootDisk = diskBlobs.get(rootDiskPaths[index] ?? "");
+    const rootDisk = diskBlobs.get(rootPath);
     const rootIdx = indexBlobs.get(rootIndexSpecs[index] ?? "");
-    if (rootDisk?.startsWith(expected) || rootIdx?.startsWith(expected)) {
-      atRoot += 1;
+    const matchesBelow = belowDisk?.startsWith(expected) || belowIdx?.startsWith(expected);
+    const matchesRoot = rootDisk?.startsWith(expected) || rootIdx?.startsWith(expected);
+    if (matchesBelow || matchesRoot) {
+      if (matchesBelow) below += 1;
+      if (matchesRoot) atRoot += 1;
+      continue;
     }
+    if (belowDisk && matchesTextBlob(repoRoot, belowPath, belowDisk, expected)) below += 1;
+    if (rootDisk && matchesTextBlob(repoRoot, rootPath, rootDisk, expected)) atRoot += 1;
   }
   return { below, atRoot };
+}
+
+/**
+ * Git can store LF while checking out CRLF. Compare only line endings, without invoking a repository's clean filter.
+ * Side effect: reads the candidate file and runs read-only Git commands for its line-ending policy.
+ *
+ * @param repoRoot - Git worktree root.
+ * @param path - Regular file whose disk and index entries did not match.
+ * @param diskId - Full disk ID identifying Git's object format.
+ * @param expected - New blob ID or prefix from the patch.
+ * @returns Whether Git's text conversion accounts for the mismatch.
+ */
+function matchesTextBlob(repoRoot: string, path: string, diskId: string, expected: string): boolean {
+  const options = { cwd: repoRoot, encoding: "utf8", stdio: "pipe" } as const;
+  try {
+    const eol = execFileSync("git", ["--literal-pathspecs", "ls-files", "--eol", "-z", "--", relative(repoRoot, path)], options);
+    const info = eol.split("\t", 1)[0] ?? "";
+    if (!/w\/(crlf|mixed)/u.test(info) || info.includes("attr/-text")) return false;
+    // Unlike forced text, text=auto and core.autocrlf leave existing CRLF in the index alone.
+    const hasText = info.includes("attr/text");
+    const automatic = !hasText || info.includes("attr/text=auto");
+    if (automatic && /^i\/(crlf|mixed)/u.test(info)) return false;
+    if (!hasText) {
+      const mode = execFileSync("git", ["config", "--get", "core.autocrlf"], options).trim();
+      if (!/^(true|input|yes|on|1)$/iu.test(mode)) return false;
+    }
+    if (!isRegularFileOnDisk(path)) return false;
+    const bytes = readFileSync(path);
+    if (bytes.includes(0)) return false;
+    // Latin-1 maps each byte to one character so conversion preserves non-UTF-8 bytes and the Git byte count.
+    const text = bytes.toString("latin1").replaceAll("\r\n", "\n");
+    return createHash(diskId.length === 64 ? "sha256" : "sha1")
+      .update(`blob ${text.length}\0`).update(text, "latin1").digest("hex").startsWith(expected);
+  } catch {
+    // A vanished file or unavailable Git metadata gives no additional evidence for either root.
+    return false;
+  }
 }
 
 /**
