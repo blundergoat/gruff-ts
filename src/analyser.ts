@@ -65,19 +65,21 @@ export interface HookAnalysisReports {
  */
 export function analyse(requestedOptions: AnalysisOptions): AnalysisReport {
   const options = targetsFromLaunchDirectory(requestedOptions);
-  const preparation = prepareAnalysis(options);
+  const projectRoot = projectRootFromTargets(options.paths);
+  const config = loadConfig(projectRoot, options);
   let changedScope: ChangedRegionScope | undefined;
   try {
-    changedScope = changedRegionScope(options, preparation.projectRoot, preparation.config.ignoredPaths);
+    changedScope = changedRegionScope(options, projectRoot, config.ignoredPaths);
   } catch (error) {
     // A typo in `--changed-ranges` or a missing Git ref can be reported as an invalid scan before writing a baseline.
     if (!(error instanceof ChangedRegionError)) {
       throw error;
     }
-    return failedRunReport(preparation.projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, error.message);
+    return failedRunReport(projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, error.message);
   }
+  // A baseline covers every requested file, so discovery must validate their paths even when the report only shows the diff.
+  const preparation = prepareAnalysis(options, projectRoot, config, options.generateBaseline ? undefined : changedScope);
   const scoped = narrowPreparationForDiff(preparation, changedScope);
-  // Baseline generation must save reviews for all requested files even when the user displays only the diff.
   const run = options.generateBaseline
     ? completeAnalysis(preparation, options, "diagnose", changedScope, true)
     : completeAnalysis(scoped.preparation, options, "diagnose", changedScope, true, scoped.narrowed);
@@ -143,8 +145,10 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   currentOptions = targetsFromLaunchDirectory(currentOptions);
   scopedOptions = targetsFromLaunchDirectory(scopedOptions);
   // Resolve paths and ignore rules once so both reports start with the same set of eligible files.
-  const preparation = prepareAnalysis(currentOptions);
-  const changedScope = hasChangedRegion ? changedRegionScope(scopedOptions, preparation.projectRoot, preparation.config.ignoredPaths) : undefined;
+  const projectRoot = projectRootFromTargets(currentOptions.paths);
+  const config = loadConfig(projectRoot, currentOptions);
+  const changedScope = hasChangedRegion ? changedRegionScope(scopedOptions, projectRoot, config.ignoredPaths) : undefined;
+  const preparation = prepareAnalysis(currentOptions, projectRoot, config, changedScope);
   const diffScoped = narrowPreparationForDiff(preparation, changedScope);
   // A named analysis baseline needs occurrence counts outside the edit unless the diff matched no files.
   const useDiffScopedScan = diffScoped.narrowed && (!currentOptions.baseline || !diffScoped.preparation.discovery.files.length);
@@ -178,7 +182,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   if (hasPriorBase && currentReport.findings.some((finding) => finding.ruleId === LARGE_MODULE_CONCENTRATION_RULE_ID)) {
     // Reconstructing a module's prior share requires the line counts of its peers, including files with no findings.
     const projectDiscovery = diffScoped.narrowed && currentOptions.paths.length
-      ? discoverSources(preparation.projectRoot, { ...currentOptions, paths: [] }, preparation.config)
+      ? discoverSources(projectRoot, { ...currentOptions, paths: [] }, config, changedScope?.changedFiles)
       : preparation.discovery;
     views.concentrationPaths = [...projectDiscovery.files.filter(isProductionScript).map((file) => file.displayPath), ...removedPaths];
   }
@@ -203,8 +207,8 @@ function removedProductionPaths(preparation: AnalysisPreparation, options: Analy
 }
 
 /**
- * Intersects discovered source files with an active diff scope before parsing so zero-match diffs skip unrelated broken files
- * and `analysedFiles` counts only diff-selected files intersected with operands.
+ * Keep only requested files that survive the diff. With no matches, the scan skips parsing and reports zero analysed files.
+ * Explicit line ranges apply within each requested file, so they leave the file list intact.
  *
  * @param preparation - Prepared project root, config, diagnostics, and full discovery result.
  * @param changedScope - Resolved changed-region scope, or undefined when running an unscoped scan.
@@ -366,16 +370,18 @@ function isSameOrDescendant(candidate: string, ancestor: string): boolean {
 }
 
 /**
- * Resolve project inputs and configuration needed before scanning files.
+ * Discover project inputs after resolving the diff, retaining portable peers for project rules.
  *
  * @param options - scan options specifying target paths, config overrides, and discovery settings
- * @returns The project root, loaded config, discovered inputs, and an empty diagnostic array selected by options for a scan.
+ * @param projectRoot - directory used to interpret both operands and changed paths
+ * @param config - effective project configuration
+ * @param scope - diff destinations or explicit line ranges. Omit it to validate every requested path, including during baseline generation.
+ * @returns The root, configuration and discovered inputs with an empty list for diagnostics from the scan.
  */
-function prepareAnalysis(options: AnalysisOptions): AnalysisPreparation {
-  const projectRoot = projectRootFromTargets(options.paths);
-  const config = loadConfig(projectRoot, options);
+function prepareAnalysis(options: AnalysisOptions, projectRoot: string, config: Config, scope?: ChangedRegionScope): AnalysisPreparation {
   const diagnostics: RunDiagnostic[] = [];
-  const discovery = discoverSources(projectRoot, options, config);
+  const pathsRequiringValidation = scope && scope.explicitRanges === undefined ? scope.changedFiles : undefined;
+  const discovery = discoverSources(projectRoot, options, config, pathsRequiringValidation);
   return { projectRoot, config, diagnostics, discovery };
 }
 
@@ -1049,7 +1055,7 @@ function rootLargeModuleConcentrationFindings(preparation: AnalysisPreparation, 
   const { projectRoot, config, discovery, concentrationTargets = discovery.files } = preparation;
   const eligiblePaths = new Set(concentrationTargets.map((file) => file.displayPath));
   const primaryPaths = new Set(discovery.files.map((file) => file.displayPath));
-  const rootDiscovery = discoverSources(projectRoot, { ...options, paths: [] }, config);
+  const rootDiscovery = discoverSources(projectRoot, { ...options, paths: [] }, config, primaryPaths);
   const peers = rootDiscovery.files
     .filter((file) => isProductionScript(file) && !primaryPaths.has(file.displayPath))
     .flatMap((file) => readSupplementalProjectSource(file, config, true) ?? []);
@@ -1093,7 +1099,7 @@ function shouldBuildRootCircularContext(projectRoot: string, options: AnalysisOp
  */
 function rootCircularImportFindings(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[], config: Config): Finding[] {
   const requestedFiles = new Set(scopedFiles.map((file) => file.displayPath));
-  const rootDiscovery = discoverSources(projectRoot, { ...options, paths: [] }, config);
+  const rootDiscovery = discoverSources(projectRoot, { ...options, paths: [] }, config, requestedFiles);
   const rootProjectSources = reachableGraphProjectSources(rootDiscovery.files, requestedFiles, config);
   const findings: Finding[] = [];
   analyseCircularImportRule(buildProjectIndex(rootProjectSources), findings);

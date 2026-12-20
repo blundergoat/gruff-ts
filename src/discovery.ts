@@ -49,15 +49,18 @@ interface GitIgnoreRule {
 }
 
 /**
- * Reads the filesystem, resolving options' paths against projectRoot and using config and options to decide what to skip.
- * With no paths, scans projectRoot. Deduplicates files by absolute path and sorts files and skips to preserve stable report order.
+ * Discover sources under the requested paths or the whole project when no paths are supplied.
+ * Keep unchanged files with portable names so project rules can read them for context.
+ * Deduplicate files by absolute path and sort files and skips for stable report order.
  *
  * @param projectRoot - base directory used to resolve requested paths and format report paths
  * @param options - scan options supplying target paths and ignore bypass settings
  * @param config - user configuration supplying explicit ignore patterns
+ * @param selected - paths that must be unambiguous. Omit to validate every source. An empty set lets an empty diff skip all ambiguous names.
  * @returns discovered files, missing paths, skipped paths and reasons, and notes for inputs that add no files or missing paths
+ * @throws {ConfigLoadError} when an ambiguous name or its normalized spelling matches a required path
  */
-export function discoverSources(projectRoot: string, options: AnalysisOptions, config: Config): SourceDiscoveryResult {
+export function discoverSources(projectRoot: string, options: AnalysisOptions, config: Config, selected?: ReadonlySet<string>): SourceDiscoveryResult {
   const discovery: SourceDiscovery = { files: [], missingPaths: [], skipped: new Map<string, SkippedPath>() };
   const inputs = options.paths.length > 0 ? options.paths : ["."];
   const notes: ScanSurfaceNote[] = [];
@@ -73,6 +76,13 @@ export function discoverSources(projectRoot: string, options: AnalysisOptions, c
     }
   }
 
+  discovery.files = discovery.files.filter((file) => {
+    const path = relative(projectRoot, file.absolutePath);
+    if ((sep !== "/" || !path.includes("\\")) && !/^[A-Za-z]:/u.test(path)) return true;
+    // On POSIX a literal backslash can make two different files share one display path. Check both spellings before skipping a file.
+    if (selected && !selected.has(path) && !selected.has(file.displayPath)) return false;
+    throw new ConfigLoadError("A source path has a drive prefix or literal backslash.", "Rename it or exclude it from the scan.");
+  });
   discovery.files.sort((left, right) => left.displayPath.localeCompare(right.displayPath));
   const skipped = [...discovery.skipped.values()].sort((left, right) => left.path.localeCompare(right.path));
   return { files: uniqueFiles(discovery.files), missingPaths: discovery.missingPaths, ignoredPaths: skipped.map((entry) => entry.path), skipped, notes };
@@ -206,15 +216,9 @@ export const EXACT_SECRET_TEXT_FILES: readonly string[] = [".npmrc", ".pypirc", 
  * @param absolutePath - candidate file path checked against the script and text allowlists
  * @param files - accumulator receiving a source record for supported files; unsupported paths leave it unchanged
  * @returns Nothing. Adds the source record for a supported path to files.
- * @throws {ConfigLoadError} when a source name has no unambiguous portable form.
  */
 function pushSourceFile(projectRoot: string, absolutePath: string, files: SourceFile[]): void {
   if (isScannableSourceFile(absolutePath)) {
-    const path = relative(projectRoot, absolutePath);
-    // POSIX permits literal backslashes. Translating one to a slash can merge two different source files.
-    if ((sep === "/" && path.includes("\\")) || /^[A-Za-z]:/u.test(path)) {
-      throw new ConfigLoadError("A source path has a drive prefix or literal backslash.", "Rename it or exclude it from the scan.");
-    }
     files.push({ absolutePath, displayPath: displayPath(projectRoot, absolutePath), isScript: isScriptFile(absolutePath) });
   }
 }

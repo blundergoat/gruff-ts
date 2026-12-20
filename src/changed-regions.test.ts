@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { analyse, analyseHookReports } from "./analyser.ts";
 import { ChangedRegionError, changedRegionScope } from "./changed-regions.ts";
 import { gitAvailable, REPO_ROOT } from "./test-fixtures.ts";
 import type { AnalysisOptions } from "./types.ts";
@@ -207,6 +208,28 @@ test("changedRegionScope accepts an empty stdin patch as no change", () => {
   const scope = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch: "" });
 
   assert.equal(scope?.changedFiles.size, 0);
+});
+
+// A directory can contain nonportable names unrelated to the selected change.
+test("diff discovery validates only selected paths and keeps full scans strict", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-portable-diff-"));
+  try {
+    writeFileSync(join(root, "app.ts"), "export const a = 1;\n");
+    writeFileSync(join(root, "a:b.ts"), "export const b = 1;\n");
+    writeFileSync(join(root, "a\\b.ts"), "export const c = 1;\n");
+    const options = { ...BASE_OPTIONS, paths: [root] };
+    const patch = "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-old\n+new\n";
+    for (const diffPatch of ["", patch]) {
+      const scoped = { ...options, diff: "-", diffPatch };
+      const expected = diffPatch ? 1 : 0;
+      assert.equal(analyse(scoped).paths.analysedFiles, expected);
+      assert.equal(analyseHookReports(options, scoped, true).scopedReport.paths.analysedFiles, expected);
+    }
+    assert.throws(() => analyse(options), /drive prefix or literal backslash/u);
+    assert.throws(() => analyse({ ...options, diff: "-", diffPatch: patch.replaceAll("app.ts", "a/b.ts") }), /literal backslash/u);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("changedRegionScope accepts a rename-only stdin patch and selects its destination whole-file", () => {
