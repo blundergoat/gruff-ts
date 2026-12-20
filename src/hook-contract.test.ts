@@ -1180,7 +1180,7 @@ test("editing a constant in an already dominant module does not introduce concen
   });
 });
 
-test("a shrinking or deleted peer can make an untouched module newly dominant", { skip: !gitAvailable() }, () => {
+test("a peer can make an untouched module newly dominant only when the diff selects files", { skip: !gitAvailable() }, () => {
   const large = Array.from({ length: 90 }, (_, index) => `export const value${index} = 1;\n`).join("");
   const small = "/** Peer. */\nexport const small = 1;\n";
   withProject({ "large.ts": large, "peer.ts": large, "a.ts": small, "b.ts": small, "c.ts": small }, (dir) => {
@@ -1192,16 +1192,28 @@ test("a shrinking or deleted peer can make an untouched module newly dominant", 
     const shrink = runHook(dir, args);
     assert.equal(shrink.run?.analysedFiles, 1);
     assert.equal(requiredFinding(shrink, "design.large-module-concentration").file, "large.ts");
-    const input = execFileSync("git", ["diff", "--src-prefix=a/", "--dst-prefix=b/"], { cwd: dir });
-    const result = spawnSync("bash", [BIN, "hook", "--no-config", "--diff", "-", "--baseline", "gruff-baseline.json", "--fail-on-new"], { cwd: dir, input, encoding: "utf8" });
+    // Spawns Git and the hook in the fixture directory. Returns the hook exit code and output for the current patch.
+    const runWithBaseline = () => {
+      const input = execFileSync("git", ["diff", "--src-prefix=a/", "--dst-prefix=b/"], { cwd: dir });
+      return spawnSync("bash", [BIN, "hook", ".", "--no-config", "--diff", "-", "--baseline", "gruff-baseline.json", "--fail-on-new", "--fail-on-diagnostics"], { cwd: dir, input, encoding: "utf8" });
+    };
+    const result = runWithBaseline();
     assert.equal(result.status, 1, result.stderr);
     const baseline = JSON.parse(result.stdout) as HookPayload;
     assert.equal(requiredFinding(baseline, "design.large-module-concentration").file, "large.ts");
     assert.equal(baseline.run?.analysedFiles, 1);
     rmSync(join(dir, "peer.ts"));
-    const deletion = runHook(dir, args);
-    assert.equal(deletion.run?.analysedFiles, 0);
-    assert.equal(requiredFinding(deletion, "design.large-module-concentration").file, "large.ts");
+    const deleted = runWithBaseline();
+    assert.equal(deleted.status, 0, deleted.stderr);
+    for (const deletion of [runHook(dir, args), JSON.parse(deleted.stdout) as HookPayload]) {
+      assert.equal(deletion.run?.analysedFiles, 0);
+      assert.deepEqual(deletion.findings, []);
+      assert.deepEqual(deletion.diagnostics, []);
+    }
+    writeProjectFile(dir, "a.ts", small.replace("= 1", "= 2"));
+    const mixed = runHook(dir, args);
+    assert.equal(mixed.run?.analysedFiles, 1);
+    assert.equal(requiredFinding(mixed, "design.large-module-concentration").file, "large.ts");
   });
 });
 

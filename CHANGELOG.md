@@ -4,7 +4,7 @@
 
 ### Added
 
-- `hook --report-size-crossings` reports oversized functions that reach the upper size band.
+- `hook --report-size-crossings` reports oversized functions that reach the upper size band. Use a single diff selector. Revision ranges and repeated `--diff` options exit with code `2`.
 - `analyse` and `report` accept `--profile security` to run and score only security and sensitive-data rules. `--profile default` preserves the configured selection. Use a path such as `./default.json` or `./security.yaml` to load a profile file.
 - JSON analysis reports list the files counted in `paths.analysedFiles` under `paths.extensions.ts.paths.scanned`.
 
@@ -15,7 +15,7 @@
 
 ### Fixed
 
-- Hooks compare module concentration across the project, including unchanged modules whose share grows when another file shrinks or disappears.
+- When a diff selects files, hooks can flag an unchanged module whose share grows as another file shrinks or disappears. A deletion-only diff that selects no files returns no findings.
 - Selective scans leave reviews for skipped rules unresolved. Generating a baseline with a diff saves the full review and reports only the files selected by the diff.
 - Plain comments can describe the return value directly. When plain prose needs both parameter and return tags, Gruff now requests both together.
 - Internal function documentation checks skip method signatures in types. The `@throws` check and missing-comment advice ignore locally caught errors.

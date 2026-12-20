@@ -150,7 +150,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   const useDiffScopedScan = diffScoped.narrowed && (!currentOptions.baseline || !diffScoped.preparation.discovery.files.length);
   const scanPreparation = useDiffScopedScan ? diffScoped.preparation : preparation;
   // A peer can shrink or disappear, making an untouched module dominant. Only that rule needs the other candidates.
-  const removedPaths = hasPriorBase ? removedProductionPaths(preparation, currentOptions, changedScope) : [];
+  const removedPaths = hasPriorBase ? removedProductionPaths(diffScoped.preparation, currentOptions, changedScope) : [];
   if (hasPriorBase && diffScoped.narrowed && (removedPaths.length || scanPreparation.discovery.files.some(isProductionScript))) {
     scanPreparation.concentrationTargets = preparation.discovery.files;
   }
@@ -188,12 +188,14 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
 /**
  * Select former production files that belonged to the requested scan before deletion or rename.
  *
- * @param preparation - selected project and ignore policy
+ * @param preparation - diff-selected files and the project's ignore policy
  * @param options - operands and ignore overrides
  * @param scope - prior paths recorded while parsing a diff
  * @returns Eligible paths for the historical project total. Missing files never enter the live scan.
  */
 function removedProductionPaths(preparation: AnalysisPreparation, options: AnalysisOptions, scope?: ChangedRegionScope): string[] {
+  // A deleted peer can change module shares, but it cannot turn an empty selection into a project scan.
+  if (!preparation.discovery.files.length) return [];
   const { projectRoot, config } = preparation;
   return [...scope?.removedFiles ?? []].filter((path) => isScriptFile(path) && isProductionSourcePath(path)
     && (!options.paths.length || options.paths.some((operand) => isSameOrDescendant(resolve(projectRoot, path), resolve(projectRoot, operand))))
