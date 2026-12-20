@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Diff scans now check source files that Git marks as binary. If a file contains a NUL byte, `analyse` and `hook` report it and exit with code `2`.
 - When a diff selects files, hooks can flag an unchanged module whose share grows as another file shrinks or disappears. A deletion-only diff that selects no files returns no findings.
 - Selective scans leave reviews for skipped rules unresolved. Generating a baseline with a diff saves the full review and reports only the files selected by the diff.
 - Plain comments can describe the return value directly. When plain prose needs both parameter and return tags, Gruff now requests both together.

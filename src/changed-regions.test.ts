@@ -145,6 +145,22 @@ test("Git mode changes and empty additions select the surviving files in the pro
   assert.equal(scope.rangesByFile.size, 0);
 });
 
+test("binary edits select the whole surviving file without a text hunk or mode change", () => {
+  const deleted = "diff --git a/old.ts b/old.ts\ndeleted file mode 100644\nBinary files a/old.ts and /dev/null differ\n";
+  const edit = "diff --git a/sample file.ts b/sample file.ts\nindex efeee5d..8273ebc 100644\n";
+  for (const patch of [
+    edit + "Binary files a/sample file.ts and b/sample file.ts differ\n",
+    edit + "GIT binary patch\ndelta 6\nNcmb1;oFKu-000A>0NVfn\n\ndelta 4\nLcmb1?m>>ZF0q6kQ\n",
+    "diff --git sample file.ts sample file.ts\nindex efeee5d..8273ebc 100644\nBinary files sample file.ts and sample file.ts differ\n",
+  ]) {
+    const scope = changedRegionScope({ ...BASE_OPTIONS, diffPatch: deleted + patch });
+    assert.ok(scope);
+    assert.deepEqual([...scope.changedFiles], ["sample file.ts"]);
+    assert.deepEqual([...scope.wholeFiles], ["sample file.ts"]);
+    assert.deepEqual([...(scope.removedFiles ?? [])], ["old.ts"]);
+  }
+});
+
 test("metadata cannot complete a file with a missing new path or hunk", () => {
   const incomplete = "diff --git a/app.ts b/app.ts\n--- a/app.ts\nnew mode 100755\n";
   assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch: incomplete }), ChangedRegionError);

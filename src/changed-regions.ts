@@ -64,7 +64,8 @@ interface DeclarationRegion {
 // Mutable state for the current file while walking a unified diff line by line.
 interface DiffParseState {
   currentFile: string | undefined;
-  isNewFile: boolean;
+  wholeFile: boolean;
+  sectionDeleted: boolean;
   renameTarget: string | undefined;
   targetLine: number | undefined;
   prefix: string;
@@ -973,6 +974,19 @@ function applyEvidenceGitMetadataLine(evidence: StdinRootEvidence, state: Eviden
 }
 
 /**
+ * Match both copies of an unchanged pathname because Git leaves spaces unquoted.
+ * @param line - Full Git file header, with or without the usual a/ and b/ prefixes.
+ * @returns The decoded path, or undefined when the two names differ.
+ */
+function sameGitHeaderPath(line: string): string | undefined {
+  const target = /^diff --git ("?)a\/(.+)\1 (\1b\/\2\1)$/u.exec(line)?.[3];
+  if (target) return diffPath(target);
+  // With --no-prefix a leading a/ or b/ belongs to the actual filename.
+  const literal = /^diff --git (.+) \1$/u.exec(line)?.[1];
+  return literal ? decodeGitPath(literal) : undefined;
+}
+
+/**
  * Extracts normalized old and new paths from a `diff --git` header line.
  * Same-path matching runs first because Git leaves spaces unquoted in ordinary filenames, and an unquoted rename fallback splits on ` b/`
  * so path-safety checks still inspect destinations after spaces instead of truncating at the first whitespace boundary.
@@ -981,10 +995,9 @@ function applyEvidenceGitMetadataLine(evidence: StdinRootEvidence, state: Eviden
  * @returns Object containing optional normalized `oldPath` and `newPath`.
  */
 function parseGitHeaderPaths(line: string): { oldPath?: string; newPath?: string } {
-  const same = /^diff --git ("?)a\/(.+)\1 (\1b\/\2\1)$/u.exec(line);
-  if (same?.[3]) {
-    const normalized = diffPath(same[3]);
-    return { oldPath: normalized, newPath: normalized };
+  const same = sameGitHeaderPath(line);
+  if (same !== undefined) {
+    return { oldPath: same, newPath: same };
   }
   const rest = line.slice("diff --git ".length).trim();
   const first = readGitHeaderToken(rest, 0);
@@ -1214,7 +1227,7 @@ const INVALID_PATCH = "stdin did not contain a unified diff with complete file h
  */
 function parseUnifiedDiff(diffText: string, changedScope: ChangedScopeMode, stdin?: { prefix: string; prependPrefix: string }): ChangedRegionScope {
   const scope: ChangedRegionScope = { mode: changedScope, rangesByFile: new Map(), wholeFiles: new Set(), changedFiles: new Set() };
-  const state: DiffParseState = { currentFile: undefined, isNewFile: false, renameTarget: undefined, targetLine: undefined, prefix: stdin?.prefix ?? "",
+  const state: DiffParseState = { currentFile: undefined, wholeFile: false, sectionDeleted: false, renameTarget: undefined, targetLine: undefined, prefix: stdin?.prefix ?? "",
     prependPrefix: stdin?.prependPrefix ?? "",
     oldLinesRemaining: 0, newLinesRemaining: 0, gitHeader: undefined, filePair: false, oldPath: undefined, pending: false, needsContentDiff: false, change: false };
   // A final newline terminates the preceding record. Only another newline represents an empty context record.
@@ -1295,7 +1308,7 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
     // A new section cannot complete an unfinished one for a different file.
     if (state.pending) throw new ChangedRegionError(INVALID_PATCH);
     state.gitHeader = line;
-    state.filePair = state.isNewFile = state.needsContentDiff = false;
+    state.filePair = state.wholeFile = state.sectionDeleted = state.needsContentDiff = false;
     state.currentFile = undefined;
     state.pending = true;
   } else if (line.startsWith("--- ")) {
@@ -1305,7 +1318,7 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
     // Text headers end the metadata section. This file now needs a new path and a hunk, so it is no longer a pure rename.
     state.gitHeader = undefined;
     state.renameTarget = undefined;
-    state.isNewFile = line === "--- /dev/null";
+    state.wholeFile = line === "--- /dev/null";
     state.filePair = false;
     state.pending = true;
   } else if (state.gitHeader && line.startsWith("rename from ")) {
@@ -1390,19 +1403,18 @@ function readDiffChange(scope: ChangedRegionScope, state: DiffParseState, line: 
  */
 function applyGitMetadataChange(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
   if (state.gitHeader && line.startsWith("deleted file mode ")) {
+    state.sectionDeleted = true;
     const oldPath = parseGitHeaderPaths(state.gitHeader).oldPath;
     if (oldPath) recordRemovedFile(scope, state, oldPath);
   }
-  if (line === "GIT binary patch" || line.startsWith("Binary files ")) {
-    state.needsContentDiff = false;
-  }
-  // Git omits the target header for mode-only changes and empty additions. A rename or copy supplies its own destination below.
-  if (state.gitHeader && (line.startsWith("new mode ") || line.startsWith("new file mode "))) {
-    const target = /^diff --git ("?)a\/(.+)\1 (\1b\/\2\1)$/u.exec(state.gitHeader)?.[3];
-    // Matching both spellings keeps spaces in the path, even when a directory name contains " b/".
+  const binary = line === "GIT binary patch" || line.startsWith("Binary files ");
+  if (binary) state.needsContentDiff = false;
+  // Binary edits have no text hunks. The surviving file still needs parsing so a NUL byte can invalidate the scan.
+  if (state.gitHeader && !state.sectionDeleted && (binary || line.startsWith("new mode ") || line.startsWith("new file mode "))) {
+    const target = sameGitHeaderPath(state.gitHeader);
     if (target) {
-      state.isNewFile = line.startsWith("new file mode ");
-      selectDiffFile(scope, state, diffPath(target));
+      state.wholeFile = binary || line.startsWith("new file mode ");
+      selectDiffFile(scope, state, target);
     }
   }
   // A rename or copy can select a destination even when none of its lines changed.
@@ -1441,8 +1453,7 @@ function selectDiffFile(scope: ChangedRegionScope, state: DiffParseState, path: 
   // Keep only surviving files inside the selected project when Git reports repository-relative paths.
   if (state.currentFile) {
     scope.changedFiles.add(state.currentFile);
-    // All findings in a newly added file belong to this change.
-    if (state.isNewFile) scope.wholeFiles.add(state.currentFile);
+    if (state.wholeFile) scope.wholeFiles.add(state.currentFile);
   }
 }
 
