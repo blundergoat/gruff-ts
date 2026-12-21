@@ -137,6 +137,7 @@ test("Git mode changes and empty additions select the surviving files in the pro
     "diff --git a/pkg/before.ts b/pkg/after.ts", "old mode 100644", "new mode 100755", "similarity index 100%",
     "rename from pkg/before.ts", "rename to pkg/after.ts",
     "diff --git a/pkg/removed.ts b/pkg/removed.ts", "deleted file mode 100644", "index e69de29..0000000",
+    "diff --git a/pkg/empty.ts b/pkg/empty.ts", "deleted file mode 100644", "index 473a0f4..0000000",
   ].join("\n");
   const scope = changedRegionScope({ ...BASE_OPTIONS, diffPatch: patch, changedScope: "file" });
   assert.ok(scope);
@@ -164,6 +165,12 @@ test("binary edits select the whole surviving file without a text hunk or mode c
 test("incomplete Git metadata, binary blocks and invalid hunk starts cannot select a clean scope", () => {
   for (const tail of [
     "new mode 100755\n", "old mode 100644\n", "rename to app.ts\n", "copy from old.ts\nrename to app.ts\n",
+    "new file mode 100644\n", "deleted file mode 100644\n",
+    "new file mode 100644\nindex e69de29..0000000\n", "deleted file mode 100644\nindex 1234567..1234567\n",
+    "new file mode 100644\nindex 0000000..e69\n",
+    "deleted file mode 100644\nindex 473a0f4..0",
+    "new file mode 100644\nindex 1234567..1234567\nindex 0000000..e69de29\n",
+    "new file mode 100644\ndeleted file mode 100644\nindex 0000000..e69de29\n",
     "GIT binary patch\n", "GIT binary patch\nliteral 3\nKcmZQzVg>*J3IGNG\n",
     "--- a/app.ts\n+++ b/app.ts\n@@ -0 +1 @@\n-a\n+b\n", "--- a/app.ts\n+++ b/app.ts\n@@ -1 +0 @@\n-a\n+b\n",
   ]) {
@@ -204,9 +211,13 @@ test("an index line naming changed content needs its hunk or binary marker", () 
     + "index bdc955b7b2e610ad5a72302b139a2e6cb325519a..350ed01038bfaa2fda2722ada23a75bdd971bd68\n"
     + "GIT binary patch\nliteral 3\nKcmZQzVg>*J3IGNG\n\nliteral 2\nJcmZQz1ONa700IC2\n\n";
   assert.deepEqual([...(changedRegionScope({ ...BASE_OPTIONS, diffPatch: encoded, changedScope: "file" })?.changedFiles ?? [])], ["logo.bin"]);
-  // Git 2.43 prints an added file's header alone when `-I` hides every line. The file is still scanned whole, so nothing goes unchecked.
-  const added = changedRegionScope({ ...BASE_OPTIONS, diffPatch: "diff --git a/fresh.ts b/fresh.ts\nnew file mode 100644\nindex 0000000..f72bab6\n" });
-  assert.deepEqual([...(added?.wholeFiles ?? [])], ["fresh.ts"]);
+  // When `git diff -I` hides all changed lines, its output can look like a truncated patch on stdin.
+  // A complete section for the next file cannot supply the missing hunk.
+  for (const header of ["new file mode 100644\nindex 0000000..f72bab6\n", "deleted file mode 100644\nindex f72bab6..0000000\n"]) {
+    const diffPatch = "diff --git a/fresh.ts b/fresh.ts\n" + header;
+    assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch }), ChangedRegionError);
+    assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch: diffPatch + CONTEXT_DIFF_PATCH }), ChangedRegionError);
+  }
 });
 
 test("changedRegionScope skips deletion-only hunks", () => {

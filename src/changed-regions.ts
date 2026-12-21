@@ -89,8 +89,10 @@ interface DiffParseState {
   filePair: boolean;
   // Hold the source path between the --- and +++ headers in case the destination is /dev/null.
   oldPath: string | undefined;
+  // A section can still need a path or hunk even when no earlier metadata promised a content change.
   pending: boolean;
-  needsContentDiff: boolean;
+  // Only an addition or deletion can finish with an empty blob ID. An edit still needs a hunk or binary marker.
+  pendingContent: "addition" | "deletion" | "edit" | undefined;
   change: boolean;
 }
 
@@ -618,6 +620,8 @@ function hasGitHead(projectRoot: string): boolean {
 
 // Git header lines that record a change without a text hunk: a new, deleted or mode-changed file, a rename or copy, or a binary file.
 const GIT_METADATA_PREFIXES = ["new file mode ", "deleted file mode ", "new mode ", "rename to ", "copy to "];
+// Git can abbreviate the empty blob ID in either repository object format.
+const EMPTY_BLOBS = ["sha1", "sha256"].map(algorithm => createHash(algorithm).update("blob 0\0").digest("hex"));
 
 /**
  * Spawns Git in the selected scan directory to interpret repository-relative stdin headers.
@@ -1227,7 +1231,7 @@ function parseUnifiedDiff(diffText: string, changedScope: ChangedScopeMode, stdi
   const scope: ChangedRegionScope = { mode: changedScope, rangesByFile: new Map(), wholeFiles: new Set(), changedFiles: new Set() };
   const state: DiffParseState = { currentFile: undefined, wholeFile: false, sectionDeleted: false, renameTarget: undefined, targetLine: undefined, prefix: stdin?.prefix ?? "",
     prependPrefix: stdin?.prependPrefix ?? "",
-    oldLinesRemaining: 0, newLinesRemaining: 0, gitHeader: undefined, filePair: false, oldPath: undefined, pending: false, needsContentDiff: false, change: false };
+    oldLinesRemaining: 0, newLinesRemaining: 0, gitHeader: undefined, filePair: false, oldPath: undefined, pending: false, pendingContent: undefined, change: false };
   // A final newline terminates the preceding record. Only another newline represents an empty context record.
   const lines = diffText.replace(/\r?\n$/u, "").split(/\r?\n/);
   let expected: string | undefined;
@@ -1313,7 +1317,8 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
     // A new section cannot complete an unfinished one for a different file.
     if (state.pending) throw new ChangedRegionError(INVALID_PATCH);
     state.gitHeader = line;
-    state.filePair = state.wholeFile = state.sectionDeleted = state.needsContentDiff = false;
+    state.filePair = state.wholeFile = state.sectionDeleted = false;
+    state.pendingContent = undefined;
     state.currentFile = undefined;
     state.pending = true;
   } else if (line.startsWith("--- ")) {
@@ -1328,9 +1333,8 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
     state.pending = true;
   } else if (state.gitHeader && line.startsWith("rename from ")) {
     recordRemovedFile(scope, state, decodeGitPath(line.slice("rename from ".length)));
-  } else if (state.gitHeader && (indexNamesChangedContent(line) || similarityNeedsContentDiff(line))) {
-    // Distinct index blobs or similarity below 100% promise a content diff or binary marker before the section ends.
-    state.needsContentDiff = true;
+  } else if (state.gitHeader && similarityNeedsContentDiff(line)) {
+    state.pendingContent = "edit";
     state.pending = true;
   } else {
     readDiffChange(scope, state, line);
@@ -1387,7 +1391,7 @@ function openDiffHunk(state: DiffParseState, line: string): void {
   if ((Number(hunk[1]) === 0 && state.oldLinesRemaining) || (state.targetLine === 0 && state.newLinesRemaining)) {
     throw new ChangedRegionError(INVALID_PATCH);
   }
-  state.needsContentDiff = false;
+  state.pendingContent = undefined;
 }
 
 /**
@@ -1399,6 +1403,8 @@ function openDiffHunk(state: DiffParseState, line: string): void {
  * @throws {ChangedRegionError} When a hunk has no file pair or a file has unexpected body lines.
  */
 function readDiffChange(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
+  // An index can prove an empty file change or leave the section waiting for content.
+  if (state.gitHeader && line.startsWith("index ")) return readIndexHeader(state, line);
   // A hunk identifies changed lines within the file named by the preceding headers.
   if (line.startsWith("@@")) {
     openDiffHunk(state, line);
@@ -1411,21 +1417,22 @@ function readDiffChange(scope: ChangedRegionScope, state: DiffParseState, line: 
     return;
   }
   state.change = true;
-  state.pending = state.needsContentDiff;
+  state.pending = state.pendingContent !== undefined;
 }
 
 /**
- * Rejects malformed `new file mode ` or `deleted file mode ` headers carrying non-octal values.
+ * Records the content required by an addition or deletion after checking its mode.
  *
+ * @param state - Git section being read. A second mode cannot cancel outstanding content.
  * @param line - Candidate Git metadata header line.
- * @returns Nothing. Returns cleanly when `line` is not a file-mode header or has a six-digit octal mode.
+ * @returns Nothing. Leaves other metadata unchanged.
  * @throws {ChangedRegionError} When a file-mode header carries a non-octal value.
  */
-function assertValidFileModeLine(line: string): void {
-  for (const prefix of ["new file mode ", "deleted file mode "]) {
-    if (line.startsWith(prefix) && !isValidGitMode(line.slice(prefix.length))) {
-      throw new ChangedRegionError(INVALID_PATCH);
-    }
+function readFileModeHeader(state: DiffParseState, line: string): void {
+  for (const [prefix, change] of [["new file mode ", "addition"], ["deleted file mode ", "deletion"]] as const) {
+    if (!line.startsWith(prefix)) continue;
+    if (!isValidGitMode(line.slice(prefix.length))) throw new ChangedRegionError(INVALID_PATCH);
+    state.pendingContent = state.pendingContent ? "edit" : change;
   }
 }
 
@@ -1439,14 +1446,14 @@ function assertValidFileModeLine(line: string): void {
  * @throws {ChangedRegionError} When a file-mode header carries a non-octal value.
  */
 function applyGitMetadataChange(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
-  assertValidFileModeLine(line);
+  readFileModeHeader(state, line);
   if (state.gitHeader && line.startsWith("deleted file mode ")) {
     state.sectionDeleted = true;
     const oldPath = parseGitHeaderPaths(state.gitHeader).oldPath;
     if (oldPath) recordRemovedFile(scope, state, oldPath);
   }
   const binary = isBinaryMarker(line);
-  if (binary) state.needsContentDiff = false;
+  if (binary) state.pendingContent = undefined;
   // Binary edits have no text hunks. The surviving file still needs parsing so a NUL byte can invalidate the scan.
   if (state.gitHeader && !state.sectionDeleted && (binary || line.startsWith("new mode ") || line.startsWith("new file mode "))) {
     const target = sameGitHeaderPath(state.gitHeader);
@@ -1464,19 +1471,28 @@ function applyGitMetadataChange(scope: ChangedRegionScope, state: DiffParseState
 }
 
 /**
- * Decides whether a Git `index` line promises a text hunk or binary marker for an existing file.
- * An all-zero blob ID makes no promise: an added file is scanned whole and a deleted file has no lines to scan, and Git prints
- * that header alone for an empty file, or when an option such as `-I` hides every line.
- * Options such as `-w` can hide every line of a mode change or rename and print the same header alone; that output is refused,
- * because it matches a patch cut off after this line.
- * @param line - Patch line inside a Git file section, before its text headers.
- * @returns True when both blob IDs are nonzero and different, or when the line stops before it can show them equal.
+ * Check whether an index header proves that an added or deleted file was empty.
+ * For an addition, Git writes zeros on the old side and the empty blob ID on the new side. A deletion reverses them.
+ * A second index cannot replace content promised by the first.
+ *
+ * @param state - Current section and any change announced by its metadata.
+ * @param line - Git index header before the text headers.
+ * @returns Nothing. Updates the section's pending content requirement.
  */
-function indexNamesChangedContent(line: string): boolean {
-  const blobs = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]+)?$/u.exec(line);
-  // A line cut off inside its blob IDs, or before its mode, cannot show that the content is unchanged.
-  if (!blobs) return /^index [0-9a-f]*\.{0,2}[0-9a-f]* ?$/u.test(line);
-  return blobs[1] !== blobs[2] && !/^0+$/u.test(blobs[1] ?? "") && !/^0+$/u.test(blobs[2] ?? "");
+function readIndexHeader(state: DiffParseState, line: string): void {
+  const blobs = /^index ([0-9a-f]{4,})\.\.([0-9a-f]{4,})(?: [0-7]{6})?$/u.exec(line);
+  const oldBlob = blobs?.[1] ?? "";
+  const newBlob = blobs?.[2] ?? "";
+  let presentBlobId: string | undefined;
+  if (state.pendingContent === "addition" && /^0+$/u.test(oldBlob)) presentBlobId = newBlob;
+  if (state.pendingContent === "deletion" && /^0+$/u.test(newBlob)) presentBlobId = oldBlob;
+  if (presentBlobId && EMPTY_BLOBS.some(id => id.startsWith(presentBlobId))) {
+    state.pendingContent = undefined;
+    state.pending = false;
+  } else if (state.pendingContent || (blobs ? oldBlob !== newBlob : /^index [0-9a-f]*\.{0,2}[0-9a-f]* ?$/u.test(line))) {
+    state.pendingContent = "edit";
+    state.pending = true;
+  }
 }
 
 /**
