@@ -199,7 +199,7 @@ See [Configuration](docs/configuration.md) for the full config shape.
 
 ## Profiles
 
-On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables security and sensitive-data rules even when project settings disable them. CLI filters then narrow the selection. Only pillars with active rules count toward the grade. The command exits with code `2` if the filters remove every rule or `--include-rule` names a rule outside the profile.
+On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables all `security` and `sensitive-data` rules — including rules that are off by default in the catalogue or disabled in project settings. CLI filters then narrow the selection. Only pillars with active rules count toward the grade. The command exits with code `2` if the filters remove every rule or `--include-rule` names a rule outside the profile.
 
 To load a profile file, include its extension, for example `--profile ./default.json` or `--profile ./security.yaml`.
 

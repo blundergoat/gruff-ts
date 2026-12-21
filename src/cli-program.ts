@@ -1143,7 +1143,7 @@ function assertFullScanHistoryOptions(rawOptions: Record<string, unknown>): void
  */
 function validSizeComparison(options: Record<string, unknown>, paths: string[]): boolean {
   const mode = options.diff === true ? (paths[0] === "-" ? "-" : "working-tree") : options.diff;
-  return options.diffCount === 1 && typeof mode === "string" && !mode.includes("..") && !["", "-", "unstaged", "staged"].includes(mode)
+  return options.diffCount === 1 && typeof mode === "string" && !/\.\.|\^[!@-]$/u.test(mode) && !["", "-", "unstaged", "staged"].includes(mode)
     && options.baseline === undefined && options.changedRanges === undefined && options.since === undefined
     && options.diffBase === undefined && options.failOnNew !== true;
 }

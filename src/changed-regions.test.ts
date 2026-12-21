@@ -150,7 +150,7 @@ test("binary edits select the whole surviving file without a text hunk or mode c
   const edit = "diff --git a/sample file.ts b/sample file.ts\nindex efeee5d..8273ebc 100644\n";
   for (const patch of [
     edit + "Binary files a/sample file.ts and b/sample file.ts differ\n",
-    edit + "GIT binary patch\ndelta 6\nNcmb1;oFKu-000A>0NVfn\n\ndelta 4\nLcmb1?m>>ZF0q6kQ\n",
+    edit + "GIT binary patch\ndelta 6\nNcmb1;oFKu-000A>0NVfn\n\ndelta 4\nLcmb1?m>>ZF0q6kQ\n\n",
     "diff --git sample file.ts sample file.ts\nindex efeee5d..8273ebc 100644\nBinary files sample file.ts and sample file.ts differ\n",
   ]) {
     const scope = changedRegionScope({ ...BASE_OPTIONS, diffPatch: deleted + patch });
@@ -158,6 +158,17 @@ test("binary edits select the whole surviving file without a text hunk or mode c
     assert.deepEqual([...scope.changedFiles], ["sample file.ts"]);
     assert.deepEqual([...scope.wholeFiles], ["sample file.ts"]);
     assert.deepEqual([...(scope.removedFiles ?? [])], ["old.ts"]);
+  }
+});
+
+test("incomplete Git metadata, binary blocks and invalid hunk starts cannot select a clean scope", () => {
+  for (const tail of [
+    "new mode 100755\n", "old mode 100644\n", "rename to app.ts\n", "copy from old.ts\nrename to app.ts\n",
+    "GIT binary patch\n", "GIT binary patch\nliteral 3\nKcmZQzVg>*J3IGNG\n",
+    "--- a/app.ts\n+++ b/app.ts\n@@ -0 +1 @@\n-a\n+b\n", "--- a/app.ts\n+++ b/app.ts\n@@ -1 +0 @@\n-a\n+b\n",
+  ]) {
+    const diffPatch = "diff --git a/app.ts b/app.ts\n" + tail;
+    assert.throws(() => changedRegionScope({ ...BASE_OPTIONS, diffPatch }), ChangedRegionError, tail);
   }
 });
 
@@ -332,6 +343,11 @@ test("nested stdin patches match a CRLF checkout only where Git normalizes the t
       assert.ok(scope);
       assert.deepEqual([...scope.changedFiles], ["sample.ts"]);
     }
+    // An untracked destination can still identify a saved patch by its normalized blob.
+    execFileSync("git", ["rm", "--cached", "-f", "sample.ts"], { cwd: pkg });
+    const untracked = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch }, pkg);
+    assert.ok(untracked);
+    assert.deepEqual([...untracked.changedFiles], ["sample.ts"]);
     // The repository copy now matches exactly. A possible conversion in pkg cannot take the edit away from it.
     writeFileSync(join(root, "sample.ts"), after.replaceAll("\r\n", "\n"));
     const exact = changedRegionScope({ ...BASE_OPTIONS, diff: "-", diffPatch }, pkg);
@@ -447,6 +463,16 @@ test("CLI supports --diff-base - from stdin and treats --diff-base staged and --
     writeFileSync(join(root, "app.ts"), "// File overview: diff-base fixture.\nexport function run(input: string): unknown {\n  return eval(input);\n}\n");
     execFileSync("git", ["add", "app.ts"], { cwd: root, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "add eval"], { cwd: root, stdio: "ignore" });
+
+    // Unlike a literal mode name, a short name shared by two refs cannot identify a unique size comparison.
+    execFileSync("git", ["config", "core.warnAmbiguousRefs", "false"], { cwd: root });
+    execFileSync("git", ["branch", "collision", "HEAD~1"], { cwd: root });
+    execFileSync("git", ["tag", "collision"], { cwd: root });
+    const ambiguous = spawnSync("bash", [bin, "hook", "--no-config", "--diff", "collision", "--report-size-crossings"], { cwd: root, encoding: "utf8" });
+    assert.equal(ambiguous.status, 2, ambiguous.stderr);
+    const rejected = JSON.parse(ambiguous.stdout) as { findings: unknown[]; diagnostics: { type: string }[] };
+    assert.deepEqual(rejected.findings, []);
+    assert.deepEqual(rejected.diagnostics.map((row) => row.type), ["changed-region"]);
 
     const patch = [
       "diff --git a/app.ts b/app.ts",
@@ -631,6 +657,50 @@ test("stdin git diff --relative in an unmarked ..tools subdirectory resolves cha
   }
 });
 
+// Stable contract: intermediate-cwd --relative patches rebase into nested packages, and root-ignored siblings do not hide launch matches.
+// Side effects: creates a temporary Git repo, spawns git and gruff-ts, and removes the temporary directory.
+test("stdin --relative patch from intermediate directory and per-root ignore check", () => {
+  if (!gitAvailable()) {
+    return;
+  }
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-intermediate-cwd-"));
+  const packagesDir = join(root, "packages");
+  const appDir = join(packagesDir, "app");
+  const bin = join(REPO_ROOT, "bin/gruff-ts");
+  try {
+    mkdirSync(join(appDir, "src"), { recursive: true });
+    writeFileSync(join(appDir, "package.json"), '{"name":"app","version":"1.0.0"}\n');
+    writeFileSync(join(appDir, "src/index.ts"), "// File overview: app.\nexport const ok = 1;\n");
+    execFileSync("git", ["init", "--quiet"], { cwd: root });
+    execFileSync("git", ["add", "."], { cwd: root });
+    writeFileSync(join(appDir, "src/index.ts"), "// File overview: app.\nexport function bad(x: string): unknown { return eval(x); }\n");
+    const relPatch = execFileSync("git", [...PATCH_COMMAND, "--relative", "--", "app/src/index.ts"], { cwd: packagesDir, encoding: "utf8" });
+
+    const run = spawnSync("bash", [bin, "analyse", "app", "--no-config", "--no-baseline", "--fail-on=none", "--format=json", "--diff", "-"], {
+      cwd: packagesDir,
+      input: relPatch,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout) as { findings: Array<{ ruleId: string }>; paths: { analysedFiles: number } };
+    assert.equal(report.paths.analysedFiles, 1);
+    assert.equal(report.findings.some((finding) => finding.ruleId === "security.eval-call"), true);
+
+    // Package-local ignore patterns skip hashing inside appDir without suppressing an unignored repo-root match.
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "src/index.ts"), "// File overview: root copy.\nexport const ok = 1;\n");
+    writeFileSync(join(appDir, "src/only.ts"), "// File overview: app extra.\nexport const extra = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: root });
+    writeFileSync(join(root, "src/index.ts"), "// File overview: root copy.\nexport const ok = 2;\n");
+    const rootPatch = execFileSync("git", [...PATCH_COMMAND, "--", "src/index.ts"], { cwd: root, encoding: "utf8" });
+    const scope = changedRegionScope({ ...BASE_OPTIONS, diffPatch: rootPatch }, appDir, ["src/index.ts"]);
+    assert.ok(scope);
+    assert.deepEqual([...scope.changedFiles], []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // Stable contract: stdin patches with path traversal or unmapped mnemonic prefixes fail closed with exit 2 and a changed-region diagnostic.
 // Side effects: writes files to a temporary directory, spawns gruff-ts subprocesses, and deletes the temporary directory.
 test("stdin patch refuses path traversal and unmapped mnemonic prefixes", () => {
@@ -647,6 +717,12 @@ test("stdin patch refuses path traversal and unmapped mnemonic prefixes", () => 
       "--- ../outside.ts\n+++ ../outside.ts\n@@ -1 +1 @@\n-a\n+b\n",
       "diff --git i/app.ts w/app.ts\n--- i/app.ts\n+++ w/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
       "diff --git w/app.ts i/app.ts\n--- w/app.ts\n+++ i/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      "diff --git a/app.ts b/app.ts\nGIT binary patch\nliteral 3\nKcmZQzVg>*J\n\n",
+      "diff --git a/app.ts b/app.ts\nGIT binary patch\nliteral 0\nHcmV?d00001\n\nliteral 0\nHcmV?d00001\n\nliteral 0\nHcmV?d00001\n\n",
+      "GIT binary patch\nliteral 0\nHcmV?d00001\n\n",
+      "diff --git a/app.ts b/app.ts\nBinary files a/app.ts\n",
+      "diff --git a/app.ts b/app.ts\nold mode 100644\nnew mode invalid\n",
+      "diff --git a/app.ts b/app.ts\nnew file mode 100649\nindex 0000000..e69de29\n",
     ];
     for (const patch of cases) {
       const analyseRun = spawnSync("bash", [bin, "analyse", ".", "--no-config", "--no-baseline", "--format=json", "--diff", "-"], {

@@ -816,6 +816,9 @@ function keysFromDiffBase(
     return undefined;
   }
   const { currentReport, concentrationPaths = [] } = views;
+  if (reportCrossings && currentReport.diagnostics.some((diagnostic) => diagnostic.diagnosticType === "bounded-deep-scan")) {
+    throw new ChangedRegionError("Unable to analyse current function sizes within the deep-scan budget.");
+  }
   const findingPaths = new Set(currentReport.findings.flatMap(findingBasePaths));
   const replayPaths = [...new Set([...findingPaths, ...concentrationPaths])];
   // A known base with nothing to compare covers zero findings. An unavailable base would disable the comparison.
@@ -840,8 +843,8 @@ function keysFromDiffBase(
     }
     const covered = baseCoveredOccurrences(currentReport, counts);
     if (reportCrossings) {
-      // An error confined to a peer used only for project totals does not invalidate the measured functions.
-      if (baseReport.diagnostics.some((diagnostic) => diagnostic.invalidatesRun !== false && (!diagnostic.filePath || findingPaths.has(diagnostic.filePath)))) {
+      // An error or deep-scan budget degradation on a measured file prevents trustworthy size comparison.
+      if (hasBlockingSizeDiagnostic(baseReport.diagnostics, findingPaths)) {
         throw new ChangedRegionError("Unable to analyse prior function sizes.");
       }
       retainSizeCrossings(covered, baseReport.findings, currentReport.findings);
@@ -851,6 +854,21 @@ function keysFromDiffBase(
     chdir(originalDirectory);
     rmSync(tempRoot, { recursive: true, force: true });
   }
+}
+
+/**
+ * Reports whether any diagnostic invalidates size-crossing measurements for the measured files.
+ *
+ * @param diagnostics - Run diagnostics emitted by the current or prior scan.
+ * @param findingPaths - Project-relative file paths carrying current findings under size comparison.
+ * @returns True when a run-invalidating diagnostic or `bounded-deep-scan` affects the scan or one of `findingPaths`.
+ */
+function hasBlockingSizeDiagnostic(
+  diagnostics: readonly RunDiagnostic[],
+  findingPaths: ReadonlySet<string>,
+): boolean {
+  return diagnostics.some((diagnostic) => (diagnostic.invalidatesRun !== false || diagnostic.diagnosticType === "bounded-deep-scan")
+    && (!diagnostic.filePath || findingPaths.has(diagnostic.filePath)));
 }
 
 /**
@@ -864,7 +882,7 @@ function keysFromDiffBase(
  */
 export function resolveSizeCommit(projectRoot: string, mode: string): string {
   const ref = mode === "working-tree" ? "HEAD" : mode;
-  const result = spawnSync("git", ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], { cwd: projectRoot, encoding: "utf8" });
+  const result = spawnSync("git", ["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], { cwd: projectRoot, encoding: "utf8" });
   // Git can choose a commit and still warn on stderr that a branch and a tag share the requested name.
   if (result.status !== 0 || result.stderr.trim() !== "") {
     throw new ChangedRegionError("The size comparison requires one unambiguous Git commit.");

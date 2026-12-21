@@ -202,7 +202,6 @@ function removedProductionPaths(preparation: AnalysisPreparation, options: Analy
   if (!preparation.discovery.files.length) return [];
   const { projectRoot, config } = preparation;
   return [...scope?.removedFiles ?? []].filter((path) => isScriptFile(path) && isProductionSourcePath(path)
-    && (!options.paths.length || options.paths.some((operand) => isSameOrDescendant(resolve(projectRoot, path), resolve(projectRoot, operand))))
     && !classifyPathIgnore(projectRoot, path, options, config).isIgnored);
 }
 
