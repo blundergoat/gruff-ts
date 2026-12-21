@@ -477,7 +477,8 @@ test("hook diff new-only keeps each occurrence beyond the base count", () => {
 });
 
 test("size crossings reject ranges and multiple diff selectors before reading Git", () => {
-  for (const selectors of [["--diff", "staged", "--diff", "HEAD"], ["--diff=HEAD", "--diff=staged"], ["--diff", "HEAD..HEAD"], ["--diff=HEAD~1...HEAD"], ["--diff", "HEAD^!"], ["--diff", "HEAD^@"], ["--diff", "HEAD^-"]]) {
+  const ranges = ["HEAD..HEAD", "HEAD^!", "HEAD^@", "HEAD^-", "HEAD^-1", "HEAD^-12"];
+  for (const selectors of [["--diff", "staged", "--diff", "HEAD"], ["--diff=HEAD", "--diff=staged"], ["--diff=HEAD~1...HEAD"], ...ranges.map((range) => ["--diff", range])]) {
     const result = spawnSync("bash", [BIN, "hook", "--report-size-crossings", ...selectors], { cwd: REPO_ROOT, encoding: "utf8" });
     assert.equal(result.status, 2, result.stderr);
     const payload = JSON.parse(result.stdout) as HookPayload;
