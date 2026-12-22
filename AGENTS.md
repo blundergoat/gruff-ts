@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`gruff-ts` governs AI-generated code: wired in as a coding-agent hook, it forces an agent to produce changes a human who did not write them can sign off on - legible enough to verify, secure where the reviewer's eye slips, and tested for real behavior rather than low-signal ceremony. Mechanically it is a TypeScript project quality analyzer: a dependency-light Node.js/ESM CLI with a thin `src/cli.ts` bootstrap and focused runtime modules under `src/`. It scans TypeScript and JavaScript (`ts`, `tsx`, `js`, `jsx`, `mjs`, `cjs`, `mts`, `cts`) plus config and text assets (`conf`, `config`, `env`, `ini`, `json`, `toml`, `xml`, `yaml`, `yml`, any `.env*` name, and `.npmrc`/`.pypirc`/`.envrc`/`.netrc`); CSS left the allowlist in 0.3.0, and `src/discovery.ts`:`pushSourceFile` is the only authority. It emits findings across 11 pillars (complexity, dead-code, design, documentation, maintainability, modernisation, naming, security, sensitive-data, size, test-quality). Core invariant: every finding carries a line-free baseline identity (`src/baseline-identity.ts`) so baselines (`gruff.baseline.v3`, matching identity + count) and report snapshots (`gruff.analysis.v3`) round-trip without churn.
+`gruff-ts` governs AI-generated code: wired in as a coding-agent hook, it forces an agent to produce changes a human who did not write them can sign off on - legible enough to verify, secure where the reviewer's eye slips, and tested for real behavior rather than low-signal ceremony. Mechanically it is a TypeScript project quality analyzer: a dependency-light Node.js/ESM CLI with a thin `src/cli.ts` bootstrap and focused runtime modules under `src/`. It scans TypeScript and JavaScript (`ts`, `tsx`, `js`, `jsx`, `mjs`, `cjs`, `mts`, `cts`) plus config and text assets (`conf`, `config`, `env`, `ini`, `json`, `toml`, `xml`, `yaml`, `yml`, any `.env*` name, and `.npmrc`/`.pypirc`/`.envrc`/`.netrc`); CSS is not scanned, and `src/discovery.ts`:`pushSourceFile` is the only authority. It emits findings across 11 pillars (complexity, dead-code, design, documentation, maintainability, modernisation, naming, security, sensitive-data, size, test-quality). Core invariant: every finding carries a line-free baseline identity (`src/baseline-identity.ts`) so baselines (`gruff.baseline.v3`, matching identity + count) and report snapshots (`gruff.analysis.v3`) round-trip without churn.
 
 goat-flow version: 1.22.0
 
@@ -21,8 +21,8 @@ The Never tier and accepted ADR safety constraints are non-overridable. Approval
 ## Autonomy Tiers
 
 - **Always:** Read source before changing it; run `npm run check` on changed `.ts`; edit within declared scope; append progress lines to the active session log when one exists.
-- **Ask First:** Before touching any of: schema strings (`gruff.analysis.v3`, `gruff.baseline.v3`, `gruff.hotspot.v1`), the `Finding` shape, the default-ignored directory list, baseline file format, dashboard wire format, or `package.json`/`tsconfig.json`. State boundary touched, related code read (file:symbol), footgun checked, local instruction checked, rollback command.
-- **Never:** Freeze writes if interrupted; commit/push without explicit ask; relax `tsconfig.json` strict flags; introduce runtime dependencies beyond `commander`, `tsx`, and `typescript` (syntax-only parsing per ADR-012); bypass `.goat-flow/hooks/deny-dangerous.mjs` or `.goat-flow/hooks/deny-git-mutations.mjs`; edit `CLAUDE.md` or `.claude/` (peer agent surfaces).
+- **Ask First:** Before touching any of: schema strings (`gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v3`, `gruff.hotspot.v1`, `gruff.hook.v2`), the `Finding` shape, the default-ignored directory list, baseline file format, dashboard wire format, or `package.json`/`tsconfig.json`. State boundary touched, related code read (file:symbol), footgun checked, local instruction checked, rollback command.
+- **Never:** Keep writing after an interruption or a "no changes" instruction; commit/push without explicit ask; relax `tsconfig.json` strict flags; introduce runtime dependencies beyond `commander`, `tsx`, and `typescript` (syntax-only parsing per ADR-012); bypass `.goat-flow/hooks/deny-dangerous.mjs` or `.goat-flow/hooks/deny-git-mutations.mjs`; edit `CLAUDE.md` or `.claude/` (peer agent surfaces).
 
 ## Hard Rules
 
@@ -49,7 +49,7 @@ Conventional commits (`type(scope): subject`); observed types: feat, refactor, c
 
 ```bash
 npm run check        # tsc --noEmit && npm test
-npm test             # node --import tsx --test src/**/*.test.ts
+npm test             # node --import tsx --test "src/**/*.test.ts"
 npm run start-dev    # tsx src/cli.ts dashboard (binds 127.0.0.1:8767)
 ./bin/gruff-ts analyse . --fail-on=advisory   # the self-scan gate CI enforces
 bash scripts/preflight-checks.sh              # 8-step local gate: version, npm audit, check, self-scan, docs-drift (+fixtures), shellcheck, hook policy
