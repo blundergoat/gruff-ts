@@ -300,7 +300,7 @@ git diff | npx gruff-ts analyse --format=json --diff -
 
 Piped Git patches use paths relative to the repository root, including when the scan targets a nested package. From a nested directory, `git diff --no-relative` produces those paths.
 
-Pipe the patch as Git prints it by default. An option that hides every changed line of a file, such as `-w`, `-b` or `-I`, can leave a mode change or rename with no hunk, and that run exits `2`. Paths need the default `a/` and `b/` prefixes: with `diff.mnemonicPrefix` set, add `--src-prefix=a/ --dst-prefix=b/`.
+Pipe the patch as Git prints it by default. An option that hides every changed line of a file, such as `-w`, `-b` or `-I`, can leave a mode change or rename with no hunk, and that run exits `2`. Paths need the default `a/` and `b/` prefixes: with `diff.mnemonicPrefix` set, add `--src-prefix=a/ --dst-prefix=b/`. A reversed patch from `git diff -R` also exits `2`, because its line numbers may not match your files.
 
 Use `--changed-scope file` when a CI workflow intentionally wants every finding from touched
 files, including file-wide metrics such as `size.file-length`. The default `symbol` scope keeps

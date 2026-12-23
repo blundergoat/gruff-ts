@@ -5,14 +5,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { chdir, cwd } from "node:process";
 import { tmpdir } from "node:os";
 import type { analyseHookReports, HookAnalysisReports as HookAnalysisViews } from "./analyser.ts";
 import { applyBaseline, BASELINE_SCHEMA_VERSION } from "./baseline-file.ts";
 import { ChangedRegionError } from "./changed-regions.ts";
 import { defaultConfigPath } from "./config.ts";
-import { absolutize, displayPath } from "./discovery.ts";
+import { absolutize, displayPath, linkTargetPath } from "./discovery.ts";
 import { VERSION } from "./constants.ts";
 import { BUILT_IN_PROFILES } from "./profiles.ts";
 import { ruleDescriptors } from "./rules.ts";
@@ -995,8 +995,11 @@ function diffBaseRef(diffBase: string, isExplicitRef = false): string | undefine
 function materializeBaseFiles(ref: string, files: string[], root: string, projectRoot: string, strict: boolean): string[] {
   const materialized: string[] = [];
   for (const file of files) {
+    // Git keeps a linked file's earlier version under the target's name. A deleted file has only its own name.
+    const target = linkTargetPath(projectRoot, file);
+    const storedName = target === undefined || isAbsolute(target) ? file : target;
     try {
-      const source = execFileSync("git", ["show", "--end-of-options", `${ref}:./${file}`], { cwd: projectRoot, stdio: ["ignore", "pipe", "pipe"] });
+      const source = execFileSync("git", ["show", "--end-of-options", `${ref}:./${storedName}`], { cwd: projectRoot, stdio: ["ignore", "pipe", "pipe"] });
       const target = join(root, file);
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, source);
@@ -1004,7 +1007,7 @@ function materializeBaseFiles(ref: string, files: string[], root: string, projec
     } catch {
       // An empty result from a successful lookup distinguishes a new file from an unreadable blob.
       if (strict) {
-        const entry = spawnSync("git", ["ls-tree", "-z", ref, "--", ":(literal)" + file], { cwd: projectRoot });
+        const entry = spawnSync("git", ["ls-tree", "-z", ref, "--", ":(literal)" + storedName], { cwd: projectRoot });
         if (entry.status !== 0 || entry.stdout.length !== 0) {
           throw new ChangedRegionError("Unable to read the prior version of " + file);
         }

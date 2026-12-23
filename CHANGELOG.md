@@ -11,6 +11,7 @@
 ### Changed
 
 - **BREAKING:** Gruff rejects project-relative source paths starting with a drive prefix such as `C:` and, on POSIX, paths containing a literal backslash. Rename or exclude these files because normalising their paths can merge distinct files in reports.
+- **BREAKING:** `analyse` and `hook` now exit with code `2` if you use `--diff` or `--since` with a path that links to source files outside the project. They used to report no findings without checking the changes. Pass the real path instead. Links that hold only ignored or unsupported files still pass.
 - `gruff-ts init` now seeds `paths.ignore` with local agent-tooling globs (`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, `.goat-flow/**`), leaving `.github/**` unignored so workflow security rules run. Existing `paths.ignore` entries stay preserved on `init --force`.
 
 ### Fixed
@@ -22,6 +23,8 @@
 - Internal function documentation checks skip method signatures in types. The `@throws` check and missing-comment advice ignore locally caught errors.
 - A parameter with the same name as an import no longer counts as a use of that import. The advice now explains how to preserve module side effects.
 - `analyse --diff -` and `hook --diff -` now resolve nested `--relative` and `--no-relative` patches (including from intermediate subdirectories and with per-root ignore checks), analyse pure rename-only destinations whole-file, reject invalid octal modes and malformed binary blocks, skip unrelated broken files on zero-match runs, and report diff-scoped `analysedFiles`.
+- Diff scans now check changed files that you name through a symlink. They used to report no findings for these files.
+- `analyse --diff -` and `hook --diff -` now exit with code `2` for a reversed Git patch (`git diff -R`). Its line numbers may not match your files. Pipe the patch without `-R`, or swap the two revisions.
 - `hook --report-size-crossings` now rejects `^!`, `^@`, and `^-` range shorthands as `usage-error` and fails closed when `bounded-deep-scan` skips structural analysis.
 - Diff-narrowed concentration analysis now accounts for deleted production files outside explicit target paths.
 

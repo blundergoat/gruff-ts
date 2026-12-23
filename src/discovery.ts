@@ -2,7 +2,7 @@
 //
 // Owns the single allowlist of scannable extensions (`pushSourceFile`), applies ignore rules in precedence order
 // (`paths.ignore`, VCS directories, `.gitignore`, third-party/minified defaults, and fallback directories), and normalizes display paths.
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { ConfigLoadError } from "./config-load-error.ts";
 import type { AnalysisOptions, Config, IgnoreSource, ScanSurfaceNote, SkippedPath } from "./types.ts";
@@ -998,6 +998,58 @@ export function displayPath(projectRoot: string, inputPath: string): string {
     return absoluteInputPath.replaceAll("\\", "/");
   }
   return projectRelativePath;
+}
+
+/**
+ * Finds the report path of what `inputPath` names on disk after following links. Git lists files under these names, never through a link.
+ *
+ * @param projectRoot - run root that anchors relative paths
+ * @param inputPath - path that may name a link or go through one
+ * @returns The target's path, absolute when it lies outside the run root, or undefined when nothing exists there
+ */
+export function linkTargetPath(projectRoot: string, inputPath: string): string | undefined {
+  const absolute = absolutize(projectRoot, inputPath);
+  return existsSync(absolute) ? displayPath(realpathSync(projectRoot), realpathSync(absolute)) : undefined;
+}
+
+/**
+ * Finds the names a scan gives to files that the requested paths reach through a link.
+ *
+ * @param projectRoot - run root that every name is relative to
+ * @param paths - requested scan paths, which may name a link or go through one
+ * @param realNames - report paths as Git lists them
+ * @returns Each linked name with the real name behind it. Missing paths and links leaving the project add nothing.
+ */
+export function linkedFileNames(projectRoot: string, paths: string[], realNames: string[]): Map<string, string> {
+  const linked = new Map<string, string>();
+  for (const path of paths) {
+    const name = displayPath(projectRoot, absolutize(projectRoot, path));
+    const target = linkTargetPath(projectRoot, path);
+    if (target === undefined || target === name || isAbsolute(target)) continue;
+    const directory = target === "." ? "" : `${target}/`;
+    for (const file of realNames) {
+      if (file === target) linked.set(name, file);
+      else if (file.startsWith(directory)) linked.set(`${name}/${file.slice(directory.length)}`, file);
+    }
+  }
+  return linked;
+}
+
+/**
+ * Finds the first requested path that is named inside the project but leads to a scanned file outside it.
+ *
+ * @param projectRoot - run root that separates inside from outside
+ * @param paths - requested scan paths
+ * @param files - discovered files. A link to only ignored or unsupported files leads to none of them.
+ * @returns The path as requested, or undefined when every scanned file lies where its name says
+ */
+export function pathLeavingProject(projectRoot: string, paths: string[], files: SourceFile[]): string | undefined {
+  return paths.find((path) => {
+    const name = displayPath(projectRoot, absolutize(projectRoot, path));
+    const target = linkTargetPath(projectRoot, path);
+    if (target === undefined || !isAbsolute(target) || isAbsolute(name)) return false;
+    return files.some((file) => file.displayPath === name || file.displayPath.startsWith(`${name}/`));
+  });
 }
 
 /**

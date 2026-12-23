@@ -16,13 +16,14 @@ import {
   INVALID_PATCH_MESSAGE,
   isBinaryMarker,
   isMnemonicPrefixGitHeader,
+  reversedGitHeaderPaths,
   isSafeRelativePatchPath,
   isValidGitMode,
   parseGitHeaderPaths,
   sameGitHeaderPath,
   stepMetadataHeader,
 } from "./changed-regions-binary.ts";
-import { displayPath, pathMatches, type SourceFile } from "./discovery.ts";
+import { displayPath, linkedFileNames, pathLeavingProject, pathMatches, type SourceFile } from "./discovery.ts";
 import type { ParsedScript } from "./parsed-script.ts";
 import { maskNonCode } from "./source-text.ts";
 import type { AnalysisOptions, ChangedScopeMode, Finding, RunDiagnostic } from "./types.ts";
@@ -124,11 +125,11 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
       assertStdinPatchPathsSafe(options.diffPatch);
     }
     const mapping = trimmed ? resolveStdinPathMapping(options.diffPatch, projectRoot, ignoredPaths) : { prefix: "", prependPrefix: "" };
-    return parseUnifiedDiff(options.diffPatch, options.changedScope, mapping);
+    return nameLinkedFilesAsTyped(parseUnifiedDiff(options.diffPatch, options.changedScope, mapping), options.paths, projectRoot);
   }
   // A commit range lets a user see findings introduced since a known revision; `--since` always names a Git ref, never a diff mode keyword.
   if (options.since) {
-    return gitDiffScope(options.since, options.changedScope, projectRoot, false);
+    return nameLinkedFilesAsTyped(gitDiffScope(options.since, options.changedScope, projectRoot, false), options.paths, projectRoot);
   }
   // A named diff compares the requested part of the checkout, unless `--diff-base` explicitly named a Git ref.
   if (options.diff) {
@@ -136,9 +137,45 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
     if (options.diff === "-") {
       throw new ChangedRegionError("--diff - requires diffPatch input; the CLI reads stdin before analysis.");
     }
-    return gitDiffScope(options.diff, options.changedScope, projectRoot, options.isDiffExplicitRef !== true, options.workingTreeCommit);
+    return nameLinkedFilesAsTyped(gitDiffScope(options.diff, options.changedScope, projectRoot, options.isDiffExplicitRef !== true, options.workingTreeCommit), options.paths, projectRoot);
   }
   return undefined;
+}
+
+/**
+ * Gives each changed file that a requested path reaches through a link the name the scan reports it under.
+ * Git and patches list only real names, so without this a linked file would pass with its changes unchecked.
+ *
+ * @param scope - Changes read from Git or a patch. Mutated to add the linked names beside the real ones.
+ * @param paths - Requested scan paths, which may name a link or go through one.
+ * @param projectRoot - Scan root that both kinds of name are relative to.
+ * @returns The same scope.
+ */
+function nameLinkedFilesAsTyped(scope: ChangedRegionScope, paths: string[], projectRoot: string): ChangedRegionScope {
+  for (const [linkedName, file] of linkedFileNames(projectRoot, paths, [...scope.changedFiles])) {
+    const ranges = scope.rangesByFile.get(file);
+    scope.changedFiles.add(linkedName);
+    if (scope.wholeFiles.has(file)) scope.wholeFiles.add(linkedName);
+    if (ranges) scope.rangesByFile.set(linkedName, ranges);
+  }
+  return scope;
+}
+
+/**
+ * Refuses a diff scan that would read a file through a link leaving the project. Neither Git nor a patch lists its changes under a project name,
+ * so the scan would pass a changed file that nobody checked. An ignored or unsupported file is never scanned and leaves no such gap.
+ *
+ * @param files - Discovered files before the diff narrows them.
+ * @param options - Scan options holding the requested paths and any supplied patch.
+ * @param projectRoot - Scan root that requested paths are relative to.
+ * @param scope - Resolved changes. An unscoped scan, explicit ranges and a patch that changes no files need no refusal.
+ * @returns Nothing. Returns cleanly when every scanned path stays inside the project.
+ * @throws {ChangedRegionError} When a requested path named inside the project leads to a scanned file outside it.
+ */
+export function refuseLinksLeavingProject(files: SourceFile[], options: AnalysisOptions, projectRoot: string, scope: ChangedRegionScope | undefined): void {
+  if (!scope || scope.explicitRanges !== undefined || (options.diffPatch !== undefined && scope.changedFiles.size === 0)) return;
+  const path = pathLeavingProject(projectRoot, options.paths, files);
+  if (path !== undefined) throw new ChangedRegionError(`${path} links outside the project, so its changes cannot be read; pass its real path.`);
 }
 
 // Diagnostic types about one analysed file's content or readability, including a suppression comment that names an unknown rule.
@@ -652,14 +689,17 @@ function gitTopLevel(projectRoot: string): string {
 }
 
 /**
- * Fails closed when a non-empty stdin patch names an escaping/absolute path or unmapped `diff.mnemonicPrefix` headers.
+ * Fails closed when a non-empty stdin patch is reversed, names an escaping/absolute path or has unmapped `diff.mnemonicPrefix` headers.
  *
  * @param diffText - Non-empty unified diff text supplied on stdin.
  * @returns Nothing. Returns cleanly when all header paths stay inside the root and avoid mnemonic prefixes.
- * @throws {ChangedRegionError} When a header path escapes the project root or uses mnemonic prefixes.
+ * @throws {ChangedRegionError} When a header path escapes the project root or uses mnemonic or reversed prefixes.
  */
 function assertStdinPatchPathsSafe(diffText: string): void {
   const evidence = extractStdinRootEvidence(diffText);
+  if (evidence.sawReversedPrefix) {
+    throw new ChangedRegionError("stdin patch is reversed; pipe git diff --src-prefix=a/ --dst-prefix=b/ without -R, or swap the two revisions.");
+  }
   if (evidence.sawMnemonicPrefix) {
     throw new ChangedRegionError(
       "stdin patch uses Git's mnemonic path prefixes (diff.mnemonicPrefix); pipe the output of git diff --src-prefix=a/ --dst-prefix=b/ instead.",
@@ -720,6 +760,7 @@ interface StdinRootEvidence {
   survivingDestinations: Set<string>;
   blobByDest: Map<string, string>;
   sawMnemonicPrefix: boolean;
+  sawReversedPrefix: boolean;
 }
 
 /**
@@ -777,6 +818,8 @@ interface EvidenceScanState {
   sectionDest: string | undefined;
   sectionHeaderDest: string | undefined;
   sectionDeleted: boolean;
+  // Paths from a header that looks reversed, until rename or copy metadata proves a real move between those folders.
+  sectionReversedPaths: string | undefined;
 }
 
 /**
@@ -786,8 +829,8 @@ interface EvidenceScanState {
  * @returns Sets of named paths and surviving destinations plus a map of surviving destination paths to expected new-side blob prefixes.
  */
 function extractStdinRootEvidence(diffText: string): StdinRootEvidence {
-  const evidence: StdinRootEvidence = { allPaths: new Set(), survivingDestinations: new Set(), blobByDest: new Map(), sawMnemonicPrefix: false };
-  const state: EvidenceScanState = { oldRem: 0, newRem: 0, sectionBlob: undefined, sectionDest: undefined, sectionHeaderDest: undefined, sectionDeleted: false };
+  const evidence: StdinRootEvidence = { allPaths: new Set(), survivingDestinations: new Set(), blobByDest: new Map(), sawMnemonicPrefix: false, sawReversedPrefix: false };
+  const state: EvidenceScanState = { oldRem: 0, newRem: 0, sectionBlob: undefined, sectionDest: undefined, sectionHeaderDest: undefined, sectionDeleted: false, sectionReversedPaths: undefined };
   for (const line of diffText.replace(/\r?\n$/u, "").split(/\r?\n/)) {
     if (line === "\\ No newline at end of file") continue;
     if (state.oldRem || state.newRem) {
@@ -830,6 +873,8 @@ function flushEvidenceSection(evidence: StdinRootEvidence, state: EvidenceScanSt
     evidence.survivingDestinations.add(dest);
     if (state.sectionBlob) evidence.blobByDest.set(dest, state.sectionBlob);
   }
+  if (state.sectionReversedPaths) evidence.sawReversedPrefix = true;
+  state.sectionReversedPaths = undefined;
   state.sectionBlob = undefined;
   state.sectionDest = undefined;
   state.sectionHeaderDest = undefined;
@@ -858,6 +903,7 @@ function applyEvidenceHeaderLine(evidence: StdinRootEvidence, state: EvidenceSca
     if (isMnemonicPrefixGitHeader(line)) {
       evidence.sawMnemonicPrefix = true;
     }
+    state.sectionReversedPaths = reversedGitHeaderPaths(line);
     const pair = parseGitHeaderPaths(line);
     if (pair.oldPath) evidence.allPaths.add(pair.oldPath);
     if (pair.newPath) {
@@ -931,7 +977,10 @@ function applyEvidenceGitMetadataLine(evidence: StdinRootEvidence, state: Eviden
     return;
   }
   if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
-    const toPath = decodeGitPath(line.slice(line.indexOf("to ") + 3));
+    const destination = line.slice(line.indexOf("to ") + 3);
+    // A real move from b/ to a/ repeats its full destination here. Git never writes its own prefixes on this line.
+    if (state.sectionReversedPaths?.endsWith(` ${destination}`)) state.sectionReversedPaths = undefined;
+    const toPath = decodeGitPath(destination);
     if (toPath) {
       evidence.allPaths.add(toPath);
       state.sectionDest = toPath;

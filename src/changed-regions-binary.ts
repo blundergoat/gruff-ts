@@ -6,8 +6,10 @@ export const INVALID_PATCH_MESSAGE = "stdin did not contain a unified diff with 
 
 const METADATA_PAIRS = [["old mode ", "new mode "], ["rename from ", "rename to "], ["copy from ", "copy to "]] as const;
 
-// Reject Git's mnemonic prefixes in either direction so a label such as i/ for the index cannot be mistaken for a directory.
-const MNEMONIC_PREFIX_PAIRS = new Set(["c:i", "i:c", "i:w", "w:i", "c:w", "w:c", "o:w", "w:o", "1:2", "2:1"]);
+// Reject Git's mnemonic prefixes so a label such as i/ for the index cannot be mistaken for a directory.
+const MNEMONIC_PREFIX_PAIRS = new Set(["c:i", "i:w", "c:w", "o:w", "1:2"]);
+// `git diff -R` swaps a/ and b/, or the letters that diff.mnemonicPrefix writes.
+const REVERSED_PREFIXES = /^"?(?:b\/.* "?a|w\/.* "?[ico]|i\/.* "?c|2\/.* "?1)\//u;
 const ONE_FILE_GIT_HEADER = /^diff --git ("?)(\w)\/(.+)\1 \1(\w)\/\3\1$/u;
 
 // Git quotes non-ASCII bytes in octal and uses named escapes for control characters, quotation marks and literal backslashes.
@@ -48,10 +50,25 @@ export function isSafeRelativePatchPath(rel: string): boolean {
 }
 
 /**
+ * Reads the paths from a `diff --git` line whose prefixes look reversed, such as `b/` before `a/`.
+ * A real move between folders with those names also matches, so the caller must check the rename or copy lines.
+ *
+ * @param line - Full `diff --git ...` header line outside hunk bodies.
+ * @returns Both paths as Git wrote them, or undefined when the prefixes are not reversed.
+ */
+export function reversedGitHeaderPaths(line: string): string | undefined {
+  const paths = line.slice("diff --git ".length);
+  const middle = Math.floor(paths.length / 2);
+  // With --no-prefix an edit repeats one path, and a folder such as "b/my a/" can look like two prefixes.
+  const isOnePath = paths.slice(0, middle) === paths.slice(middle + 1);
+  return !isOnePath && REVERSED_PREFIXES.test(paths) ? paths : undefined;
+}
+
+/**
  * Checks whether a `diff --git` line uses a `diff.mnemonicPrefix` letter pair such as `i/` and `w/`.
  *
  * @param line - Full `diff --git ...` header line outside hunk bodies.
- * @returns True when the source and destination start with a recognised pair, including reversed pairs.
+ * @returns True when the source and destination start with a recognised pair.
  */
 export function isMnemonicPrefixGitHeader(line: string): boolean {
   const sameFile = ONE_FILE_GIT_HEADER.exec(line);

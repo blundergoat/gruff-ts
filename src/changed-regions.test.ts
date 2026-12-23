@@ -4,9 +4,9 @@
 // Tests that spawn git and the CLI work in a temporary directory and return early when git is not available.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { analyse, analyseHookReports } from "./analyser.ts";
 import { ChangedRegionError, changedRegionScope } from "./changed-regions.ts";
@@ -727,7 +727,12 @@ test("stdin patch refuses path traversal and unmapped mnemonic prefixes", () => 
       "diff --git a/old.ts b/app.ts\nsimilarity index 74%\nrename from old.ts\nrename to app.ts\n",
       "--- ../outside.ts\n+++ ../outside.ts\n@@ -1 +1 @@\n-a\n+b\n",
       "diff --git i/app.ts w/app.ts\n--- i/app.ts\n+++ w/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
-      "diff --git w/app.ts i/app.ts\n--- w/app.ts\n+++ i/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      ...["b a", "w i", "w c", "w o", "i c", "2 1"].map((pair) => {
+        const [old, next] = pair.split(" ").map((prefix) => `${prefix}/app.ts`);
+        return `diff --git ${old} ${next}\n--- ${old}\n+++ ${next}\n@@ -1 +1 @@\n-a\n+b\n`;
+      }),
+      "diff --git b/app.ts a/app.ts\ndeleted file mode 100644\n--- b/app.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n",
+      "diff --git b/my app.ts a/my old.ts\nsimilarity index 100%\nrename from my app.ts\nrename to my old.ts\n",
       "diff --git a/app.ts b/app.ts\nGIT binary patch\nliteral 3\nKcmZQzVg>*J\n\n",
       "diff --git a/app.ts b/app.ts\nGIT binary patch\nliteral 0\nHcmV?d00001\n\nliteral 0\nHcmV?d00001\n\nliteral 0\nHcmV?d00001\n\n",
       "GIT binary patch\nliteral 0\nHcmV?d00001\n\n",
@@ -756,7 +761,82 @@ test("stdin patch refuses path traversal and unmapped mnemonic prefixes", () => 
       assert.equal(hookReport.findings.length, 0);
       assert.equal(hookReport.diagnostics.some((diag) => diag.type === "changed-region" && diag.severity === "fatal"), true);
     }
+    // Real folders can share Git's reversed prefix letters. The move metadata names both in full.
+    for (const [from, to] of [["b/my old.ts", "a/my new.ts"], ["w/old.ts", "i/new.ts"]] as const) {
+      mkdirSync(join(root, dirname(to)));
+      writeFileSync(join(root, to), "// File overview: clean.\nexport const moved = 1;\n");
+      const input = `diff --git ${from} ${to}\nsimilarity index 100%\nrename from ${from}\nrename to ${to}\n`;
+      const moveRun = spawnSync("bash", [bin, "hook", ".", "--no-config", "--diff", "-"], { cwd: root, input, encoding: "utf8" });
+      assert.equal(moveRun.status, 0, moveRun.stderr);
+      assert.equal((JSON.parse(moveRun.stdout) as { run: { analysedFiles: number } }).run.analysedFiles, 1);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Stable contract: Git lists a changed file under its real name, so naming it through a link must select the same changes.
+// The hook must also find the earlier version there, or an old finding in the edited function would look new.
+// Side effects: creates temporary Git repositories, spawns git and gruff-ts, and removes the directories.
+test("changed files reached through links match their real path, and links leaving the project are refused", { skip: !gitAvailable() || process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-links-"));
+  const outside = mkdtempSync(join(tmpdir(), "gruff-ts-links-outside-"));
+  const bin = join(REPO_ROOT, "bin/gruff-ts");
+  const source = "// File overview: linked.\nexport function run(text: string): string {\n  eval(text);\n  return text;\n}\n";
+  /**
+   * Runs one command and reads the parts of its JSON report that these checks compare.
+   * Invariant: every run skips config, so only the path spelling can change the result.
+   *
+   * @param args - Command, scan path and flags.
+   * @param input - Patch text for standard input.
+   * @returns Exit status, diagnostic types and the lines of `eval` findings.
+   */
+  const scan = (args: string[], input = "") => {
+    const run = spawnSync("bash", [bin, ...args, "--no-config"], { cwd: root, input, encoding: "utf8" });
+    const report = JSON.parse(run.stdout) as { diagnostics: Array<{ type: string }>; findings: Array<{ ruleId: string; line: number }> };
+    const lines = report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.line);
+    return { status: run.status, types: report.diagnostics.map((diagnostic) => diagnostic.type), lines };
+  };
+  try {
+    mkdirSync(join(root, "src/sub"), { recursive: true });
+    writeFileSync(join(root, "package.json"), '{"name":"fixture","version":"1.0.0"}\n');
+    writeFileSync(join(root, "src/sub/app.ts"), source);
+    writeFileSync(join(outside, "util.ts"), source);
+    symlinkSync("src", join(root, "linked"));
+    symlinkSync("src/sub/app.ts", join(root, "linked.ts"));
+    symlinkSync(outside, join(root, "away"));
+    symlinkSync(join(outside, "util.ts"), join(root, "away.ts"));
+    execFileSync("git", ["init", "--quiet"], { cwd: root });
+    execFileSync("git", ["add", "."], { cwd: root });
+    execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--quiet", "-m", "base"], { cwd: root });
+    writeFileSync(join(root, "src/sub/app.ts"), source.replace("  return", "  eval(text.trim());\n  return"));
+    const patch = execFileSync("git", PATCH_COMMAND, { cwd: root, encoding: "utf8" });
+
+    for (const path of ["src/sub/app.ts", "linked", "linked/sub", "linked/sub/app.ts", "linked.ts"]) {
+      for (const mode of ["HEAD", "working-tree", "unstaged"]) {
+        assert.deepEqual(scan(["hook", path, "--diff", mode]), { status: 0, types: [], lines: [4] }, `hook ${path} ${mode}`);
+      }
+      // An analysis and a piped patch have no earlier version to compare, so the whole edited function counts.
+      const both = { status: 0, types: [], lines: [3, 4] };
+      assert.deepEqual(scan(["analyse", path, "--since", "HEAD", "--format=json", "--fail-on=none"]), both, `analyse ${path}`);
+      assert.deepEqual(scan(["hook", path, "--diff", "-"], patch), both, `hook ${path} stdin`);
+    }
+    // Gruff never scans an unsupported or ignored file, so a link to one leaves no gap and must not fail the run.
+    writeFileSync(join(outside, "notes.md"), "# Notes\n");
+    writeFileSync(join(outside, "ignore.yaml"), 'schemaVersion: gruff-ts.config.v0.1\npaths:\n  ignore:\n    - "away/**"\n');
+    for (const args of [["away/notes.md", "--no-config"], ["away", "--config", join(outside, "ignore.yaml")], ["away/util.ts", "--config", join(outside, "ignore.yaml")]]) {
+      const skipped = spawnSync("bash", [bin, "hook", ...args, "--diff", "HEAD"], { cwd: root, encoding: "utf8" });
+      assert.equal(skipped.status, 0, `hook ${args.join(" ")}: ${skipped.stdout}`);
+    }
+    const refused = { status: 2, types: ["changed-region"], lines: [] };
+    for (const path of ["away", "away/util.ts", "away.ts"]) {
+      assert.deepEqual(scan(["hook", path, "--diff", "HEAD"]), refused, `hook ${path}`);
+      assert.deepEqual(scan(["analyse", path, "--format=json", "--diff", "-"], patch), refused, `analyse ${path} stdin`);
+      assert.deepEqual(scan(["hook", path, "--diff", "-"]), { status: 0, types: [], lines: [] }, `hook ${path} clean stdin`);
+      assert.deepEqual(scan(["hook", path]), { status: 0, types: [], lines: [3] }, `hook ${path} full scan`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   }
 });

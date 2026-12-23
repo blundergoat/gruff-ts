@@ -10,7 +10,7 @@ import { recordHistory, sortedUniqueFindings } from "./baseline.ts";
 import { declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
 import { scanFilesWithWorkers, type FileScanMessage } from "./file-scan-workers.ts";
 import { applyBaselineOptions, type BaselineApplication } from "./baseline-options.ts";
-import { CHANGED_REGION_DIAGNOSTIC_TYPE, ChangedRegionError, changedRegionScope, filterChangedFindings, filterScopedDiagnostics, type ChangedRegionScope } from "./changed-regions.ts";
+import { CHANGED_REGION_DIAGNOSTIC_TYPE, ChangedRegionError, changedRegionScope, filterChangedFindings, filterScopedDiagnostics, refuseLinksLeavingProject, type ChangedRegionScope } from "./changed-regions.ts";
 import { defaultConfigPath, loadConfig, optionBoolean, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
 import { applyInlineSuppressions, isInlineSuppressionRelevantRule, unknownGruffSuppressions } from "./inline-suppressions.ts";
 import { applyBuiltInTestPathSkip, partitionSensitiveExclusions } from "./sensitive-exclusions.ts";
@@ -68,8 +68,12 @@ export function analyse(requestedOptions: AnalysisOptions): AnalysisReport {
   const projectRoot = projectRootFromTargets(options.paths);
   const config = loadConfig(projectRoot, options);
   let changedScope: ChangedRegionScope | undefined;
+  let preparation: AnalysisPreparation;
   try {
     changedScope = changedRegionScope(options, projectRoot, config.ignoredPaths);
+    // A baseline covers every requested file, so discovery must validate their paths even when the report only shows the diff.
+    preparation = prepareAnalysis(options, projectRoot, config, options.generateBaseline ? undefined : changedScope);
+    refuseLinksLeavingProject(preparation.discovery.files, options, projectRoot, changedScope);
   } catch (error) {
     // A typo in `--changed-ranges` or a missing Git ref can be reported as an invalid scan before writing a baseline.
     if (!(error instanceof ChangedRegionError)) {
@@ -77,8 +81,6 @@ export function analyse(requestedOptions: AnalysisOptions): AnalysisReport {
     }
     return failedRunReport(projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, error.message);
   }
-  // A baseline covers every requested file, so discovery must validate their paths even when the report only shows the diff.
-  const preparation = prepareAnalysis(options, projectRoot, config, options.generateBaseline ? undefined : changedScope);
   const scoped = narrowPreparationForDiff(preparation, changedScope);
   const run = options.generateBaseline
     ? completeAnalysis(preparation, options, "diagnose", changedScope, true)
@@ -149,6 +151,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   const config = loadConfig(projectRoot, currentOptions);
   const changedScope = hasChangedRegion ? changedRegionScope(scopedOptions, projectRoot, config.ignoredPaths) : undefined;
   const preparation = prepareAnalysis(currentOptions, projectRoot, config, changedScope);
+  refuseLinksLeavingProject(preparation.discovery.files, scopedOptions, projectRoot, changedScope);
   const diffScoped = narrowPreparationForDiff(preparation, changedScope);
   // A named analysis baseline needs occurrence counts outside the edit unless the diff matched no files.
   const useDiffScopedScan = diffScoped.narrowed && (!currentOptions.baseline || !diffScoped.preparation.discovery.files.length);
