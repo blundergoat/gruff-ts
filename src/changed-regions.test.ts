@@ -167,7 +167,7 @@ test("incomplete Git metadata, binary blocks and invalid hunk starts cannot sele
     "new mode 100755\n", "old mode 100644\n", "rename to app.ts\n", "copy from old.ts\nrename to app.ts\n",
     "new file mode 100644\n", "deleted file mode 100644\n",
     "new file mode 100644\nindex e69de29..0000000\n", "deleted file mode 100644\nindex 1234567..1234567\n",
-    "new file mode 100644\nindex 0000000..e69\n",
+    "new file mode 100644\nindex 0000000..e69\n", "old mode 100644\nnew mode 100755\nindex 1234567..89abcde 100\n",
     "deleted file mode 100644\nindex 473a0f4..0",
     "new file mode 100644\nindex 1234567..1234567\nindex 0000000..e69de29\n",
     "new file mode 100644\ndeleted file mode 100644\nindex 0000000..e69de29\n",
@@ -770,6 +770,80 @@ test("stdin patch refuses path traversal and unmapped mnemonic prefixes", () => 
       assert.equal(moveRun.status, 0, moveRun.stderr);
       assert.equal((JSON.parse(moveRun.stdout) as { run: { analysedFiles: number } }).run.analysedFiles, 1);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Excluding a file is the advice for a name that reports cannot express, so the scan of the other files must then finish.
+// Side effects: creates a temporary Git repository, spawns git and gruff-ts, and removes the directory.
+test("an ignored name that reports cannot express does not fail a scan", { skip: !gitAvailable() || process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-drive-name-"));
+  try {
+    writeFileSync(join(root, ".gruff-ts.yaml"), "schemaVersion: gruff-ts.config.v0.1\npaths:\n  ignore: ['a:b.ts']\n");
+    const names = ["a:b.ts", "app.ts"];
+    for (const name of names) writeFileSync(join(root, name), "export const value = 1;\n");
+    execFileSync("git", ["init", "--quiet"], { cwd: root });
+    execFileSync("git", ["add", "."], { cwd: root });
+    // An unstaged edit puts the ignored name into Git's own diff as well.
+    for (const name of names) writeFileSync(join(root, name), "export const value = 2;\n");
+    const report = ["--format", "json", "--fail-on", "none"];
+    // A full scan also counts the config file.
+    for (const [args, analysedFiles] of [
+      [["analyse", ".", ...report], 2], [["analyse", ...names, ...report], 1], [["analyse", "a:b.ts", ...report], 0],
+      [["analyse", ".", "--diff", "unstaged", ...report], 1], [["hook", ".", "--diff", "unstaged"], 1],
+    ] as const) {
+      const run = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), ...args], { cwd: root, encoding: "utf8" });
+      assert.equal(run.status, 0, `${args.join(" ")}: ${run.stdout}${run.stderr}`);
+      const output = JSON.parse(run.stdout) as { run: { analysedFiles?: number }; paths?: { analysedFiles: number } };
+      assert.equal(output.paths?.analysedFiles ?? output.run.analysedFiles, analysedFiles, args.join(" "));
+    }
+    // A missing Windows path cannot appear as a report location either. Its message still tells the user what went wrong.
+    const missing = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "analyse", "C:\\work\\gone.ts", ...report], { cwd: root, encoding: "utf8" });
+    assert.equal(missing.status, 2, missing.stderr);
+    assert.match(missing.stdout, /does not exist: C:/u);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Stable contract: a diff scan reads all of its input, however slowly the patch arrives and however much Git prints.
+// Side effects: creates a temporary Git repository, spawns git, bash and gruff-ts, and removes the directory.
+test("diff scans read late patches and more than 1 MiB of Git output", { skip: !gitAvailable() || process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-input-"));
+  const bin = join(REPO_ROOT, "bin/gruff-ts");
+  // Long lines pass 1 MiB while staying under the line limit for deep checks.
+  const padding = `// ${"padding ".repeat(20)}\n`.repeat(8_000);
+  const source = "// File overview: large.\nexport function run(text: string): string {\n  eval(text);\n  return text;\n}\n";
+  /**
+   * Reads the lines of `eval` findings from one finished hook run.
+   * Invariant: the run must exit 0, because a refused scan also lists no findings.
+   *
+   * @param run - Finished process with a JSON report on standard output.
+   * @returns Lines of `eval` findings in report order.
+   */
+  const evalLines = (run: { status: number | null; stdout: string }): number[] => {
+    assert.equal(run.status, 0, run.stdout);
+    const report = JSON.parse(run.stdout) as { findings: Array<{ ruleId: string; line: number }> };
+    return report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.line);
+  };
+  try {
+    writeFileSync(join(root, "big.ts"), source + padding);
+    execFileSync("git", ["init", "--quiet"], { cwd: root });
+    execFileSync("git", ["add", "."], { cwd: root });
+    writeFileSync(join(root, "big.ts"), source.replace("  return text;", "  const copy = text;\n  return copy;") + padding);
+    // Git must read back the whole earlier version, or the old finding in the edited function would look new.
+    assert.deepEqual(evalLines(spawnSync("bash", [bin, "hook", "big.ts", "--no-config", "--diff", "unstaged"], { cwd: root, encoding: "utf8" })), []);
+    // The added file makes the diff itself larger than the limit.
+    writeFileSync(join(root, "added.ts"), source + padding);
+    execFileSync("git", ["add", "--intent-to-add", "added.ts"], { cwd: root });
+    assert.deepEqual(evalLines(spawnSync("bash", [bin, "hook", "added.ts", "--no-config", "--diff", "unstaged"], { cwd: root, encoding: "utf8" })), [3]);
+
+    const patch = join(root, "late.patch");
+    writeFileSync(patch, "--- /dev/null\n+++ b/small.ts\n@@ -0,0 +1,5 @@\n" + source.replaceAll(/^/gmu, "+").slice(0, -1));
+    writeFileSync(join(root, "small.ts"), source);
+    const late = spawnSync("bash", ["-c", '(sleep 1; cat "$1") | "$2" hook small.ts --no-config --diff -', "late", patch, bin], { cwd: root, encoding: "utf8" });
+    assert.deepEqual(evalLines(late), [3], late.stderr);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

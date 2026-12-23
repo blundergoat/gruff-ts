@@ -6,12 +6,24 @@ How to move a project between `gruff-ts` releases, what each upgrade changes, an
 
 After upgrading `gruff-ts` in your project, save a copy of `.gruff-ts.yaml` and run `npx gruff-ts init --force` from the project root. The command keeps ignored paths and resets rule settings to the shipped defaults. Review the config diff and reapply any rule overrides you still need before committing it.
 
-## What stays stable within a minor line (`0.5.x`)
+## What stays stable within a minor line, such as `0.8.x`
 
 - Rule IDs keep their meaning and are never renamed or repurposed mid-line.
 - Config filenames and documented keys stay compatible.
 - Exit codes for `--fail-on` stay fixed.
 - Output schema versions bump only on a minor release.
+
+## What breaks in `0.8.0`
+
+Your config and `gruff.baseline.v3` baseline from `0.7.0` still load, and JSON schema names stay the same.
+
+- **BREAKING: some file names stop a scan.** A source path with a drive prefix such as `C:`, or a literal backslash on Linux or macOS, exits with code `2`. Rename the file or exclude it with `paths.ignore`, where you write a backslash in the name as `/`.
+- **BREAKING: links out of the project stop a diff scan.** With `--diff` or `--since`, a path that links to source files outside the project exits with code `2`. Pass the real path instead.
+- **A reversed patch exits with code `2`.** `--diff -` refuses the output of `git diff -R`, because its line numbers may not match your files. Pipe the patch without `-R`, or swap the two revisions. Gruff cannot recognise a reversed patch made with `--no-prefix`.
+- **A source file with a NUL byte fails a diff scan.** Diff scans now read files that Git marks as binary, and exit with code `2` for one that contains a NUL byte.
+- **`--profile security` and `--profile default` are built in.** To load a profile file with one of these names, give its path, such as `./security.yaml`.
+
+Upgrade with `npm install --save-dev @blundergoat/gruff-ts@^0.8.0`.
 
 ## What breaks in `0.6.0`
 

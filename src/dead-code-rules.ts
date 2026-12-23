@@ -240,7 +240,7 @@ function removeReferencedImports(node: Node, unused: Set<string>): void {
 }
 
 /**
- * Distinguishes the imported name from a property key or a local variable with the same spelling.
+ * Distinguishes the imported name from a property key, a parameter or a local variable with the same spelling.
  *
  * @param node - identifier with the same name as a named import
  * @returns True when the identifier can refer to that import.
@@ -250,13 +250,24 @@ function referencesImport(node: Identifier): boolean {
   if (syntax.isQualifiedName(parent)) return parent.left === node;
   if (syntax.isBindingElement(parent) && parent.propertyName === node) return false;
   if (syntax.isExportSpecifier(parent) && parent.propertyName && parent.name === node) return false;
-  if ((syntax.isPropertyAccessExpression(parent) || syntax.isPropertyAssignment(parent) || syntax.isClassElement(parent)
-    || syntax.isTypeElement(parent) || syntax.isMethodDeclaration(parent)) && parent.name === node) return false;
+  if (namesMemberOrParameter(node)) return false;
   // In `price: price`, the parameter hides a value, but its annotation can still use the imported type.
   if (syntax.isTypeReferenceNode(parent)) return true;
   // Interfaces and implements clauses use types. A class's extends expression reads a runtime value.
   if (isTypeHeritageReference(parent)) return true;
   return !isImportedCalleeShadowed(node, node.text);
+}
+
+/**
+ * Recognises a name that a member or parameter introduces, which never reads an outer binding.
+ *
+ * @param node - identifier with the same name as a named import
+ * @returns True for a property, method or parameter name, including one in a method signature of an interface.
+ */
+function namesMemberOrParameter(node: Identifier): boolean {
+  const parent = node.parent;
+  return (syntax.isPropertyAccessExpression(parent) || syntax.isPropertyAssignment(parent) || syntax.isClassElement(parent)
+    || syntax.isTypeElement(parent) || syntax.isMethodDeclaration(parent) || syntax.isParameter(parent)) && parent.name === node;
 }
 
 /**

@@ -3,7 +3,7 @@
 // Use analyse for individual findings, summary for overall patterns, and report for an artifact to share.
 // Machine-readable output carries the same run status that automation receives from the process.
 import { Command, Help, InvalidArgumentError } from "commander";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readSync, writeFileSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { cwd } from "node:process";
@@ -1307,6 +1307,29 @@ function newDebtExitCode(report: AnalysisReport, rawOptions: Record<string, unkn
 }
 
 /**
+ * Reads the whole patch from standard input. Node leaves a pipe non-blocking, so a read can fail before a slow `git diff` has written anything.
+ *
+ * @returns Patch text up to the end of input.
+ * @throws {Error} When standard input cannot be read for any other reason.
+ */
+function readPatchFromStdin(): string {
+  const chunks: Buffer[] = [];
+  const buffer = Buffer.alloc(65_536);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      const length = readSync(0, buffer);
+      if (length === 0) return Buffer.concat(chunks).toString("utf8");
+      chunks.push(Buffer.from(buffer.subarray(0, length)));
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EAGAIN")) throw error;
+      // The producer is still running. Sleep briefly so that waiting for it does not use a whole processor core.
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+}
+
+/**
  * Resolves `--diff` and `--diff-base`, reading the patch from stdin for `-` unless `--changed-ranges` already supplied the lines.
  *
  * A nonempty `--diff-base` wins over `--diff`, and any value other than `-` is marked as an explicit Git ref.
@@ -1324,19 +1347,19 @@ function diffOption(paths: string[], rawOptions: Record<string, unknown>): { pat
   if (typeof diffBase === "string" && diffBase.length > 0) {
     // `--diff-base -` reads the patch from stdin unless --changed-ranges already supplied the changed lines.
     if (diffBase === "-") {
-      return { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readFileSync(0, "utf8") } : { diff: "-" } };
+      return { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readPatchFromStdin() } : { diff: "-" } };
     }
     return { paths, options: { diff: diffBase, isDiffExplicitRef: true } };
   }
   // A string value came from forms such as `analyse --diff staged`, `analyse --diff main`, or `analyse --diff -`.
   if (typeof rawOptions.diff === "string") {
     return rawOptions.diff === "-"
-      ? { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readFileSync(0, "utf8") } : { diff: "-" } }
+      ? { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readPatchFromStdin() } : { diff: "-" } }
       : { paths, options: { diff: rawOptions.diff } };
   }
   // In `analyse --diff - src/app.ts`, Commander parses `--diff` as bare `true` and leaves `-` as the first positional path.
   if (rawOptions.diff === true && paths[0] === "-") {
-    return { paths: paths.slice(1), options: shouldReadStdin ? { diff: "-", diffPatch: readFileSync(0, "utf8") } : { diff: "-" } };
+    return { paths: paths.slice(1), options: shouldReadStdin ? { diff: "-", diffPatch: readPatchFromStdin() } : { diff: "-" } };
   }
   // Bare `analyse --diff` with no mode compares uncommitted working-tree changes; omitting `--diff` runs a full scan.
   return rawOptions.diff === true ? { paths, options: { diff: "working-tree" } } : { paths, options: {} };

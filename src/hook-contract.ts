@@ -816,7 +816,9 @@ function keysFromDiffBase(
     return undefined;
   }
   const { currentReport, concentrationPaths = [] } = views;
-  if (reportCrossings && currentReport.diagnostics.some((diagnostic) => diagnostic.diagnosticType === "bounded-deep-scan")) {
+  // A fatal input error already fails the run. Comparing sizes could only replace it with a less useful message.
+  const compareSizes = reportCrossings && currentReport.diagnostics.every((diagnostic) => diagnostic.invalidatesRun === false);
+  if (compareSizes && currentReport.diagnostics.some((diagnostic) => diagnostic.diagnosticType === "bounded-deep-scan")) {
     throw new ChangedRegionError("Unable to analyse current function sizes within the deep-scan budget.");
   }
   const findingPaths = new Set(currentReport.findings.flatMap(findingBasePaths));
@@ -829,12 +831,15 @@ function keysFromDiffBase(
   const originalDirectory = cwd();
   const projectRoot = currentReport.run.projectRoot;
   try {
-    const baseFiles = materializeBaseFiles(ref, replayPaths, tempRoot, projectRoot, reportCrossings);
+    const baseFiles = materializeBaseFiles(ref, replayPaths, tempRoot, projectRoot, compareSizes);
     // If every file is new, the Git base has no prior findings to match.
     if (baseFiles.length === 0) {
       return new Map();
     }
     const baseOptions = baseAnalysisOptions(options, baseFiles, projectRoot);
+    // Mark the temporary directory as the project. Otherwise a base that holds one package takes that package as its root,
+    // and its finding paths no longer match the current ones.
+    writeFileSync(join(tempRoot, ".git"), "");
     chdir(tempRoot);
     const baseReport = runAnalyse(baseOptions);
     const counts = new Map<string, number>();
@@ -842,7 +847,7 @@ function keysFromDiffBase(
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     const covered = baseCoveredOccurrences(currentReport, counts);
-    if (reportCrossings) {
+    if (compareSizes) {
       // An error or deep-scan budget degradation on a measured file prevents trustworthy size comparison.
       if (hasBlockingSizeDiagnostic(baseReport.diagnostics, findingPaths)) {
         throw new ChangedRegionError("Unable to analyse prior function sizes.");
@@ -999,7 +1004,7 @@ function materializeBaseFiles(ref: string, files: string[], root: string, projec
     const target = linkTargetPath(projectRoot, file);
     const storedName = target === undefined || isAbsolute(target) ? file : target;
     try {
-      const source = execFileSync("git", ["show", "--end-of-options", `${ref}:./${storedName}`], { cwd: projectRoot, stdio: ["ignore", "pipe", "pipe"] });
+      const source = execFileSync("git", ["show", "--end-of-options", `${ref}:./${storedName}`], { cwd: projectRoot, stdio: ["ignore", "pipe", "pipe"], maxBuffer: Infinity });
       const target = join(root, file);
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, source);

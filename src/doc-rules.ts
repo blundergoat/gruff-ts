@@ -514,6 +514,7 @@ function needsReturnTag(block: DocumentedCallableBlock, rules: DocTagRuleSwitche
 
 /**
  * Accept a return tag in JSDoc or a result description in plain prose. A separate check flags tags with no description.
+ * A return tag in a plain comment never counts, even beside such prose, because documentation tools ignore tags outside JSDoc.
  * For example, “Returns the selected file” describes the result. “Returns early if the file is missing” describes control flow.
  *
  * @param block - callable with its leading comment
@@ -522,7 +523,8 @@ function needsReturnTag(block: DocumentedCallableBlock, rules: DocTagRuleSwitche
 function describesReturn(block: DocumentedCallableBlock): boolean {
   return block.hasJsDoc
     ? /@returns?\b/.test(block.doc)
-    : /(?:^\s*(?:\/\/|\/\*|\*)|[.!?][ \t]+)\s*(?:never returns\b|returns[ \t]+(?!(?:early|immediately|when|if)\b)[\p{L}\p{N}_`"'])/imu.test(block.doc);
+    : !/^\s*(?:\/\/|\/\*|\*)\s*@returns?\b/imu.test(block.doc)
+      && /(?:^\s*(?:\/\/|\/\*|\*)|[.!?][ \t]+)\s*(?:never returns\b|returns[ \t]+(?!(?:early|immediately|when|if)\b)[\p{L}\p{N}_`"'])/imu.test(block.doc);
 }
 
 /**

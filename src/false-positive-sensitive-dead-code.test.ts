@@ -20,10 +20,12 @@ test("a parameter can hide an import without hiding type references or uses in o
   // The template reads the parameter. The other two imports have independent uses outside the shadowed body.
   const report = analyseFixture(`import { format as render, total, type Price } from "./pricing";
 import "./setup";
+import { round } from "./math";
+export interface Rounder { apply(round: number): number; }
 export function label(render: string, total: number, Price: Price) { return \`\${render} \${total}\`; }
 export const amount = total();`);
   const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import");
-  assert.deepEqual(unused.map((row) => row.symbol), ["render"]);
+  assert.deepEqual(unused.map((row) => row.symbol).sort(), ["render", "round"]);
   assert.match(unused[0]?.remediation ?? "", /side effects/);
 });
 

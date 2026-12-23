@@ -1392,6 +1392,8 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
 
 /**
  * Decodes a `+++ ` destination path and refuses blank or root-only headers such as `+++ b/` or `+++ ./`.
+ * A drive-like name such as `a:b.ts` can only come from Git here, because `assertStdinPatchPathsSafe` refuses it in a piped patch.
+ * Discovery then decides whether the scan needs that file.
  *
  * @param rawPath - Raw path text following `"+++ "`.
  * @returns Normalized destination path or `"/dev/null"`.
@@ -1399,7 +1401,7 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
  */
 function validatedPlusPath(rawPath: string): string {
   const dest = diffPath(rawPath);
-  if (!dest.trim() || (dest !== "/dev/null" && !isSafeRelativePatchPath(dest))) {
+  if (!dest.trim() || (dest !== "/dev/null" && !/^[A-Za-z]:/u.test(dest) && !isSafeRelativePatchPath(dest))) {
     throw new ChangedRegionError(INVALID_PATCH);
   }
   return dest;
@@ -1538,7 +1540,8 @@ function readIndexHeader(state: DiffParseState, line: string): void {
   if (presentBlobId && EMPTY_BLOBS.some(id => id.startsWith(presentBlobId))) {
     state.pendingContent = undefined;
     state.pending = false;
-  } else if (state.pendingContent || (blobs ? oldBlob !== newBlob : /^index [0-9a-f]*\.{0,2}[0-9a-f]* ?$/u.test(line))) {
+  } else if (state.pendingContent || !blobs || oldBlob !== newBlob) {
+    // A header cut off part way, such as `index 1234567..89abcde 100`, also promises content.
     state.pendingContent = "edit";
     state.pending = true;
   }
@@ -1695,7 +1698,8 @@ function mergeRanges(ranges: ChangedRange[]): ChangedRange[] {
  */
 function gitOutput(args: string[], projectRoot: string): string {
   try {
-    return execFileSync("git", args, { cwd: projectRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    // One lockfile change can pass Node's default limit of 1 MiB, which would refuse the whole scan.
+    return execFileSync("git", args, { cwd: projectRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: Infinity });
   } catch (error) {
     // For example, `--since main` can fail in a shallow checkout where that branch is missing.
     // When Git supplies no detail, the user still sees that the change selection failed.

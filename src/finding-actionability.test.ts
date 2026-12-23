@@ -463,7 +463,7 @@ function clean(value: string) { return value.trim(); }`;
   assert.deepEqual(disabled.findings.filter((row) => row.ruleId === result).map((row) => row.symbol), ["formatLabel", "clean"]);
 });
 
-test("a plain return description covers a result while a bare return word still needs an explanation", () => {
+test("a plain return description covers a result while a bare return word or a misplaced tag still needs attention", () => {
   const source = `// Returns the total in cents.
 export function total(): number { return 20; }
 
@@ -483,8 +483,12 @@ export function status(): string { return "ok"; }
 export function load(): number { return 20; }
 
 // Never returns.
-export function stop(): never { throw Error(); }`;
-  assert.deepEqual(ruleFindings(source, "docs.missing-return-tag").map((row) => row.symbol), ["price", "load"]);
+export function stop(): never { throw Error(); }
+
+// Returns the total in cents.
+// @returns
+export function tagged(): number { return 20; }`;
+  assert.deepEqual(ruleFindings(source, "docs.missing-return-tag").map((row) => row.symbol), ["price", "load", "tagged"]);
 });
 
 test("type-only methods stay quiet while internal implementations and abstract methods still need comments", () => {
