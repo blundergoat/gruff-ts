@@ -234,7 +234,7 @@ ${routingBranches}
   return value;
 }
 
-/** Saves output. */
+/** Handles output. */
 function persistOutput(path: string): void {
   writeFileSync(path, "ok");
 }

@@ -381,7 +381,7 @@ function controlFlowContainsNonFixtureLoop(source: string): boolean {
     if (isFixtureLoop(source, start, segment)) {
       continue;
     }
-    if (isLabeledCaseLoop(segment)) {
+    if (isLabeledCaseLoop(source, start, segment)) {
       continue;
     }
     return true;
@@ -392,13 +392,16 @@ function controlFlowContainsNonFixtureLoop(source: string): boolean {
 /**
  * Checks whether a loop can skip the loop-in-test finding because its recognized assertions identify the failed case.
  * A multiline message can mention the label. A supported expected operand must equal the label name after trimming.
- * A label can be a loop binding or a const whose initializer mentions that binding directly.
+ * A label can be a loop binding, or a value taken from one through `const` declarations and nested `for...of` lists.
  *
+ * @param source - masked test body, read past the segment when a loop without braces spans several lines
+ * @param start - character offset in source where the loop keyword begins
  * @param segment - masked loop text containing the header and body to check
  * @returns True if each recognized chain has a label. False for an unrecognized loop, an unsafe branch, or missing bindings or recognized calls.
  */
-function isLabeledCaseLoop(segment: string): boolean {
-  const parts = loopSegmentParts(segment);
+function isLabeledCaseLoop(source: string, start: number, segment: string): boolean {
+  const hasBodyBrace = controlFlowBodyBraceIndex(segment, 0, -1) !== undefined;
+  const parts = hasBodyBrace ? loopSegmentParts(segment) : bracelessLoopParts(source, start);
   if (!parts) {
     return false;
   }
@@ -417,7 +420,11 @@ function isLabeledCaseLoop(segment: string): boolean {
   if (assertionCalls.length === 0) {
     return false;
   }
-  const labelNames = [...boundNames, ...loopDerivedLocalNames(parts.body, boundNames)];
+  // Only a built-in assertion is known to print these arguments. A project helper may take the case as data and never name it on failure.
+  if (!hasBodyBrace && !assertionCalls.every((call) => /^(?:assert(?:\.[A-Za-z]+)?|expect)\s*[(<]/.test(call))) {
+    return false;
+  }
+  const labelNames = loopDerivedLocalNames(parts.body, boundNames);
   return assertionCalls.every((call) => hasLoopCaseLabel(call, labelNames));
 }
 
@@ -457,23 +464,88 @@ function assertionCallChains(body: string): string[] {
   return calls;
 }
 
+// A `const` declaration or a `for...of` binding: the keyword, the bound name or flat pattern, then `=` or `of`.
+const VALUE_BINDING = /\b(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^{};]*\}|\[[^[\];]*\])(?:\s*:[^=;\n]*|\s*)(=(?![=>])|of\b)\s*/g;
+
 /**
- * Return const-local names whose initializer text in body has a whole-word match from boundNames, for use as assertion labels.
- * Follow one level only; locals derived solely from other derived locals and unmatched declarations are excluded.
+ * Return the names in body whose value comes from the case, for use as assertion labels.
+ * Reads bindings in source order so a label can pass through several steps. A nested list that does not mention the case adds nothing,
+ * because its values alone cannot tell the reader which outer case failed.
  *
- * @param body - masked loop body searched for const declarations
- * @param boundNames - loop-bound identifier names tested against each const initializer
- * @returns Derived local names eligible as assertion labels.
+ * @param body - masked loop body searched for const declarations and nested for-of headers
+ * @param boundNames - names bound by the loop itself
+ * @returns The loop's own names, followed by the local names derived from them.
  */
 function loopDerivedLocalNames(body: string, boundNames: string[]): string[] {
-  const derived: string[] = [];
-  for (const match of body.matchAll(/\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^;\n]+)/g)) {
-    const initializer = match[2] ?? "";
-    if (boundNames.some((name) => new RegExp(`\\b${escapeRegex(name)}\\b`).test(initializer))) {
-      derived.push(match[1] ?? "");
-    }
+  const caseNames = new Set(boundNames);
+  for (const match of body.matchAll(VALUE_BINDING)) {
+    const [text, keyword, pattern = "", operator] = match;
+    const isNestedLoop = operator === "of";
+    if (!isNestedLoop && keyword !== "const") continue;
+    const valueStart = match.index + text.length;
+    const origin = body.slice(valueStart, statementEnd(body, valueStart));
+    // A position or key repeats across cases, so a list of them cannot label the outer one.
+    if (isNestedLoop && /\b(?:entries|keys)\s*\(/.test(origin)) continue;
+    if (mentionsName(origin, caseNames)) patternNames(pattern).forEach((name) => caseNames.add(name));
   }
-  return derived.filter(Boolean);
+  return [...caseNames];
+}
+
+/**
+ * List the local names that a binding creates, leaving out renamed property keys and default values.
+ *
+ * @param pattern - plain name, or one level of object or array destructuring
+ * @returns Names available to the statements after the binding.
+ */
+function patternNames(pattern: string): string[] {
+  const elements = pattern.replace(/^[{[]|[}\]]$/g, "").split(",");
+  return elements.map((element) => element.replace(/=[\s\S]*$/, "").replace(/^[\s\S]*:/, "").replace("...", "").trim()).filter((name) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name));
+}
+
+/**
+ * Check whether an expression uses one of the names as a whole identifier.
+ *
+ * @param expression - masked expression text
+ * @param names - identifiers to look for
+ * @returns True when a name appears.
+ */
+function mentionsName(expression: string, names: ReadonlySet<string>): boolean {
+  return (expression.match(/[A-Za-z0-9_$]+/g) ?? []).some((word) => names.has(word));
+}
+
+/**
+ * Find where a statement or a parenthesized loop list ends, so text after it is never read as part of the value.
+ *
+ * @param source - masked source with balanced delimiters
+ * @param start - offset inside the statement
+ * @returns Offset of the first semicolon, line break or closing delimiter outside nested groups, or the source length.
+ */
+function statementEnd(source: string, start: number): number {
+  let depth = 0;
+  for (let index = start; index < source.length; index += 1) {
+    const character = source[index] ?? "";
+    if ("([{".includes(character)) depth += 1;
+    else if (")]}".includes(character)) depth -= 1;
+    if (depth < 0 || (depth === 0 && (character === ";" || character === "\n"))) return index;
+  }
+  return source.length;
+}
+
+/**
+ * Splits a loop whose body is a single statement on the header's line. The statement itself can continue over several lines.
+ *
+ * @param source - masked test body containing the loop
+ * @param start - character offset in source where the loop keyword begins
+ * @returns Header and body slices, or undefined when the header does not close.
+ */
+function bracelessLoopParts(source: string, start: number): { header: string; body: string } | undefined {
+  const parenIndex = source.indexOf("(", start);
+  const headerCloseIndex = parenIndex === -1 ? undefined : matchingHeaderCloseParen(source, parenIndex);
+  if (headerCloseIndex === undefined) {
+    return undefined;
+  }
+  const bodyStart = headerCloseIndex + 1;
+  return { header: source.slice(start, bodyStart), body: source.slice(bodyStart, statementEnd(source, bodyStart)) };
 }
 
 /**

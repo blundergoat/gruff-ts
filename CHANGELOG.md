@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `waste.useless-return` no longer asks you to delete a `return;` that the code needs. It now reports only the last statement of a function that returns nothing, not an early exit from a loop, condition or `try`.
+- `test-quality.loop-in-test` now accepts a failure message that names a value taken from the loop variable, such as a destructured field, a second `const` or an item from a nested list. It also reads messages in loops written without braces.
+- `docs.missing-error-behavior-doc` no longer asks for a `@throws` tag on a commented `test(...)` or `it(...)` call. Helper functions in test files still need one.
+- `docs.missing-side-effect-doc` now accepts a comment that names the change in ordinary words, such as "Saves the report" or "Runs the build". It no longer reports type declarations, or a function whose name is the only thing that looks like a change.
+- `docs.missing-invariant-doc` now reports only a function that returns a sorted list or uses a `schemaVersion` or `fingerprint` field, or an interface that declares one. Everyday words such as `baseline` and `finding` no longer trigger it, and a comment that mentions the order passes.
+- Comment checks no longer judge a function by a comment that belongs to the code before it. A comment above a test, class, outer function or variable used to count as the comment of a function on the next line, which mostly led to wrong `docs.missing-error-behavior-doc` findings. A comment above the function's own decorator, modifier or overload signature still counts.
+
 ## v0.8.0 - 2026-12-24
 
 ### Added

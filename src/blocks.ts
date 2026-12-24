@@ -12,7 +12,7 @@ import { parameterNames } from "./findings-helpers.ts";
 import { bandedFields, GROUP_PARAMETERS, LOWER_BAND_FUNCTION, LOWER_BAND_PARAMETER, SIMPLIFY_PATH, SPLIT_FUNCTION } from "./limit-band.ts";
 import {
   callableHasOwnThrow, callableMatchPoints, codeLineFlags, isCallableReturningValue, isOverloadContinuation,
-  isPublicExportedClassMethod, isTypeOnlyMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript,
+  isPublicExportedClassMethod, isTypeOnlyMethod, measuredOnlyCallablePoints, trailingBareReturnLine, type CallableMatchPoint, type ParsedScript,
 } from "./parsed-script.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
 
@@ -342,14 +342,16 @@ function isTagRuleEveryCallable(config: Config): boolean {
 }
 
 /**
- * Detects terminal bare returns in a callable's masked body and anchors each finding using context.block.startLine.
+ * Reports a bare return only when deleting it cannot change what runs, so an early exit from a loop, condition, try or catch stays quiet.
  *
  * @param context - Shared block rule context supplying the callable block, file path, and findings collector.
- * @returns Nothing. Appends waste.useless-return advisories to context.findings for each detected terminal bare return.
+ * @returns Nothing. Appends a waste.useless-return advisory to context.findings when the callable's own last statement is a bare return.
  */
 function pushUselessReturnFindings(context: BlockRuleContext): void {
-  // The line scan skips a return it recognizes as the catch's only handling, so the advice cannot leave that catch empty.
+  // The text scan cannot tell which block a return belongs to. The syntax tree decides, and a legacy block without one stays quiet.
+  const lastStatementLine = trailingBareReturnLine(context.block.callableNode);
   for (const lineOffset of terminalBareReturnLines(context.block.codeBody)) {
+    if (context.block.startLine + lineOffset !== lastStatementLine) continue;
     context.findings.push(
       makeFinding({
         ruleId: "waste.useless-return",
@@ -402,10 +404,11 @@ function functionBlockBrace(source: string): number {
 }
 
 /**
- * Finds a terminal bare return in masked callable source for useless-return findings.
+ * Finds a bare return on a line of its own with only closing braces after it, as a candidate for useless-return findings.
+ * The return may still belong to a nested block, so the caller checks it against the syntax tree.
  *
  * @param source - Comment-masked callable body text split by line to inspect trailing statements.
- * @returns One-element array with the zero-based return line index, or empty when absent or when it is the catch block's only statement.
+ * @returns One-element array with the zero-based return line index, or empty when absent.
  */
 function terminalBareReturnLines(source: string): number[] {
   const lines = source.split(/\r?\n/);
@@ -417,35 +420,9 @@ function terminalBareReturnLines(source: string): number[] {
       current -= 1;
       continue;
     }
-    return /^return\s*;?$/.test(trimmed) && !isOnlyStatementOfCatch(lines, current) ? [current] : [];
+    return /^return\s*;?$/.test(trimmed) ? [current] : [];
   }
   return [];
-}
-
-/**
- * Guards against waste.useless-return suggesting a removal that would leave a catch empty and eligible for waste.swallowed-catch.
- * Recognizes both same-line (`catch (err) {`) and Allman-style (`catch (err)\n{`) catch headers directly before the bare return.
- *
- * @param lines - Comment-masked lines of the callable body.
- * @param returnIndex - Zero-based line index of the candidate bare return statement.
- * @returns True if the first nonblank header before returnIndex opens a catch block; otherwise false.
- */
-function isOnlyStatementOfCatch(lines: string[], returnIndex: number): boolean {
-  let sawStandaloneBrace = false;
-  for (let current = returnIndex - 1; current >= 0; current -= 1) {
-    const trimmed = lines[current]?.trim() ?? "";
-    if (trimmed === "") {
-      continue;
-    }
-    if (!sawStandaloneBrace && trimmed === "{") {
-      sawStandaloneBrace = true;
-      continue;
-    }
-    return sawStandaloneBrace
-      ? /\bcatch\b(?:\s*\([^)]*\))?$/.test(trimmed)
-      : /\bcatch\b[^{]*\{$/.test(trimmed);
-  }
-  return false;
 }
 
 /**

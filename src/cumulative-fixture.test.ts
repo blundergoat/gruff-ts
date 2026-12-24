@@ -247,7 +247,7 @@ function redundantResult(): string {
   return calculatedResult;
 }
 
-/** Saves widget output. */
+/** Handles widget output. */
 function persistWidgetOutput(path: string): void {
   writeFileSync(path, "ok");
 }

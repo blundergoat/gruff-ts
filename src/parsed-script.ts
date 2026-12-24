@@ -1352,3 +1352,201 @@ export function callableHasOwnThrow(callableNode: TsNode | undefined, codeBody: 
   };
   return callableNode.forEachChild(findThrow) === true;
 }
+
+/**
+ * Reads the body of a callable, which is an expression for a short arrow function.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @returns The body, or undefined for a signature without one or a missing node.
+ */
+function callableBody(callableNode: TsNode | undefined): TsNode | undefined {
+  return callableNode && typescriptSyntax.isFunctionLike(callableNode) && "body" in callableNode ? callableNode.body : undefined;
+}
+
+/**
+ * Checks whether a line above a callable's name is part of the callable: a decorator, a modifier, or an earlier overload signature.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @param line - One-based file line to check.
+ * @returns True when the callable or its overload group has already started on that line.
+ */
+export function isOwnDeclarationLine(callableNode: TsNode | undefined, line: number): boolean {
+  if (!callableNode) {
+    return false;
+  }
+  const sourceFile = callableNode.getSourceFile();
+  const declaration = callableVisibilityNode(callableNode);
+  const start = (precedingOverload(declaration) ?? declaration).getStart(sourceFile);
+  return sourceFile.getLineAndCharacterOfPosition(start).line < line;
+}
+
+/**
+ * Finds the signature directly before a function, method or constructor when both belong to one overload group.
+ *
+ * @param declaration - Declaration whose neighbour is checked.
+ * @returns The preceding signature, or undefined when the neighbour is anything else.
+ */
+function precedingOverload(declaration: TsNode): TsNode | undefined {
+  const { parent } = declaration;
+  const siblings: readonly TsNode[] = "members" in parent ? parent.members as readonly TsNode[] : "statements" in parent ? parent.statements as readonly TsNode[] : [];
+  const previous = siblings[siblings.indexOf(declaration) - 1];
+  if (!previous || previous.kind !== declaration.kind || !typescriptSyntax.isFunctionLike(previous) || !typescriptSyntax.isFunctionLike(declaration)) {
+    return undefined;
+  }
+  return !callableBody(previous) && previous.name?.getText() === declaration.name?.getText() ? previous : undefined;
+}
+
+/**
+ * Lists what a callable's body calls and assigns, as the source text in front of each `(` or `=`.
+ * Syntax keeps a method that is only defined there, or a name in a type, from looking like a call.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @returns Entries such as `fs.writeFileSync(` and `process.env.CI =`, nested functions included. Empty when there is no body.
+ */
+export function bodyCallsAndAssignments(callableNode: TsNode | undefined): string[] {
+  const actions: string[] = [];
+
+  /**
+   * Records the call or assignment at a node, then does the same for everything inside it.
+   *
+   * @param node - Syntax to record and traverse.
+   * @returns Nothing. Appends to `actions` in source order.
+   */
+  const collect = (node: TsNode): void => {
+    if (typescriptSyntax.isCallExpression(node)) {
+      // Only the end of a long call chain names the call, and repeating the whole chain for every link would be slow.
+      actions.push(`${node.expression.getText().slice(-80)}(`);
+    } else if (typescriptSyntax.isBinaryExpression(node) && node.operatorToken.kind === typescriptSyntax.SyntaxKind.EqualsToken) {
+      actions.push(`${node.left.getText()} =`);
+    }
+    node.forEachChild(collect);
+  };
+  const body = callableBody(callableNode);
+  // The body of a short arrow function can itself be the call, so start with it rather than with its children.
+  if (body) {
+    collect(body);
+  }
+  return actions;
+}
+
+/**
+ * Checks whether a callable's body reads or writes a field with one of the given names.
+ * A local variable or parameter of the same name is not a field.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @param fieldNames - Property names to look for.
+ * @returns True when the body, nested functions included, uses such a field.
+ */
+export function bodyUsesField(callableNode: TsNode | undefined, fieldNames: ReadonlySet<string>): boolean {
+  /**
+   * Searches a node and everything inside it for one of the fields.
+   *
+   * @param node - Syntax to inspect or traverse.
+   * @returns True at the first match, or undefined to continue the walk.
+   */
+  const usesField = (node: TsNode): true | undefined => {
+    const fieldName = usedFieldName(node);
+    return fieldName !== undefined && typescriptSyntax.isIdentifier(fieldName) && fieldNames.has(fieldName.text) || node.forEachChild(usesField);
+  };
+  const body = callableBody(callableNode);
+  return body !== undefined && usesField(body) === true;
+}
+
+/**
+ * Reads the field name from code that gets, sets or unpacks an object field.
+ *
+ * @param node - Syntax such as `row.id`, `{ id: 1 }`, `{ id }` or the `id` in `const { id: key } = row`.
+ * @returns The field's name node, or undefined for any other syntax.
+ */
+function usedFieldName(node: TsNode): TsNode | undefined {
+  if (typescriptSyntax.isBindingElement(node)) {
+    return typescriptSyntax.isObjectBindingPattern(node.parent) ? node.propertyName ?? node.name : undefined;
+  }
+  const isField = typescriptSyntax.isPropertyAccessExpression(node) || typescriptSyntax.isPropertyAssignment(node) || typescriptSyntax.isShorthandPropertyAssignment(node);
+  return isField ? node.name : undefined;
+}
+
+/**
+ * Checks whether a callable hands its caller a sorted list, either directly or through a local variable that it sorts first.
+ * A list sorted only for use inside the callable does not count.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @returns True when the order is part of what the caller receives.
+ */
+export function returnsSortedList(callableNode: TsNode | undefined): boolean {
+  const body = callableBody(callableNode);
+  if (!body) {
+    return false;
+  }
+  const sortedNames = new Set<string>();
+
+  /**
+   * Checks whether an expression is a sort call or a variable that was sorted earlier.
+   *
+   * @param node - Expression to check, or undefined when a statement has none.
+   * @returns True when its value is a sorted list.
+   */
+  const isSorted = (node: TsNode | undefined): boolean => node !== undefined && (sortedListReceiver(node) !== undefined || typescriptSyntax.isIdentifier(node) && sortedNames.has(node.text));
+
+  /**
+   * Searches for a return that hands over a sorted list, noting each variable once the statement that sorts it has passed.
+   *
+   * @param node - Syntax to inspect or traverse. Nested functions are left out because their returns are their own.
+   * @returns True at the first such return, or undefined to continue the walk.
+   */
+  const findSortedReturn = (node: TsNode): true | undefined => {
+    const receiver = typescriptSyntax.isExpressionStatement(node) ? sortedListReceiver(node.expression) : undefined;
+    if (receiver && typescriptSyntax.isIdentifier(receiver)) {
+      sortedNames.add(receiver.text);
+    }
+    if (typescriptSyntax.isVariableDeclaration(node) && typescriptSyntax.isIdentifier(node.name) && isSorted(node.initializer)) {
+      sortedNames.add(node.name.text);
+    }
+    if (typescriptSyntax.isFunctionLike(node)) {
+      return undefined;
+    }
+    return typescriptSyntax.isReturnStatement(node) && isSorted(node.expression) || node.forEachChild(findSortedReturn);
+  };
+  return isSorted(body) || findSortedReturn(body) === true;
+}
+
+/**
+ * Reads the list that a sort call orders.
+ *
+ * @param node - Expression that may be a call such as `rows.sort()` or `rows.toSorted()`.
+ * @returns The expression before the call, or undefined when `node` is anything else.
+ */
+function sortedListReceiver(node: TsNode): TsNode | undefined {
+  const callee = typescriptSyntax.isCallExpression(node) ? node.expression : undefined;
+  return callee && typescriptSyntax.isPropertyAccessExpression(callee) && /^(?:sort|toSorted)$/.test(callee.name.text) ? callee.expression : undefined;
+}
+
+/**
+ * Finds a bare return that is the last statement of the callable's own body, the only place where removing it changes nothing.
+ * A callable that returns a value on another path needs the statement, because `noImplicitReturns` rejects the code without it.
+ *
+ * @param callableNode - Shared syntax node when available.
+ * @returns One-based file line of that return, or undefined for any other ending, a value-returning callable, or a missing node.
+ */
+export function trailingBareReturnLine(callableNode: TsNode | undefined): number | undefined {
+  const body = callableBody(callableNode);
+  const last = body && typescriptSyntax.isBlock(body) ? body.statements.at(-1) : undefined;
+  if (!last || !typescriptSyntax.isReturnStatement(last) || last.expression || returnsValue(last.parent)) {
+    return undefined;
+  }
+  const sourceFile = last.getSourceFile();
+  return sourceFile.getLineAndCharacterOfPosition(last.getStart(sourceFile)).line + 1;
+}
+
+/**
+ * Looks for a return with a value, leaving out the returns that belong to nested functions.
+ *
+ * @param node - Syntax to search, starting from a callable's body.
+ * @returns True when some path hands a value to the caller.
+ */
+function returnsValue(node: TsNode): boolean {
+  if (typescriptSyntax.isReturnStatement(node)) {
+    return node.expression !== undefined;
+  }
+  return !typescriptSyntax.isFunctionLike(node) && node.forEachChild((child) => returnsValue(child) || undefined) === true;
+}

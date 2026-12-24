@@ -561,6 +561,19 @@ const TEST_BLOCK_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; ru
   { name: "actual alone lacks case context", body: "for (const item of items) { assert.ok(valid(item)); }", rule: "loop-in-test", reports: true },
   { name: "constant message lacks case context", body: "for (const item of items) { assert.ok(valid(item), 'item'); }", rule: "loop-in-test", reports: true },
   { name: "label cannot hide branch policy", body: "for (const item of items) { if (item.ok) { assert.ok(valid(item), item); } }", rule: "loop-in-test", reports: true },
+  { name: "nested list taken from the case", body: "for (const row of rows) { for (const path of row.paths) { assert.ok(valid(path), path); } }", rule: "loop-in-test", reports: false },
+  { name: "nested flag beside the case", body: "for (const row of rows) { for (const flag of [true, false]) { assert.ok(valid(row, flag), `${row} ${flag}`); } }", rule: "loop-in-test", reports: false },
+  { name: "nested flag alone hides the case", body: "for (const row of rows) { for (const flag of [true, false]) assert.ok(valid(row, flag), String(flag)); }", rule: "loop-in-test", reports: true },
+  { name: "nested position alone hides the case", body: "for (const row of rows) { for (const [index, path] of row.paths.entries()) { assert.ok(valid(path), `${index}`); } }", rule: "loop-in-test", reports: true },
+  { name: "nested list without a message", body: "for (const row of rows) { for (const path of row.paths) { assert.ok(valid(path)); } }", rule: "loop-in-test", reports: true },
+  { name: "array destructured from the case", body: "for (const row of rows) { const [, place = ''] = row.split('|'); assert.ok(valid(place), place); }", rule: "loop-in-test", reports: false },
+  { name: "object destructured from the case", body: "for (const row of rows) { const { place: where } = row; assert.ok(valid(where), where); }", rule: "loop-in-test", reports: false },
+  { name: "second local built from the first", body: "for (const row of rows) { const place = row.trim(); const label: string = place.toUpperCase(); assert.ok(valid(place), label); }", rule: "loop-in-test", reports: false },
+  { name: "local whose value starts on the next line", body: "for (const row of rows) { const label =\n    row.place; assert.ok(valid(row), label); }", rule: "loop-in-test", reports: false },
+  { name: "braceless case message", body: "for (const row of rows) assert.deepEqual(parse(row), { ok: true }, row);", rule: "loop-in-test", reports: false },
+  { name: "braceless case message over several lines", body: "for (const row of rows) assert.ok(\n  valid(row),\n  row,\n);", rule: "loop-in-test", reports: false },
+  { name: "braceless helper that may not print the case", body: "for (const row of rows) expectMatch(schema, row);", rule: "loop-in-test", reports: true },
+  { name: "braceless loop without a message", body: "for (const row of rows) assert.ok(valid(row)); assert.ok(done, row);", rule: "loop-in-test", reports: true },
 ];
 
 // Full analysis covers masking and shared-node ownership as well as each detector predicate.

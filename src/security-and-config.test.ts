@@ -769,6 +769,47 @@ test("a bare return that is a catch block's only statement is not a useless retu
   assert.equal(trailing.findings.filter((finding) => finding.ruleId === "waste.useless-return").length, 1);
 });
 
+// Deleting an early exit changes what runs next, and `noImplicitReturns` rejects a value-returning function that loses its last return.
+// Only the last statement of a function that returns nothing must report.
+test("a bare return that the function still needs is not a useless return", () => {
+  // Fixture covers each place an early exit can sit, beside one return that really is redundant.
+  const report = analyseFixture(`function stopsAtFirstEmpty(rows: string[]): void {
+  for (const row of rows) {
+    if (row === "")
+      return;
+  }
+}
+function skipsWhenDone(isDone: boolean): void {
+  if (isDone) {
+    return;
+  }
+}
+function triesOnce(work: () => void): void {
+  try {
+    work();
+    return;
+  } finally {
+    work();
+  }
+}
+function findsFirst(rows: string[]): string | undefined {
+  for (const row of rows) {
+    if (row !== "") return row;
+  }
+  return;
+}
+function returnsFromTheEnd(rows: string[]): void {
+  const lengths = rows.map((row) => { return row.length; });
+  for (const length of lengths) {
+    if (length === 0) return;
+  }
+  return;
+}
+`, withDefaultOffRulesOn());
+  const useless = report.findings.filter((finding) => finding.ruleId === "waste.useless-return");
+  assert.deepEqual(useless.map((finding) => [finding.symbol, finding.line]), [["returnsFromTheEnd", 31]]);
+});
+
 // A catch comment explains by shape; a lone label that names no intent must still report.
 test("swallowed catch reads a two-word reason by shape and still reports a lone label", () => {
   // This fixture covers both shapes: a two-word reason that passes and a lone label that reports.

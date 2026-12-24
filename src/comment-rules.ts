@@ -9,6 +9,7 @@ import { type CommentedDeclaration, pushDeclarationContextFindings, pushFunction
 import { makeFinding } from "./findings.ts";
 import { splitIdentifierWords } from "./findings-helpers.ts";
 import { pushFixturePurposeFindings } from "./fixture-purpose-rules.ts";
+import { isOwnDeclarationLine } from "./parsed-script.ts";
 import type { Config, Finding } from "./types.ts";
 
 type CommentQualityRuleInput = {
@@ -43,7 +44,7 @@ export function analyseCommentQualityRules(input: CommentQualityRuleInput): void
   const declarations = commentedDeclarations(blocks, interfaceDeclarations(source, codeSource));
 
   analyseStandaloneCommentQuality(file, source, comments, findings, config.trackingTokens);
-  analyseCommentedDeclarationQuality(file, lines, comments, declarations, findings);
+  analyseCommentedDeclarationQuality(file, { lines, codeLines: codeSource.split(/\r?\n/) }, comments, declarations, findings);
   analyseFunctionContextCommentQuality({ file, lines, comments, blocks, config, findings });
   pushFixturePurposeFindings({ file, source, codeSource, lines, comments, blocks, findings });
 }
@@ -71,20 +72,20 @@ function analyseStandaloneCommentQuality(file: SourceFile, source: string, comme
  * Skip comments that only restate the signature because they supply no context to judge.
  *
  * @param file - Source file to which findings are attributed.
- * @param lines - Source lines used to locate each declaration's leading comment.
+ * @param text - Source lines used to locate each declaration's leading comment, and the same lines masked for reading its members.
  * @param comments - Comment records used to find and assemble the declaration's context.
  * @param declarations - Ordered declarations to check.
  * @param findings - Collector that receives context findings.
  * @returns Nothing. Appends findings for declarations with a leading comment that supplies context.
  */
-function analyseCommentedDeclarationQuality(file: SourceFile, lines: string[], comments: CommentRecord[], declarations: CommentedDeclaration[], findings: Finding[]): void {
+function analyseCommentedDeclarationQuality(file: SourceFile, text: { lines: string[]; codeLines: string[] }, comments: CommentRecord[], declarations: CommentedDeclaration[], findings: Finding[]): void {
   for (const declaration of declarations) {
-    const comment = declaration.kind === "function" ? functionLeadingComment(lines, comments, declaration.line) : leadingCommentForLine(lines, comments, declaration.line);
+    const comment = declaration.kind === "function" ? functionLeadingComment(text.lines, comments, declaration.line) : leadingCommentForLine(text.lines, comments, declaration.line);
     if (!comment) {
       continue;
     }
     if (!isRestatingSignatureComment(comment.text, declaration.name, declaration.kind)) {
-      pushDeclarationContextFindings(file, lines, declaration, combinedContextLineComment(comments, comment), findings);
+      pushDeclarationContextFindings(file, text.codeLines, declaration, combinedContextLineComment(comments, comment), findings);
     }
   }
 }
@@ -98,7 +99,7 @@ function analyseCommentedDeclarationQuality(file: SourceFile, lines: string[], c
 function analyseFunctionContextCommentQuality(input: FunctionContextCommentQualityInput): void {
   const { file, lines, comments, blocks, config, findings } = input;
   for (const block of blocks) {
-    const comment = functionLeadingComment(lines, comments, block.declarationLine);
+    const comment = functionLeadingComment(lines, comments, block.declarationLine, block.callableNode);
     if (!comment || isRestatingSignatureComment(comment.text, block.name, "function")) {
       continue;
     }
@@ -433,9 +434,10 @@ function hasUsefulCommentContext(text: string): boolean {
 }
 
 /**
- * Finds the closest preceding comment record for a declaration line when only blank lines separate them.
+ * Finds the comment that describes the declaration on a line.
+ * Code between the two, or on the same line as the comment, means the comment describes that code instead.
  *
- * @param lines - Source lines used to verify that the gap after the comment is empty.
+ * @param lines - Source lines used to check what surrounds the comment.
  * @param comments - Ordered comment records from the file.
  * @param line - One-based line number of the declaration.
  * @returns Closest preceding comment separated only by blank lines, or `undefined` if none can attach.
@@ -446,24 +448,24 @@ function leadingCommentForLine(lines: string[], comments: CommentRecord[], line:
     if (!comment || comment.endLine >= line) {
       continue;
     }
-    if (hasOnlyBlankLines(lines, comment.endLine + 1, line - 1)) {
-      return comment;
-    }
-    return undefined;
+    const isAlone = /^\s*\/[/*]/.test(lines[comment.line - 1] ?? "") && (comment.kind === "line" || /\*\/\s*$/.test(lines[comment.endLine - 1] ?? ""));
+    return isAlone && hasOnlyBlankLines(lines, comment.endLine + 1, line) ? comment : undefined;
   }
   return undefined;
 }
 
 /**
  * Finds the leading comment for a function at a one-based line, excluding divider and file-overview comments.
+ * A decorator, a modifier or an overload signature on the line above is part of the function, so the comment above that line counts too.
  *
  * @param lines - Source lines passed to `leadingCommentForLine` and overview/divider detection.
  * @param comments - Ordered comment records from the file.
- * @param line - One-based declaration line of the function.
+ * @param line - One-based line of the function's name.
+ * @param callableNode - Shared syntax node that tells whether the line above belongs to the function.
  * @returns Attached comment record, or `undefined` if none precedes the function or it is a divider or file overview.
  */
-function functionLeadingComment(lines: string[], comments: CommentRecord[], line: number): CommentRecord | undefined {
-  const comment = leadingCommentForLine(lines, comments, line);
+function functionLeadingComment(lines: string[], comments: CommentRecord[], line: number, callableNode?: FunctionBlock["callableNode"]): CommentRecord | undefined {
+  const comment = leadingCommentForLine(lines, comments, line) ?? (isOwnDeclarationLine(callableNode, line - 1) ? leadingCommentForLine(lines, comments, line - 1) : undefined);
   return comment && !isOverviewOrDividerCommentAt(lines, comment.line - 1, comment.endLine - 1, line - 1) ? comment : undefined;
 }
 

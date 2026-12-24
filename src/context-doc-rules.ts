@@ -7,7 +7,7 @@ import { baseComplexityMetrics } from "./complexity-metrics.ts";
 import { threshold } from "./config.ts";
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
-import { callableHasOwnThrow } from "./parsed-script.ts";
+import { bodyCallsAndAssignments, bodyUsesField, callableHasOwnThrow, returnsSortedList } from "./parsed-script.ts";
 import type { Config, Finding } from "./types.ts";
 
 // Generic declaration shape used by both function and interface comment-quality rules so they can
@@ -53,17 +53,17 @@ export function pushFunctionContextFindings(file: SourceFile, block: FunctionBlo
  * Other declaration kinds are ignored, and the caller skips signature-restatement comments to avoid duplicate findings.
  *
  * @param file - Source file whose display path anchors the finding.
- * @param lines - Full file lines used to slice the interface declaration block.
+ * @param codeLines - File lines with comments and strings masked, used to read the interface's members.
  * @param declaration - Commented declaration metadata checked for interface kind and contract signals.
  * @param comment - Leading comment record supplying the review text and finding line.
  * @param findings - Mutable report list receiving any `docs.missing-invariant-doc` finding.
  * @returns Nothing. Appends an invariant-doc finding to `findings` only when an interface signals an undocumented contract.
  */
-export function pushDeclarationContextFindings(file: SourceFile, lines: string[], declaration: CommentedDeclaration, comment: CommentRecord, findings: Finding[]): void {
+export function pushDeclarationContextFindings(file: SourceFile, codeLines: string[], declaration: CommentedDeclaration, comment: CommentRecord, findings: Finding[]): void {
   if (declaration.kind !== "interface") {
     return;
   }
-  if (!hasInvariantInterfaceSignal(lines, declaration) || hasInvariantMarker(comment.text)) {
+  if (!hasInvariantInterfaceSignal(codeLines, declaration) || hasInvariantMarker(comment.text)) {
     return;
   }
   findings.push(
@@ -85,9 +85,8 @@ export function pushDeclarationContextFindings(file: SourceFile, lines: string[]
  */
 function functionContextDocFindings(block: FunctionBlock, commentText: string, config: Config): ContextDocFindingDetails[] {
   const details: ContextDocFindingDetails[] = [];
-  const body = block.codeBody;
   const complex = complexFunctionContextDocFinding(block, commentText, config);
-  const sideEffect = sideEffectContextDocFinding(block, body, commentText);
+  const sideEffect = sideEffectContextDocFinding(block, commentText);
   const errorBehavior = errorBehaviorContextDocFinding(block, commentText);
   const invariant = invariantContextDocFinding(block, commentText);
   if (complex) {
@@ -122,15 +121,16 @@ function complexFunctionContextDocFinding(block: FunctionBlock, commentText: str
 }
 
 /**
- * Checks whether a function with observable side-effect signals lacks a side-effect marker in its comment.
+ * Checks whether a function makes an outside change that its comment never mentions.
  *
- * @param block - Function block supplying the declaration name for signal and finding metadata.
- * @param body - Masked function body searched for filesystem, process, environment, or server mutations.
- * @param commentText - Leading comment text checked for side-effect vocabulary.
- * @returns Missing-side-effect finding details when an effect signal exists without a marker, or `undefined` otherwise.
+ * @param block - Function block supplying the symbol name and the syntax node searched for file, process, environment, or server calls.
+ * @param commentText - Leading comment text checked for wording that names one of those changes.
+ * @returns Missing-side-effect finding details when no change the function makes is named, or `undefined` otherwise.
  */
-function sideEffectContextDocFinding(block: FunctionBlock, body: string, commentText: string): ContextDocFindingDetails | undefined {
-  if (!hasSideEffectSignal(block.name, body) || hasSideEffectMarker(commentText)) {
+function sideEffectContextDocFinding(block: FunctionBlock, commentText: string): ContextDocFindingDetails | undefined {
+  const actions = bodyCallsAndAssignments(block.callableNode);
+  const kinds = SIDE_EFFECT_KINDS.filter((kind) => actions.some((action) => kind.calls.test(action)));
+  if (kinds.length === 0 || hasSideEffectMarker(commentText, kinds)) {
     return undefined;
   }
   return contextDocDetails(block.name, "docs.missing-side-effect-doc", `Function \`${block.name}\` performs side effects that its comment does not describe.`, "Name the observable side effect such as filesystem, process, environment, or network mutation.", "side-effect");
@@ -139,27 +139,29 @@ function sideEffectContextDocFinding(block: FunctionBlock, body: string, comment
 /**
  * Asks for `@throws` when an explicit throw can reach the caller.
  * Locally handled failures and throws inside nested callbacks do not create a requirement on this function.
+ * Tests are skipped because only the runner calls them, so no caller would read the tag.
  *
  * @param block - Function block supplying the symbol name for findings, plus the syntax node and body searched for its own throw.
  * @param commentText - Leading comment text inspected for an `@throws` marker.
  * @returns Missing-error-behavior finding details for an undocumented throw, or `undefined` otherwise.
  */
 function errorBehaviorContextDocFinding(block: FunctionBlock, commentText: string): ContextDocFindingDetails | undefined {
-  if (/@throws\b/.test(commentText) || !callableHasOwnThrow(block.callableNode, block.codeBody)) {
+  if (block.isTest || /@throws\b/.test(commentText) || !callableHasOwnThrow(block.callableNode, block.codeBody)) {
     return undefined;
   }
   return contextDocDetails(block.name, "docs.missing-error-behavior-doc", `Function \`${block.name}\` throws, but its comment has no @throws tag.`, "Add an @throws tag that names each error the function throws and when.", "error-behavior");
 }
 
 /**
- * Checks whether a function signaling a public contract lacks an invariant marker in its comment.
+ * Checks whether a function's caller depends on a field or an order that its comment never mentions.
  *
- * @param block - Function block whose name and body are checked for contract signals.
- * @param commentText - Leading comment text checked for invariant or contract markers.
- * @returns Missing-invariant finding details when a contract signal has no marker, or `undefined` otherwise.
+ * @param block - Function block whose syntax node is checked for contract fields and a sorted result.
+ * @param commentText - Leading comment text checked for contract words and, for a sorted result, for words about order.
+ * @returns Missing-invariant finding details when such a promise goes unmentioned, or `undefined` otherwise.
  */
 function invariantContextDocFinding(block: FunctionBlock, commentText: string): ContextDocFindingDetails | undefined {
-  if (!hasInvariantFunctionSignal(block) || hasInvariantMarker(commentText)) {
+  const hasSilentOrder = !ORDER_WORDING.test(commentText) && returnsSortedList(block.callableNode);
+  if (hasInvariantMarker(commentText) || !hasSilentOrder && !bodyUsesField(block.callableNode, CONTRACT_FIELD_NAMES)) {
     return undefined;
   }
   return contextDocDetails(block.name, "docs.missing-invariant-doc", `Function \`${block.name}\` maintains a public contract that its comment does not describe.`, "Document the schema, fingerprint, baseline, sorting, or determinism invariant.", "invariant");
@@ -263,15 +265,67 @@ function saysMoreThanTheName(text: string, functionName: string): boolean {
   return extraWords.length >= RATIONALE_MINIMUM_EXTRA_WORDS;
 }
 
+// One kind of outside change: the calls that make it, and the wording that tells a reader about it.
+interface SideEffectKind {
+  calls: RegExp;
+  // Verbs that name the change on their own, as in "Saves the report".
+  verbs: RegExp;
+  // Wording that names the change only beside the place it lands: "Creates the report on disk", but not "Creates the report".
+  placed?: RegExp;
+}
+
+const SIDE_EFFECT_KINDS: readonly SideEffectKind[] = [
+  {
+    calls: /\b(?:(?:writeFile|appendFile|mkdir|rm|rename)(?:Sync)?|createWriteStream)\($/,
+    verbs: verbPattern("write save store persist delete remove rename move copy replace restore append prepend overwrite extract stage put"),
+    placed: /\b(?:add|build|creat|emit|generat|updat|writ)(?:e|e?s|ing)?\b(?:[^.]|\.\S)*\b(?:disk|files?|folders?|director(?:y|ies)|repositor(?:y|ies))\b/i,
+  },
+  {
+    // A member call such as `/re/.exec(line)` runs no process unless it is made on the child-process module.
+    calls: /(?:\b(?:child_process|childProcess|cp)\.|(?<![.\w]))(?:exec|execFile|spawn)(?:Sync)?\($/,
+    verbs: verbPattern("run execute spawn launch start invoke send build publish install push fetch"),
+  },
+  {
+    calls: /^process\.(?:chdir\(|env\.\w+ =)$/,
+    verbs: verbPattern("set change override point clear restore"),
+  },
+  {
+    // Angular's `renderer.listen` attaches a page event handler, so it opens no server.
+    calls: /\b(?:response|res)\.(?:write|end|setHeader|writeHead)\($|\bcreateServer\($|(?<!renderer2?)\.listen\($/i,
+    verbs: verbPattern("respond send serve start listen pipe stream"),
+    placed: /\breturn(?:s|ing)?\b(?:[^.]|\.\S)*\b(?:response|reply)\b/i,
+  },
+];
+
 /**
- * Checks whether `text` contains a whole-word side-effect marker, regardless of case.
- * A side-effect signal with no matching marker qualifies for the missing-side-effect finding.
+ * Builds the wording check for verbs that name a side effect.
+ * "Writes" and "writing" count anywhere. The plain verb counts only where it opens a sentence or clause, so "asked to replace it" stays silent.
  *
- * @param text - Comment text searched for side-effect verbs and target keywords.
- * @returns `true` when `text` names an observable side effect such as writes, reads, mutates, spawns, network, filesystem, or environment.
+ * @param verbs - Space-separated plain verbs.
+ * @returns Case-insensitive pattern for the accepted forms of every verb.
  */
-function hasSideEffectMarker(text: string): boolean {
-  return /\b(?:writes|reads|persists|mutates|starts|spawns|network|filesystem|environment)\b/i.test(text);
+function verbPattern(verbs: string): RegExp {
+  const plain = verbs.split(" ");
+  // The optional repeated letter covers "running" and "putting".
+  const inflected = plain.map((verb) => (verb.endsWith("y") ? `${verb.slice(0, -1)}(?:ies|ying)` : `${verb.replace(/e$/, "")}(?:e?s|${verb.slice(-1)}?ing)`));
+  return new RegExp(`\\b(?:${inflected.join("|")})\\b|(?:^|[.:;,!?-]\\s+|\\b(?:and|then)\\s+)(?:${plain.join("|")})\\b`, "i");
+}
+
+/**
+ * Checks whether a comment names one of the outside changes its function makes.
+ * General words such as "filesystem" count wherever they appear; other wording must fit the change and sit above the tag lines.
+ *
+ * @param text - Leading comment text, including any tag lines.
+ * @param kinds - Changes found in the function's body.
+ * @returns `true` when the comment tells a reader about at least one of `kinds`.
+ */
+function hasSideEffectMarker(text: string, kinds: readonly SideEffectKind[]): boolean {
+  if (/\b(?:writes|reads|persists|mutates|starts|spawns|network|filesystem|environment)\b/i.test(text)) {
+    return true;
+  }
+  const prose = text.replace(/@(?:param|returns?|throws)\b[\s\S]*/, "").trim();
+  // "No side effects" above a function that makes one is the comment most worth reporting.
+  return /\bfile[ -]system\b|(?<!\b(?:no|without|any)\s+)\bside[ -]effects?\b/i.test(prose) || kinds.some((kind) => kind.verbs.test(prose) || kind.placed?.test(prose));
 }
 
 /**
@@ -284,82 +338,41 @@ function hasInvariantMarker(text: string): boolean {
   return /\b(?:invariant|contract|must|stable|deterministic|schema|fingerprint)\b/i.test(text);
 }
 
-const SIDE_EFFECT_BODY_PATTERNS = [
-  /\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|mkdir(?:Sync)?|rm(?:Sync)?|rename(?:Sync)?|createWriteStream)\s*\(/,
-  /\bprocess\.chdir\s*\(/,
-  /\bprocess\.env\.[A-Za-z0-9_]+\s*=/,
-  /\b(?:response|res)\.(?:write|end|setHeader|writeHead)\s*\(/,
-  /\bcreateServer\s*\(|\.listen\s*\(/,
-] as const;
+// Fields that other programs read back or compare, so their meaning has to hold from one release to the next.
+const CONTRACT_FIELD_NAMES: ReadonlySet<string> = new Set(["schemaVersion", "fingerprint"]);
+
+// Words that tell a reader the result comes in an order. "In order to" says nothing about one.
+const ORDER_WORDING = /\b(?:sort(?:s|ed|ing)?|order(?:s|ed|ing)?(?!\s+to\b)|alphabetical(?:ly)?|latest|newest|oldest|first)\b/i;
 
 /**
- * Determines whether a callable has externally observable side effects via body patterns or naming conventions.
- * Checks `SIDE_EFFECT_BODY_PATTERNS`, process execution calls, and `write`/`recordHistory`/`startDashboard` name prefixes.
+ * Checks whether an interface declares a contract field. Its name and its comments do not count.
  *
- * @param name - Callable identifier checked against side-effect-implying name prefixes.
- * @param body - Masked function body searched for filesystem, process, environment, or HTTP/server calls.
- * @returns `true` when either a body call pattern or a matching name prefix signals an external effect.
+ * @param codeLines - File lines with comments and strings masked.
+ * @param declaration - Interface declaration metadata providing the starting line number.
+ * @returns `true` when a member is named `schemaVersion` or `fingerprint`.
  */
-function hasSideEffectSignal(name: string, body: string): boolean {
-  return SIDE_EFFECT_BODY_PATTERNS.some((pattern) => pattern.test(body)) || hasProcessExecutionCall(body) || /^(?:write|recordHistory|startDashboard)\b/.test(name);
+function hasInvariantInterfaceSignal(codeLines: string[], declaration: CommentedDeclaration): boolean {
+  // Method parameters are written like members, so drop them first.
+  const members = declarationBlockText(codeLines, declaration.line).replace(/\([^()]*\)/g, "()").matchAll(/(?:^|[{;,])\s*(?:readonly\s+)?(\w+)\??\s*:/gm);
+  return [...members].some((member) => CONTRACT_FIELD_NAMES.has(member[1] ?? ""));
 }
 
 /**
- * Detects child-process execution calls inside masked function body text so literal contents cannot count as process calls.
- * Matches `exec`, `execFile`, or `spawn` (including `Sync` forms) when unprefixed or qualified with `child_process`, `childProcess`, or `cp`.
+ * Collects the lines of the interface that starts at `line`.
  *
- * @param body - Masked function body searched while excluding member calls such as `/re/.exec(line)`.
- * @returns `true` for a qualifying process-execution call, or `false` when no match qualifies.
- */
-function hasProcessExecutionCall(body: string): boolean {
-  for (const match of body.matchAll(/\b(?:(child_process|childProcess|cp)\.)?(?:exec|execFile|spawn)(?:Sync)?\s*\(/g)) {
-    if (match[1] !== undefined || body[(match.index ?? 0) - 1] !== ".") {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Searches both the callable name and body for vocabulary tied to the analyser's stable contracts.
- * Matches terms such as `fingerprint`, `schemaVersion`, `baseline`, `AnalysisReport`, `Finding`, `deterministic`, `dedupe`, and `sort`.
- *
- * @param block - Function block supplying the symbol name and code body to scan.
- * @returns `true` on a case-insensitive contract signal match so the caller can check the comment for an invariant marker.
- */
-function hasInvariantFunctionSignal(block: FunctionBlock): boolean {
-  const signalText = [block.name, block.codeBody].join("\n");
-  return /\b(?:fingerprint|schemaVersion|baseline|AnalysisReport|Finding|stable sort|deterministic|dedupe|sort)\b/i.test(signalText);
-}
-
-/**
- * Checks whether `declaration.name` or its interface block text contains public-contract vocabulary.
- * A match makes the interface eligible for an invariant-documentation check.
- *
- * @param lines - Full file lines from which the interface declaration block is extracted.
- * @param declaration - Interface declaration metadata providing the name and starting line number.
- * @returns `true` when the interface name or body references contract terms such as `fingerprint`, `baseline`, `report`, or `deterministic`.
- */
-function hasInvariantInterfaceSignal(lines: string[], declaration: CommentedDeclaration): boolean {
-  const blockText = declarationBlockText(lines, declaration.line);
-  const signalText = `${declaration.name}\n${blockText}`;
-  return /\b(?:fingerprint|schemaVersion|baseline|report|Finding|AnalysisReport|Baseline|stable|deterministic)\b/i.test(signalText);
-}
-
-/**
- * Collects declaration lines starting at `line` until the closing `}` line for interface vocabulary checks.
- *
- * @param lines - Full array of source lines for the file.
+ * @param codeLines - File lines with comments and strings masked, so a brace in either cannot end the interface.
  * @param line - One-based line number where the declaration starts.
- * @returns Joined slice of lines from `line` through the first trimmed `}` line, inclusive.
+ * @returns Lines from `line` to the first that holds only a closing brace or balances the braces, whichever comes first.
  */
-function declarationBlockText(lines: string[], line: number): string {
-  const start = Math.max(0, line - 1);
+function declarationBlockText(codeLines: string[], line: number): string {
   const collected: string[] = [];
-  for (let index = start; index < lines.length; index += 1) {
-    const current = lines[index] ?? "";
+  let openBraces = 0;
+  for (let index = Math.max(0, line - 1); index < codeLines.length; index += 1) {
+    const current = codeLines[index] ?? "";
     collected.push(current);
-    if (current.trim() === "}") {
+    openBraces += current.split("{").length - current.split("}").length;
+    // The balance check stops a one-line interface before the next declaration.
+    if (current.trim() === "}" || current.includes("}") && openBraces <= 0) {
       break;
     }
   }

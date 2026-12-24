@@ -338,7 +338,7 @@ test("missing-side-effect-doc treats JSDoc and // runs identically", () => {
   const sideEffectBody = `export function persistMarker(path: string): void {
   writeFileSync(path, "{}");
 }`;
-  const silentComment = commentStyleVariants(["Stores the run marker for later comparison."], sideEffectBody);
+  const silentComment = commentStyleVariants(["Prepares the run marker for later comparison."], sideEffectBody);
   assert.equal(enabledRuleFindings(silentComment.jsdoc, "docs.missing-side-effect-doc").length, 1);
   assert.equal(enabledRuleFindings(silentComment.lineRun, "docs.missing-side-effect-doc").length, 1);
 
@@ -372,17 +372,17 @@ test("missing-side-effect-doc does not read a regular expression's exec as proce
     "import { exec, execFileSync } from \"node:child_process\";",
     "import * as cp from \"node:child_process\";",
     "",
-    "/** Runs the configured build step. */",
+    "/** Handles the configured build step. */",
     "export function runBuild(command: string): void {",
     "  exec(command);",
     "}",
     "",
-    "/** Runs the configured lint step. */",
+    "/** Handles the configured lint step. */",
     "export function runLint(command: string): void {",
     "  cp.execSync(command);",
     "}",
     "",
-    "/** Runs the configured test step. */",
+    "/** Handles the configured test step. */",
     "export function runTests(command: string): Buffer {",
     "  return execFileSync(command);",
     "}",
@@ -524,6 +524,18 @@ function factory() {
 }`;
   const warnings = ruleFindings(source, "docs.missing-error-behavior-doc");
   assert.deepEqual(warnings.map((row) => row.symbol).sort(), ["cleanup", "finish", "read", "retry"]);
+});
+
+test("throw documentation is not asked of a test, but still applies to its helpers", () => {
+  // Only the runner calls a test, so nobody reads its @throws tag. A helper in the same file has callers.
+  const source = `// Rejects a redirected target.
+it("rejects redirected targets", () => {
+  try { select(); } catch (error) { throw error; }
+});
+// Points the runner at a disposable folder.
+function buildTarget(): never { throw Error(); }`;
+  const warnings = ruleFindings(source, "docs.missing-error-behavior-doc", "target.test.ts");
+  assert.deepEqual(warnings.map((row) => row.symbol), ["buildTarget"]);
 });
 
 test("missing function comments ask about escaping errors only", () => {
