@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.8.0 - 2026-12-20
+## v0.8.0 - 2026-12-24
 
 ### Added
 
@@ -30,6 +30,8 @@
 - `hook --diff` no longer reports old findings as new when all of them are in one package of a monorepo and that package's manifest is one of the files.
 - Diff scans now check changed files that you name through a symlink. They used to report no findings for these files.
 - `analyse --diff -` and `hook --diff -` now exit with code `2` for a reversed Git patch (`git diff -R`). Its line numbers may not match your files. Pipe the patch without `-R`, or swap the two revisions.
+- `analyse --diff -` and `hook --diff -` now exit with code `2` if the patch names an added or deleted file without its content, as `git diff -D` does for deletions. Pipe the patch without `-D`. Empty files still pass.
+- `analyse --diff -` and `hook --diff -` now exit with code `2` for a patch made with Git's `diff.mnemonicPrefix` setting. It used to pass without reporting anything. Pipe `git diff --src-prefix=a/ --dst-prefix=b/` instead.
 - `hook --report-size-crossings` now rejects `^!`, `^@`, and `^-` range shorthands as `usage-error` and fails closed when `bounded-deep-scan` skips structural analysis.
 - Diff-narrowed concentration analysis now accounts for deleted production files outside explicit target paths.
 

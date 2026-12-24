@@ -19,7 +19,9 @@ Your config and `gruff.baseline.v3` baseline from `0.7.0` still load, and JSON s
 
 - **BREAKING: some file names stop a scan.** A source path with a drive prefix such as `C:`, or a literal backslash on Linux or macOS, exits with code `2`. Rename the file or exclude it with `paths.ignore`, where you write a backslash in the name as `/`.
 - **BREAKING: links out of the project stop a diff scan.** With `--diff` or `--since`, a path that links to source files outside the project exits with code `2`. Pass the real path instead.
+- **BREAKING: moved files are checked in full.** `analyse --diff`, `analyse --since` and `hook --diff` report every finding in a file that you move or rename without editing, so a gate that used to pass can now fail. If you use a baseline, regenerate it after the move to accept the old findings.
 - **A reversed patch exits with code `2`.** `--diff -` refuses the output of `git diff -R`, because its line numbers may not match your files. Pipe the patch without `-R`, or swap the two revisions. Gruff cannot recognise a reversed patch made with `--no-prefix`.
+- **Two more kinds of patch exit with code `2`.** `--diff -` refuses a patch that names an added or deleted file without its content, as `git diff -D` does for deletions. It also refuses a patch made with `diff.mnemonicPrefix`. Pipe the patch without `-D`, and with `--src-prefix=a/ --dst-prefix=b/`.
 - **A source file with a NUL byte fails a diff scan.** Diff scans now read files that Git marks as binary, and exit with code `2` for one that contains a NUL byte.
 - **`--profile security` and `--profile default` are built in.** To load a profile file with one of these names, give its path, such as `./security.yaml`.
 
@@ -104,13 +106,13 @@ Upgrade with `npm install --save-dev @blundergoat/gruff-ts@^0.8.0`.
 
 ## Rolling back
 
-If now is not the right time to upgrade, pin the `0.5` line:
+If now is not the right time to upgrade, pin the line you came from:
 
 ```bash
-npm install --save-dev @blundergoat/gruff-ts@~0.5
+npm install --save-dev @blundergoat/gruff-ts@~0.7
 ```
 
-Keep your original `0.5` config and baseline files - `0.5` still reads them, and `0.6.0`'s migration commands will still convert them when you return.
+Use `@~0.6` or `@~0.5` if you came from one of those. Keep the config and baseline files you had before the upgrade: the version that wrote them still reads them, and the migration commands still convert `0.5` files when you return.
 
 ## Reporting an upgrade regression
 
