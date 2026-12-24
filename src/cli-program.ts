@@ -3,7 +3,7 @@
 // Use analyse for individual findings, summary for overall patterns, and report for an artifact to share.
 // Machine-readable output carries the same run status that automation receives from the process.
 import { Command, Help, InvalidArgumentError } from "commander";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readSync, writeFileSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { cwd } from "node:process";
@@ -17,7 +17,7 @@ import { ConfigLoadError } from "./config-load-error.ts";
 import { loadConfig, minimumSeverityFor } from "./config.ts";
 import { VERSION } from "./constants.ts";
 import { startDashboard } from "./dashboard.ts";
-import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, type HookExitGate } from "./hook-contract.ts";
+import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, resolveSizeCommit, type HookExitGate } from "./hook-contract.ts";
 import { promptYesNo, shouldPromptForInit, writeDefaultConfig } from "./init-config.ts";
 import { migrateConfigText } from "./migrate-config.ts";
 import { renderReport, renderSummary, renderSummaryJson } from "./report-renderers.ts";
@@ -26,9 +26,8 @@ import { exitFor, summarize } from "./scoring.ts";
 import { applyDisplaySelectors, isExecutionRequested, validateDisplaySelectors, type DisplaySelectors } from "./selectors.ts";
 import type { AnalysisOptions, AnalysisReport, Confidence, DeepScanBudgetOverride, ExecutionSelectors, MinimumSeverityCommand, Severity } from "./types.ts";
 
-type HookAnalysisViews = { currentReport: AnalysisReport; scopedReport: AnalysisReport };
 type AnalyseRunner = ((options: AnalysisOptions) => AnalysisReport) & {
-  hookViews?: (currentOptions: AnalysisOptions, scopedOptions: AnalysisOptions, hasChangedRegion: boolean) => HookAnalysisViews;
+  hookViews?: typeof import("./analyser.ts").analyseHookReports;
 };
 
 // The `report` command intentionally rejects `--baseline` because its output is meant to reflect
@@ -49,6 +48,7 @@ const SCAN_TIMEOUT_DESCRIPTION = "Parsed and accepted for cross-port compatibili
 // Shared `--profile` flag help for analyse/report/summary/dashboard. The value is a built-in profile
 // name or a profile file path; it overrides any config-file `profile:` block (CLI wins, per ADR-010).
 const PROFILE_OPTION_DESCRIPTION = "Apply a built-in profile (gruff.minimal, gruff.recommended, gruff.strict) or a profile file path. Overrides a config-file profile:.";
+const FAMILY_PROFILE_DESCRIPTION = `Use default for configured rules or security to run and score only security and sensitive-data. ${PROFILE_OPTION_DESCRIPTION}`;
 
 /**
  * Writes output to stdout unless suppressed by the program's flags, ensuring a trailing newline.
@@ -349,7 +349,7 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .argument("[paths...]", "Files or directories to analyse.")
     .option("--config <path>", "Path to a gruff YAML config file.")
     .option("--no-config", "Skip auto-applying the default .gruff-ts.yaml file for this run.")
-    .option("--profile <spec>", PROFILE_OPTION_DESCRIPTION)
+    .option("--profile <spec>", FAMILY_PROFILE_DESCRIPTION)
     .option("--deep-scan-budget <lines:bytes|off>", "Override both deep-scan bounds as LINES:BYTES, or disable the budget with off.", parseDeepScanBudget)
     .option("--format <format>", "Output format: text, json, html, markdown, github, hotspot, or sarif.", parseAnalyseFormat, "text")
     .option("--fail-on <severity>", "Finding severity that fails the run: advisory, warning, error, or none.", parseFailOn, "advisory")
@@ -387,7 +387,7 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
       await runWithConfigErrorHandling(async () => {
         // Validate display selector names before scanning so a typo exits 2 without writing a baseline or running analysis.
         validateDisplaySelectors(displaySelectorsFrom(rawOptions));
-        const baseOptions = normalizeOptions(paths, rawOptions, { shouldAllowBaselineFlag: true });
+        const baseOptions = normalizeOptions(paths, familyProfileOptions(rawOptions), { shouldAllowBaselineFlag: true });
         const configured = configuredSeverities(baseOptions, "analyse", command);
         const options = configured.options;
         await maybePromptInitConfig(program, projectRootFromTargets(options.paths), promptOptionsFromAnalysis(options));
@@ -431,6 +431,7 @@ function registerCheckIgnoreCommand(program: Command): void {
 
 /**
  * Registers `hook` for coding agents to review an edit and apply a project gate using the JSON response.
+ * Validate selectors before reading the diff because a refused comparison must never read stdin or fall back to a full scan.
  * Invariant: a refused input or missing required baseline produces an envelope and exit 2; config failures include a suggested next step.
  *
  * @param program - root command that receives the `hook` subcommand
@@ -439,12 +440,13 @@ function registerCheckIgnoreCommand(program: Command): void {
  * @throws {unknown} - from the registered action when the caught failure is not an Error.
  */
 function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void {
-  program
-    .command("hook")
+  const hook = program.command("hook");
+  hook
     .description("Run the gruff agent-hook contract and emit gruff.hook.v2 JSON.")
     .argument("[paths...]", "Files or directories to analyse.")
     .option("--format <format>", "Output format: json.", parseHookFormat, "json")
     .option("--capabilities", "Print gruff.hook.v2 capability metadata and exit.")
+    .option("--report-size-crossings", "Report oversized functions entering the upper band with --diff working-tree or a commit ref.")
     .option("--fail-on <severity>", "Finding severity that blocks the edit: advisory, warning, error, or none. The hook default of none keeps findings advisory.", parseFailOn, "none")
     .option("--min-confidence <confidence>", "Lowest analyser confidence that may block the edit: low, medium, or high.", parseConfidence, "low")
     .option("--fail-on-new", "Block the edit when a finding the applied baseline calls new is published.")
@@ -456,6 +458,8 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
     .option("--changed-ranges <ranges>", "Filter hook findings to changed regions, for example 3-3,8-10.")
     .option("--since <ref>", "Filter hook findings to regions changed against a git base ref and compare against that ref.")
     .option("--diff [mode]", "Filter hook findings to changed regions. Use working-tree, staged, unstaged, a base ref, or - for unified diff on stdin.")
+    // Commander keeps the last value. Count parsed options so a second --diff cannot hide an incompatible selector.
+    .on("option:diff", () => hook.setOptionValue("diffCount", Number(hook.getOptionValue("diffCount") ?? 0) + 1))
     .option("--baseline <path>", "Compare hook findings against a gruff baseline JSON file using stableIdentity.")
     .option("--fail-on-diagnostics", "Exit 1 when parse diagnostics affect the analysed change; the default reports them in-band with exit 0. An unreadable input always exits 2.")
     .action((paths: string[], rawOptions: Record<string, unknown>) => {
@@ -466,6 +470,11 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
         return;
       }
       try {
+        if (rawOptions.reportSizeCrossings === true && !validSizeComparison(rawOptions, paths)) {
+          writeCommandOutput(program, renderHookFatal("usage-error", "--report-size-crossings requires only --diff working-tree or a commit ref."));
+          process.exitCode = USAGE_EXIT_CODE;
+          return;
+        }
         const scopedOptions = hookScopedOptions(paths, rawOptions);
         const outsideTarget = targetOutsideLaunchDirectory(scopedOptions.paths);
         // A request naming several files must be launched from a directory containing them all.
@@ -481,12 +490,21 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
           process.exitCode = USAGE_EXIT_CODE;
           return;
         }
+        const sizeCommit = rawOptions.reportSizeCrossings === true
+          ? resolveSizeCommit(projectRootFromTargets(scopedOptions.paths), scopedOptions.diff ?? "")
+          : undefined;
+        // Keep working-tree mode so untracked files stay in scope. Pin the commit separately so a moving HEAD cannot change the comparison.
+        if (sizeCommit) {
+          if (scopedOptions.diff === "working-tree") scopedOptions.workingTreeCommit = sizeCommit;
+          else scopedOptions.diff = sizeCommit;
+        }
         const currentOptions = hookCurrentOptions(scopedOptions);
         const rendered = renderHookReport(runAnalyse, {
           currentOptions,
           scopedOptions,
           ...baseline,
           ...hookDiffBase(scopedOptions),
+          ...(sizeCommit ? { sizeCommit } : {}),
           hasChangedRegion: hasHookChangedRegion(scopedOptions),
         });
         writeCommandOutput(program, rendered);
@@ -696,7 +714,7 @@ function registerReportCommand(program: Command, runAnalyse: AnalyseRunner): voi
     .option("--output <path>", "Write report to a file.")
     .option("--config <path>", "Path to a gruff YAML config file.")
     .option("--no-config", "Skip auto-applying the default .gruff-ts.yaml file for this run.")
-    .option("--profile <spec>", PROFILE_OPTION_DESCRIPTION)
+    .option("--profile <spec>", FAMILY_PROFILE_DESCRIPTION)
     .option("--deep-scan-budget <lines:bytes|off>", "Override both deep-scan bounds as LINES:BYTES, or disable the budget with off.", parseDeepScanBudget)
     .option("--fail-on <severity>", "Finding severity that fails the run: advisory, warning, error, or none.", parseFailOn, "none")
     .option("--include-ignored", "Include files under default and Git ignored paths; config ignores still apply.")
@@ -709,7 +727,7 @@ function registerReportCommand(program: Command, runAnalyse: AnalyseRunner): voi
       }
       await runWithConfigErrorHandling(async () => {
         const format = rawOptions.format === "json" ? "json" : "html";
-        const baseOptions = normalizeOptions(paths, { ...rawOptions, format }, { shouldAllowBaselineFlag: false });
+        const baseOptions = normalizeOptions(paths, familyProfileOptions({ ...rawOptions, format }), { shouldAllowBaselineFlag: false });
         const { options, displayFloor } = configuredSeverities(baseOptions, "report", command);
         await maybePromptInitConfig(program, projectRootFromTargets(options.paths), promptOptionsFromAnalysis(options));
         const report = runAnalyse(options);
@@ -858,6 +876,7 @@ function collectSelectorList(rawValue: string, previous: string[]): string[] {
  */
 function executionSelectorsFrom(rawOptions: Record<string, unknown>): ExecutionSelectors {
   return {
+    ...(rawOptions.securityProfile === true ? { securityProfile: true } : {}),
     includeRules: selectorList(rawOptions.includeRule),
     excludeRules: selectorList(rawOptions.excludeRule),
     includePillars: selectorList(rawOptions.includePillar),
@@ -1107,11 +1126,26 @@ function assertFullScanHistoryOptions(rawOptions: Record<string, unknown>): void
   // Execution selectors score only a subset of the rule catalogue and cannot append to full-scan trend history.
   if (isExecutionRequested(executionSelectorsFrom(rawOptions))) {
     throw new ConfigLoadError(
-      "`--history-file` requires a full scan and cannot be combined with `--include-rule`, `--exclude-rule`, `--include-pillar`, or `--exclude-pillar`.",
+      "`--history-file` requires a full scan and cannot be combined with `--profile security`, `--include-rule`, `--exclude-rule`, `--include-pillar`, or `--exclude-pillar`.",
       "Remove the execution selector option, or omit `--history-file` for this partial-catalogue scan.",
       false,
     );
   }
+}
+
+/**
+ * Size comparisons must use one `--diff` so the changed lines and earlier function lengths share a single base commit.
+ * Reject incompatible selectors before normalization can read stdin.
+ *
+ * @param options - Original CLI options, including the selector and baseline flags.
+ * @param paths - Positional arguments, which can include the stdin marker.
+ * @returns True for a compatible working-tree or single-revision request. resolveSizeCommit verifies that the revision exists.
+ */
+function validSizeComparison(options: Record<string, unknown>, paths: string[]): boolean {
+  const mode = options.diff === true ? (paths[0] === "-" ? "-" : "working-tree") : options.diff;
+  return options.diffCount === 1 && typeof mode === "string" && !/\.\.|\^(?:[!@]|-[0-9]*)$/u.test(mode) && !["", "-", "unstaged", "staged"].includes(mode)
+    && options.baseline === undefined && options.changedRanges === undefined && options.since === undefined
+    && options.diffBase === undefined && options.failOnNew !== true;
 }
 
 /**
@@ -1197,6 +1231,20 @@ function configOption(rawOptions: Record<string, unknown>): Partial<Pick<Analysi
 }
 
 /**
+ * Resolve family names before treating a CLI profile as a local file.
+ *
+ * @param rawOptions - analyse or report options from Commander
+ * @returns Options preserving project profiles for default and applying security as an execution restriction.
+ */
+function familyProfileOptions(rawOptions: Record<string, unknown>): Record<string, unknown> {
+  const { profile, ...rest } = rawOptions;
+  if (profile === "security") {
+    return { ...rest, securityProfile: true };
+  }
+  return profile === "default" ? rest : rawOptions;
+}
+
+/**
  * Extracts a string profile specifier, omitting the key when absent so config-file selection can supply it.
  *
  * @param rawOptions - parsed CLI flags checked for a string `profile` value
@@ -1259,6 +1307,29 @@ function newDebtExitCode(report: AnalysisReport, rawOptions: Record<string, unkn
 }
 
 /**
+ * Reads the whole patch from standard input. Node leaves a pipe non-blocking, so a read can fail before a slow `git diff` has written anything.
+ *
+ * @returns Patch text up to the end of input.
+ * @throws {Error} When standard input cannot be read for any other reason.
+ */
+function readPatchFromStdin(): string {
+  const chunks: Buffer[] = [];
+  const buffer = Buffer.alloc(65_536);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      const length = readSync(0, buffer);
+      if (length === 0) return Buffer.concat(chunks).toString("utf8");
+      chunks.push(Buffer.from(buffer.subarray(0, length)));
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EAGAIN")) throw error;
+      // The producer is still running. Sleep briefly so that waiting for it does not use a whole processor core.
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+}
+
+/**
  * Resolves `--diff` and `--diff-base`, reading the patch from stdin for `-` unless `--changed-ranges` already supplied the lines.
  *
  * A nonempty `--diff-base` wins over `--diff`, and any value other than `-` is marked as an explicit Git ref.
@@ -1276,19 +1347,19 @@ function diffOption(paths: string[], rawOptions: Record<string, unknown>): { pat
   if (typeof diffBase === "string" && diffBase.length > 0) {
     // `--diff-base -` reads the patch from stdin unless --changed-ranges already supplied the changed lines.
     if (diffBase === "-") {
-      return { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readFileSync(0, "utf8") } : { diff: "-" } };
+      return { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readPatchFromStdin() } : { diff: "-" } };
     }
     return { paths, options: { diff: diffBase, isDiffExplicitRef: true } };
   }
   // A string value came from forms such as `analyse --diff staged`, `analyse --diff main`, or `analyse --diff -`.
   if (typeof rawOptions.diff === "string") {
     return rawOptions.diff === "-"
-      ? { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readFileSync(0, "utf8") } : { diff: "-" } }
+      ? { paths, options: shouldReadStdin ? { diff: "-", diffPatch: readPatchFromStdin() } : { diff: "-" } }
       : { paths, options: { diff: rawOptions.diff } };
   }
   // In `analyse --diff - src/app.ts`, Commander parses `--diff` as bare `true` and leaves `-` as the first positional path.
   if (rawOptions.diff === true && paths[0] === "-") {
-    return { paths: paths.slice(1), options: shouldReadStdin ? { diff: "-", diffPatch: readFileSync(0, "utf8") } : { diff: "-" } };
+    return { paths: paths.slice(1), options: shouldReadStdin ? { diff: "-", diffPatch: readPatchFromStdin() } : { diff: "-" } };
   }
   // Bare `analyse --diff` with no mode compares uncommitted working-tree changes; omitting `--diff` runs a full scan.
   return rawOptions.diff === true ? { paths, options: { diff: "working-tree" } } : { paths, options: {} };

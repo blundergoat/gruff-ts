@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.8.0 - 2026-12-24
+
+### Added
+
+- `hook --report-size-crossings` reports oversized functions that reach the upper size band. Use a single diff selector. Revision ranges and repeated `--diff` options exit with code `2`.
+- `analyse` and `report` accept `--profile security` to run and score only security and sensitive-data rules. `--profile default` preserves the configured selection. Use a path such as `./default.json` or `./security.yaml` to load a profile file.
+- JSON analysis reports list the files counted in `paths.analysedFiles` under `paths.extensions.ts.paths.scanned`.
+
+### Changed
+
+- **BREAKING:** Gruff rejects project-relative source paths starting with a drive prefix such as `C:` and, on POSIX, paths containing a literal backslash. Rename or exclude these files because normalising their paths can merge distinct files in reports.
+- **BREAKING:** `analyse` and `hook` now exit with code `2` if you use `--diff` or `--since` with a path that links to source files outside the project. They used to report no findings without checking the changes. Pass the real path instead. Links that hold only ignored or unsupported files still pass.
+- **BREAKING:** `analyse --diff`, `analyse --since` and `hook --diff` now report every finding in a file that you move or rename without editing. A gate that used to pass can now fail. If you use a baseline, regenerate it after the move to accept the old findings.
+- `gruff-ts init` now seeds `paths.ignore` with local agent-tooling globs (`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, `.goat-flow/**`), leaving `.github/**` unignored so workflow security rules run. Existing `paths.ignore` entries stay preserved on `init --force`.
+
+### Fixed
+
+- Diff scans now check source files that Git marks as binary. If a file contains a NUL byte, `analyse` and `hook` report it and exit with code `2`.
+- When a diff selects files, hooks can flag an unchanged module whose share grows as another file shrinks or disappears. A deletion-only diff that selects no files returns no findings.
+- Selective scans leave reviews for skipped rules unresolved. Generating a baseline with a diff saves the full review and reports only the files selected by the diff.
+- Plain comments can describe the return value directly. A `@returns` tag outside JSDoc still gets a warning. When plain prose needs both parameter and return tags, Gruff now requests both together.
+- Internal function documentation checks skip method signatures in types. The `@throws` check and missing-comment advice ignore locally caught errors.
+- A parameter with the same name as an import no longer counts as a use of that import. The advice now explains how to preserve module side effects.
+- `analyse --diff -` and `hook --diff -` now resolve nested `--relative` and `--no-relative` patches (including from intermediate subdirectories and with per-root ignore checks), analyse pure rename-only destinations whole-file, reject invalid octal modes and malformed binary blocks, skip unrelated broken files on zero-match runs, and report diff-scoped `analysedFiles`.
+- `--diff -` now waits for a patch that arrives slowly. Before, `hook` exited with code `2` and `analyse` crashed.
+- Diff scans no longer exit with code `2` when Git's diff is larger than 1 MiB. Hooks also compare earlier versions of files over that size.
+- `analyse --format json` no longer crashes when an ignored file or a missing path starts with a drive prefix such as `C:`.
+- `hook --diff` no longer reports old findings as new when all of them are in one package of a monorepo and that package's manifest is one of the files.
+- Diff scans now check changed files that you name through a symlink. They used to report no findings for these files.
+- `analyse --diff -` and `hook --diff -` now exit with code `2` for a reversed Git patch (`git diff -R`). Its line numbers may not match your files. Pipe the patch without `-R`, or swap the two revisions.
+- `analyse --diff -` and `hook --diff -` now exit with code `2` if the patch names an added or deleted file without its content, as `git diff -D` does for deletions. Pipe the patch without `-D`. Empty files still pass.
+- `analyse --diff -` and `hook --diff -` now exit with code `2` for a patch made with Git's `diff.mnemonicPrefix` setting. It used to pass without reporting anything. Pipe `git diff --src-prefix=a/ --dst-prefix=b/` instead.
+- `hook --report-size-crossings` now rejects `^!`, `^@`, and `^-` range shorthands as `usage-error` and fails closed when `bounded-deep-scan` skips structural analysis.
+- Diff-narrowed concentration analysis now accounts for deleted production files outside explicit target paths.
+
 ## v0.7.0 - 2026-12-12
 
 ### Added

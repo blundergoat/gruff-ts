@@ -8,6 +8,8 @@ import { optionNumber, ruleEnabled, ruleSeverity, threshold } from "./config.ts"
 import { SCRIPT_FILE_EXTENSIONS, type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
 import { fileBaseName } from "./findings-helpers.ts";
+import { codeLineFlags, type ParsedScript } from "./parsed-script.ts";
+import { maskTemplateLiteralBodies } from "./source-text.ts";
 import type { Config, Finding, Severity } from "./types.ts";
 
 // Read-once snapshot of a discovered file for cross-file architecture rules. Stores only extracted
@@ -82,6 +84,53 @@ interface ArchitectureRuleOptions {
 }
 
 /**
+ * Check whether a source contributes to the production line total.
+ *
+ * @param file - discovered source with its project-relative name
+ * @returns True for production scripts.
+ */
+export function isProductionScript(file: SourceFile): boolean {
+  return file.isScript && isProductionSourcePath(file.displayPath);
+}
+
+/**
+ * Keep the scripts needed to detect import cycles and calculate each module's share of production code.
+ * A production file with no imports still contributes to the total line count.
+ *
+ * @param file - discovered file providing script classification and display path
+ * @param source - file text inspected for potential import or export syntax candidates
+ * @returns True for script files that are production code, tests, or import/export candidates; false for non-scripts or unrelated scripts.
+ */
+export function shouldRetainProjectSource(file: SourceFile, source: string): boolean {
+  return file.isScript && (isProductionSourcePath(file.displayPath) || isTestPath(file.displayPath) || hasImportSyntaxCandidate(source));
+}
+
+/**
+ * Build compact project-index data for a retained script, pre-extracting import statements from template-masked lines
+ * so template fixture text cannot become graph edges and large scans do not retain full file line arrays.
+ *
+ * @param file - retained source file metadata
+ * @param source - raw UTF-8 source text scanned for import statements and code lines
+ * @param parsed - optional script parse used to exclude decorator text from the code-line count; without it, decorator-only lines count
+ * @returns Compact ProjectSource carrying pre-extracted import statements and substantive code-line count.
+ */
+export function projectSource(file: SourceFile, source: string, parsed?: ParsedScript): ProjectSource {
+  const statements = hasImportSyntaxCandidate(source) ? extractImportStatements(maskTemplateLiteralBodies(source).split(/\r?\n/)) : [];
+  return { file, importStatements: statements, codeLineCount: codeLineFlags(source, parsed).filter(Boolean).length };
+}
+
+/**
+ * Cheap prefilter for files that might contain real import/export edges or fixture strings that mention them.
+ * False positives are acceptable; false negatives would drop graph edges.
+ *
+ * @param source - raw source text checked for import or from substrings
+ * @returns True when source contains `import` or `from`; false otherwise.
+ */
+function hasImportSyntaxCandidate(source: string): boolean {
+  return source.includes("import") || source.includes("from");
+}
+
+/**
  * Copies and sorts discovered sources by display path without reordering the input array so cross-file rules share a deterministic view.
  *
  * @param projectSources - discovered source snapshots to sort and index
@@ -117,7 +166,7 @@ export function analyseArchitectureRules(index: ProjectIndex, config: Config, fi
 }
 
 export const CIRCULAR_IMPORT_RULE_ID = "design.circular-import";
-const LARGE_MODULE_CONCENTRATION_RULE_ID = "design.large-module-concentration";
+export const LARGE_MODULE_CONCENTRATION_RULE_ID = "design.large-module-concentration";
 
 /**
  * Records one finding for each cyclic runtime-import component in deterministic `importCycles` order, skipping components without an anchor.
@@ -184,7 +233,7 @@ function circularImportLine(index: ProjectIndex, anchorPath: string, cycle: Impo
  * @param findings - destination for the finding if the largest file qualifies
  * @returns Nothing. Appends a finding only when the project and largest file meet the rule's conditions.
  */
-function analyseLargeModuleConcentration(index: ProjectIndex, config: Config, findings: Finding[]): void {
+export function analyseLargeModuleConcentration(index: ProjectIndex, config: Config, findings: Finding[]): void {
   const candidate = largeModuleCandidate(index, largeModuleThresholds(config));
   if (!candidate) {
     return;

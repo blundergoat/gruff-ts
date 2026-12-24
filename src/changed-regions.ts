@@ -1,12 +1,29 @@
 // Selects the findings that belong to a user's Git changes, patch, or explicit line ranges.
 //
 // Use `analyse --diff staged` to review the next commit, or `--changed-ranges` for specific lines.
-// A full scan supplies context for findings that span functions, files, or imports.
+// The analyser can read unchanged files for project context without counting them as changed.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { cwd } from "node:process";
 import { functionBlocks } from "./blocks.ts";
-import type { SourceFile } from "./discovery.ts";
+import {
+  consumeBinaryBlocks,
+  decodeGitPath,
+  diffPath,
+  INVALID_PATCH_MESSAGE,
+  isBinaryMarker,
+  isMnemonicPrefixGitHeader,
+  reversedGitHeaderPaths,
+  isSafeRelativePatchPath,
+  isValidGitMode,
+  parseGitHeaderPaths,
+  sameGitHeaderPath,
+  stepMetadataHeader,
+} from "./changed-regions-binary.ts";
+import { displayPath, linkedFileNames, pathLeavingProject, pathMatches, type SourceFile } from "./discovery.ts";
 import type { ParsedScript } from "./parsed-script.ts";
 import { maskNonCode } from "./source-text.ts";
 import type { AnalysisOptions, ChangedScopeMode, Finding, RunDiagnostic } from "./types.ts";
@@ -30,14 +47,16 @@ export interface ChangedRange {
   end: number;
 }
 
-// Complete changed-region filter state used after the full report is generated.
+// The analyser uses this selection to narrow the files it reads and then filter findings by file, symbol or line.
 export interface ChangedRegionScope {
   mode: ChangedScopeMode;
   rangesByFile: Map<string, ChangedRange[]>;
   wholeFiles: Set<string>;
-  // Every file that appears in the diff, including deletion-only files that contribute no target-side
-  // ranges. `file` scope keeps all findings in any changed file, so it consults this set, not ranges.
+  // A file that only lost lines still belongs in file scope even though it has no new lines to match.
+  // A deleted file has no destination and contributes only its prior path to removedFiles.
   changedFiles: Set<string>;
+  /** Prior paths of deletions and renames, used only to reconstruct project-level comparisons. */
+  removedFiles?: Set<string>;
   explicitRanges?: ChangedRange[];
 }
 
@@ -59,15 +78,22 @@ interface DeclarationRegion {
 // Mutable state for the current file while walking a unified diff line by line.
 interface DiffParseState {
   currentFile: string | undefined;
-  isNewFile: boolean;
+  wholeFile: boolean;
+  sectionDeleted: boolean;
+  renameTarget: string | undefined;
   targetLine: number | undefined;
   prefix: string;
+  prependPrefix: string;
   oldLinesRemaining: number;
   newLinesRemaining: number;
   gitHeader: string | undefined;
   filePair: boolean;
-  oldPath: boolean;
+  // Hold the source path between the --- and +++ headers in case the destination is /dev/null.
+  oldPath: string | undefined;
+  // A section can still need a path or hunk even when no earlier metadata promised a content change.
   pending: boolean;
+  // Only an addition or deletion can finish with an empty blob ID. An edit still needs a hunk or binary marker.
+  pendingContent: "addition" | "deletion" | "edit" | undefined;
   change: boolean;
 }
 
@@ -83,21 +109,27 @@ const PROJECT_RELATIONSHIP_RULE_IDS = new Set(["design.circular-import"]);
  *
  * @param options - Analysis options carrying changed-range, patch, `--since`, `--diff`, and scope selectors.
  * @param projectRoot - Working directory used when running Git comparisons; defaults to the current working directory.
+ * @param ignoredPaths - Config exclusions that also apply to disk reads for nested patch resolution.
  * @returns Scope describing the requested changes, or undefined when the user asks for a full scan.
  * @throws {ChangedRegionError} When a range, patch input, or Git comparison cannot be read.
  */
-export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()): ChangedRegionScope | undefined {
+export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd(), ignoredPaths: string[] = []): ChangedRegionScope | undefined {
   // Editor integrations can specify the exact line ranges the user edited.
   if (options.changedRanges !== undefined) {
     return { mode: options.changedScope, rangesByFile: new Map(), wholeFiles: new Set(), changedFiles: new Set(), explicitRanges: parseChangedRanges(options.changedRanges) };
   }
   // An empty supplied patch means nothing changed and still takes priority over Git selectors; text that is not a patch is refused.
   if (options.diffPatch !== undefined) {
-    return parseUnifiedDiff(options.diffPatch, options.changedScope, { prefix: options.diffPatch.trim() ? gitPrefix(projectRoot) : "" });
+    const trimmed = options.diffPatch.trim();
+    if (trimmed) {
+      assertStdinPatchPathsSafe(options.diffPatch);
+    }
+    const mapping = trimmed ? resolveStdinPathMapping(options.diffPatch, projectRoot, ignoredPaths) : { prefix: "", prependPrefix: "" };
+    return nameLinkedFilesAsTyped(parseUnifiedDiff(options.diffPatch, options.changedScope, mapping), options.paths, projectRoot);
   }
   // A commit range lets a user see findings introduced since a known revision; `--since` always names a Git ref, never a diff mode keyword.
   if (options.since) {
-    return gitDiffScope(options.since, options.changedScope, projectRoot, false);
+    return nameLinkedFilesAsTyped(gitDiffScope(options.since, options.changedScope, projectRoot, false), options.paths, projectRoot);
   }
   // A named diff compares the requested part of the checkout, unless `--diff-base` explicitly named a Git ref.
   if (options.diff) {
@@ -105,9 +137,45 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
     if (options.diff === "-") {
       throw new ChangedRegionError("--diff - requires diffPatch input; the CLI reads stdin before analysis.");
     }
-    return gitDiffScope(options.diff, options.changedScope, projectRoot, options.isDiffExplicitRef !== true);
+    return nameLinkedFilesAsTyped(gitDiffScope(options.diff, options.changedScope, projectRoot, options.isDiffExplicitRef !== true, options.workingTreeCommit), options.paths, projectRoot);
   }
   return undefined;
+}
+
+/**
+ * Gives each changed file that a requested path reaches through a link the name the scan reports it under.
+ * Git and patches list only real names, so without this a linked file would pass with its changes unchecked.
+ *
+ * @param scope - Changes read from Git or a patch. Mutated to add the linked names beside the real ones.
+ * @param paths - Requested scan paths, which may name a link or go through one.
+ * @param projectRoot - Scan root that both kinds of name are relative to.
+ * @returns The same scope.
+ */
+function nameLinkedFilesAsTyped(scope: ChangedRegionScope, paths: string[], projectRoot: string): ChangedRegionScope {
+  for (const [linkedName, file] of linkedFileNames(projectRoot, paths, [...scope.changedFiles])) {
+    const ranges = scope.rangesByFile.get(file);
+    scope.changedFiles.add(linkedName);
+    if (scope.wholeFiles.has(file)) scope.wholeFiles.add(linkedName);
+    if (ranges) scope.rangesByFile.set(linkedName, ranges);
+  }
+  return scope;
+}
+
+/**
+ * Refuses a diff scan that would read a file through a link leaving the project. Neither Git nor a patch lists its changes under a project name,
+ * so the scan would pass a changed file that nobody checked. An ignored or unsupported file is never scanned and leaves no such gap.
+ *
+ * @param files - Discovered files before the diff narrows them.
+ * @param options - Scan options holding the requested paths and any supplied patch.
+ * @param projectRoot - Scan root that requested paths are relative to.
+ * @param scope - Resolved changes. An unscoped scan, explicit ranges and a patch that changes no files need no refusal.
+ * @returns Nothing. Returns cleanly when every scanned path stays inside the project.
+ * @throws {ChangedRegionError} When a requested path named inside the project leads to a scanned file outside it.
+ */
+export function refuseLinksLeavingProject(files: SourceFile[], options: AnalysisOptions, projectRoot: string, scope: ChangedRegionScope | undefined): void {
+  if (!scope || scope.explicitRanges !== undefined || (options.diffPatch !== undefined && scope.changedFiles.size === 0)) return;
+  const path = pathLeavingProject(projectRoot, options.paths, files);
+  if (path !== undefined) throw new ChangedRegionError(`${path} links outside the project, so its changes cannot be read; pass its real path.`);
 }
 
 // Diagnostic types about one analysed file's content or readability, including a suppression comment that names an unknown rule.
@@ -463,9 +531,10 @@ function parseChangedRange(rawRange: string): ChangedRange {
  * @param changedScope - Attribution mode carried onto the resulting scope for downstream filtering.
  * @param projectRoot - Directory passed to Git so reported paths remain relative to the scan root.
  * @param allowDiffModes - true lets `staged`, `unstaged` and `working-tree` pick a mode; false (`--since`, `--diff-base`) reads them as Git refs
+ * @param workingTreeCommit - Pinned HEAD for a size comparison, omitted for ordinary working-tree diffs.
  * @returns Scope populated with changed files, whole files, and per-file hunk ranges.
  */
-function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot: string, allowDiffModes = true): ChangedRegionScope {
+function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot: string, allowDiffModes = true, workingTreeCommit?: string): ChangedRegionScope {
   /**
    * Runs `git diff` with paths relative to the selected project so a scan launched from a parent directory sees the right edits.
    * The user's Git config must not change the patch: a textconv driver diffs converted text, which can hide an edit or move its lines,
@@ -490,10 +559,11 @@ function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot:
     if (mode === "unstaged") {
       return readDiff([]);
     }
-    // A working-tree review uses `git diff HEAD` when HEAD exists so staged and unstaged edits share exact working-tree line numbers.
+    // Size comparisons reuse the commit pinned before scanning. Other working-tree reviews compare tracked files with HEAD.
+    // Before the first commit, Git reports staged and unstaged edits separately. Untracked files always need their own lookup.
     if (mode === "working-tree") {
-      const trackedScopes = hasGitHead(projectRoot)
-        ? [readDiff(["HEAD", "--"])]
+      const trackedScopes = workingTreeCommit || hasGitHead(projectRoot)
+        ? [readDiff([workingTreeCommit ?? "HEAD", "--"])]
         : [readDiff(["--cached"]), readDiff([])];
       return mergeScopes(
         [...trackedScopes, untrackedFileScope(changedScope, projectRoot)],
@@ -586,7 +656,9 @@ function hasGitHead(projectRoot: string): boolean {
 }
 
 // Git header lines that record a change without a text hunk: a new, deleted or mode-changed file, a rename or copy, or a binary file.
-const GIT_METADATA_PREFIXES = ["new file mode ", "deleted file mode ", "new mode ", "rename to ", "copy to ", "Binary files "];
+const GIT_METADATA_PREFIXES = ["new file mode ", "deleted file mode ", "new mode ", "rename to ", "copy to "];
+// Git can abbreviate the empty blob ID in either repository object format.
+const EMPTY_BLOBS = ["sha1", "sha256"].map(algorithm => createHash(algorithm).update("blob 0\0").digest("hex"));
 
 /**
  * Spawns Git in the selected scan directory to interpret repository-relative stdin headers.
@@ -602,7 +674,599 @@ function gitPrefix(projectRoot: string): string {
   }
 }
 
-const INVALID_PATCH = "stdin did not contain a unified diff with complete file headers and hunks; pipe the output of git diff, or nothing when there is no change.";
+/**
+ * Spawns Git in the selected scan directory to locate the repository root directory.
+ *
+ * @param projectRoot - Directory passed to git rev-parse.
+ * @returns Absolute repository root directory, or an empty string outside a Git checkout.
+ */
+function gitTopLevel(projectRoot: string): string {
+  try {
+    return execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: projectRoot, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).replace(/\r?\n$/, "");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Fails closed when a non-empty stdin patch is reversed, names an escaping/absolute path or has unmapped `diff.mnemonicPrefix` headers.
+ *
+ * @param diffText - Non-empty unified diff text supplied on stdin.
+ * @returns Nothing. Returns cleanly when all header paths stay inside the root and avoid mnemonic prefixes.
+ * @throws {ChangedRegionError} When a header path escapes the project root or uses mnemonic or reversed prefixes.
+ */
+function assertStdinPatchPathsSafe(diffText: string): void {
+  const evidence = extractStdinRootEvidence(diffText);
+  if (evidence.sawReversedPrefix) {
+    throw new ChangedRegionError("stdin patch is reversed; pipe git diff --src-prefix=a/ --dst-prefix=b/ without -R, or swap the two revisions.");
+  }
+  if (evidence.sawMnemonicPrefix) {
+    throw new ChangedRegionError(
+      "stdin patch uses Git's mnemonic path prefixes (diff.mnemonicPrefix); pipe the output of git diff --src-prefix=a/ --dst-prefix=b/ instead.",
+    );
+  }
+  for (const path of evidence.allPaths) {
+    if (!isSafeRelativePatchPath(path)) {
+      throw new ChangedRegionError(`stdin patch contains a path outside the project: ${path}`);
+    }
+  }
+}
+
+/**
+ * Returns the launch directory relative to `projectRoot` (ending in `/` when nested), empty string at `projectRoot`, or undefined if outside.
+ *
+ * @param projectRoot - Resolved analysis project root directory.
+ * @returns Slash-terminated relative prefix from `projectRoot` to `cwd()`, `""` when equal, or undefined when `cwd()` is outside `projectRoot`.
+ */
+function launchDirectoryPrefix(projectRoot: string): string | undefined {
+  try {
+    const resolvedRoot = realpathSync(projectRoot);
+    const resolvedLaunch = realpathSync(cwd());
+    if (resolvedLaunch === resolvedRoot) {
+      return "";
+    }
+    const rel = relative(resolvedRoot, resolvedLaunch);
+    // Running from outside projectRoot (for example passing an external directory operand) leaves no subdirectory prefix to prepend.
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return undefined;
+    }
+    return `${rel.split(sep).join("/")}/`;
+  } catch {
+    // A deleted working directory or unreadable symlink falls back to resolving paths directly from projectRoot.
+    return undefined;
+  }
+}
+
+/**
+ * Check whether the candidate is a regular file reached without a symlink in the path.
+ *
+ * @param targetPath - Candidate filesystem path to test.
+ * @returns False for missing or inaccessible paths, symlinks, and files below a symlinked directory.
+ */
+function isRegularFileOnDisk(targetPath: string): boolean {
+  try {
+    // Git supplies a physical root. A different parent realpath means the probe would pass through a symlink.
+    const parent = dirname(targetPath);
+    return realpathSync(parent) === parent && lstatSync(targetPath, { throwIfNoEntry: false })?.isFile() === true;
+  } catch {
+    // A deleted file's parent directory may already be gone. That path gives no evidence for this root.
+    return false;
+  }
+}
+
+// Metadata extracted outside hunk bodies to decide whether a nested stdin patch is launch-dir-relative or repo-root-relative.
+interface StdinRootEvidence {
+  allPaths: Set<string>;
+  survivingDestinations: Set<string>;
+  blobByDest: Map<string, string>;
+  sawMnemonicPrefix: boolean;
+  sawReversedPrefix: boolean;
+}
+
+/**
+ * Align a patch read from stdin with the project being scanned. Plain unified patches already use project paths.
+ * From a subdirectory, compare Git blob matches under the launch directory and repository root.
+ * If neither matches, count surviving destinations on disk. Ties favour the repository root.
+ *
+ * @param diffText - Non-empty unified diff text read from stdin.
+ * @param projectRoot - Resolved project root directory owning the scan.
+ * @param ignoredPaths - Config exclusions to check before reading candidate content.
+ * @returns `{ prefix, prependPrefix }` describing which repository prefix to strip or launch-subdir prefix to prepend.
+ */
+function resolveStdinPathMapping(diffText: string, projectRoot: string, ignoredPaths: string[]): { prefix: string; prependPrefix: string } {
+  // Plain non-Git unified patches (without `diff --git` headers) already name paths relative to the scan directory.
+  if (!/^diff --git /mu.test(diffText)) {
+    return { prefix: "", prependPrefix: "" };
+  }
+  const repoRoot = gitTopLevel(projectRoot);
+  if (!repoRoot) {
+    return { prefix: "", prependPrefix: "" };
+  }
+  const repoPrefix = gitPrefix(projectRoot);
+  const launchFromRepo = launchDirectoryPrefix(repoRoot);
+  const candidatePrefix = launchFromRepo || repoPrefix;
+  if (!candidatePrefix) {
+    return { prefix: repoPrefix, prependPrefix: "" };
+  }
+  const launchRoot = join(repoRoot, candidatePrefix);
+  const evidence = extractStdinRootEvidence(diffText);
+  const safeAllPaths = [...evidence.allPaths].filter(isSafeRelativePatchPath);
+  const presentBelow = safeAllPaths.filter((rel) => isRegularFileOnDisk(join(launchRoot, rel))).length;
+  // With no files to match under the launch directory, keep Git's default repository-relative paths.
+  if (presentBelow === 0) {
+    return { prefix: repoPrefix, prependPrefix: "" };
+  }
+  // A staged patch can still match the index after a subsequent edit changes the copy on disk.
+  if (evidence.blobByDest.size > 0) {
+    const { below, atRoot } = countStdinBlobMatches(evidence.blobByDest, launchRoot, repoRoot, candidatePrefix, projectRoot, ignoredPaths);
+    if (below > 0 || atRoot > 0) {
+      return below > atRoot ? { prefix: repoPrefix, prependPrefix: candidatePrefix } : { prefix: repoPrefix, prependPrefix: "" };
+    }
+  }
+  // Without a content match, only surviving destinations can show which root the patch used.
+  const safeDestinations = [...evidence.survivingDestinations].filter(isSafeRelativePatchPath);
+  const destBelow = safeDestinations.filter((rel) => isRegularFileOnDisk(join(launchRoot, rel))).length;
+  const destAtRoot = safeDestinations.filter((rel) => isRegularFileOnDisk(join(repoRoot, rel))).length;
+  return destBelow > destAtRoot ? { prefix: repoPrefix, prependPrefix: candidatePrefix } : { prefix: repoPrefix, prependPrefix: "" };
+}
+
+// Mutable scanner state while walking unified diff headers outside hunk bodies for nested-root resolution.
+interface EvidenceScanState {
+  oldRem: number;
+  newRem: number;
+  sectionBlob: string | undefined;
+  sectionDest: string | undefined;
+  sectionHeaderDest: string | undefined;
+  sectionDeleted: boolean;
+  // Paths from a header that looks reversed, until rename or copy metadata proves a real move between those folders.
+  sectionReversedPaths: string | undefined;
+}
+
+/**
+ * Scans unified diff headers outside hunk bodies to collect candidate paths, surviving destinations, and new-side blob prefixes.
+ *
+ * @param diffText - Unified diff text to inspect.
+ * @returns Sets of named paths and surviving destinations plus a map of surviving destination paths to expected new-side blob prefixes.
+ */
+function extractStdinRootEvidence(diffText: string): StdinRootEvidence {
+  const evidence: StdinRootEvidence = { allPaths: new Set(), survivingDestinations: new Set(), blobByDest: new Map(), sawMnemonicPrefix: false, sawReversedPrefix: false };
+  const state: EvidenceScanState = { oldRem: 0, newRem: 0, sectionBlob: undefined, sectionDest: undefined, sectionHeaderDest: undefined, sectionDeleted: false, sectionReversedPaths: undefined };
+  for (const line of diffText.replace(/\r?\n$/u, "").split(/\r?\n/)) {
+    if (line === "\\ No newline at end of file") continue;
+    if (state.oldRem || state.newRem) {
+      advanceHunkCounter(state, line);
+      continue;
+    }
+    applyEvidenceHeaderLine(evidence, state, line);
+  }
+  flushEvidenceSection(evidence, state);
+  return evidence;
+}
+
+/**
+ * Consumes one hunk body line so added source lines beginning with `+++` or `index` are skipped during root detection.
+ *
+ * @param state - Active hunk line counters mutated in place.
+ * @param line - Current hunk body line.
+ * @returns Nothing. Resets counters when the line ends or violates the hunk.
+ */
+function advanceHunkCounter(state: EvidenceScanState, line: string): void {
+  const marker = line[0] ?? " ";
+  if (marker === " " || marker === "-") state.oldRem -= 1;
+  if (marker === " " || marker === "+") state.newRem -= 1;
+  if (state.oldRem < 0 || state.newRem < 0 || ![" ", "-", "+"].includes(marker)) {
+    state.oldRem = 0;
+    state.newRem = 0;
+  }
+}
+
+/**
+ * Flushes one completed section's destination and new-side blob ID into `evidence`.
+ *
+ * @param evidence - Accumulated path and blob evidence mutated in place.
+ * @param state - Section state reset after flushing.
+ * @returns Nothing. Updates `evidence` and clears per-section fields on `state`.
+ */
+function flushEvidenceSection(evidence: StdinRootEvidence, state: EvidenceScanState): void {
+  const dest = state.sectionDeleted ? undefined : (state.sectionDest ?? state.sectionHeaderDest);
+  if (dest) {
+    evidence.survivingDestinations.add(dest);
+    if (state.sectionBlob) evidence.blobByDest.set(dest, state.sectionBlob);
+  }
+  if (state.sectionReversedPaths) evidence.sawReversedPrefix = true;
+  state.sectionReversedPaths = undefined;
+  state.sectionBlob = undefined;
+  state.sectionDest = undefined;
+  state.sectionHeaderDest = undefined;
+  state.sectionDeleted = false;
+}
+
+/**
+ * Applies one non-hunk header line to `evidence` and `state` for nested-root disambiguation.
+ *
+ * @param evidence - Accumulated candidate paths, surviving destinations, and blob prefixes.
+ * @param state - Active section state and hunk counters.
+ * @param line - Non-hunk patch line.
+ * @returns Nothing. Updates `evidence` and `state` in place.
+ */
+function applyEvidenceHeaderLine(evidence: StdinRootEvidence, state: EvidenceScanState, line: string): void {
+  if (line.startsWith("@@")) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (hunk) {
+      state.oldRem = Number(hunk[1] ?? 1);
+      state.newRem = Number(hunk[3] ?? 1);
+    }
+    return;
+  }
+  if (line.startsWith("diff --git ")) {
+    flushEvidenceSection(evidence, state);
+    if (isMnemonicPrefixGitHeader(line)) {
+      evidence.sawMnemonicPrefix = true;
+    }
+    state.sectionReversedPaths = reversedGitHeaderPaths(line);
+    const pair = parseGitHeaderPaths(line);
+    if (pair.oldPath) evidence.allPaths.add(pair.oldPath);
+    if (pair.newPath) {
+      evidence.allPaths.add(pair.newPath);
+      state.sectionHeaderDest = pair.newPath;
+    }
+    return;
+  }
+  applyEvidenceFileOrMetadataLine(evidence, state, line);
+}
+
+/**
+ * Records `---`, `+++`, rename/copy, deletion, and `index` lines for the active diff section.
+ *
+ * @param evidence - Accumulated path and blob evidence mutated in place.
+ * @param state - Active section state mutated in place.
+ * @param line - Non-hunk header or metadata line.
+ * @returns Nothing. Updates `evidence` and `state` in place.
+ */
+function applyEvidenceFileOrMetadataLine(evidence: StdinRootEvidence, state: EvidenceScanState, line: string): void {
+  if (applyEvidencePathPairLine(evidence, state, line)) {
+    return;
+  }
+  applyEvidenceGitMetadataLine(evidence, state, line);
+}
+
+/**
+ * Records `--- ` and `+++ ` path headers into `evidence` and tracks deleted-section flags on `state`.
+ *
+ * @param evidence - Accumulated path and destination evidence mutated in place.
+ * @param state - Active section state mutated in place.
+ * @param line - Non-hunk header line.
+ * @returns True when `line` was a `--- ` or `+++ ` header; otherwise false.
+ */
+function applyEvidencePathPairLine(evidence: StdinRootEvidence, state: EvidenceScanState, line: string): boolean {
+  if (line.startsWith("--- ")) {
+    const oldPath = diffPath(line.slice(4));
+    if (oldPath && oldPath !== "/dev/null") evidence.allPaths.add(oldPath);
+    return true;
+  }
+  if (!line.startsWith("+++ ")) {
+    return false;
+  }
+  const newPath = diffPath(line.slice(4));
+  if (newPath === "/dev/null") {
+    state.sectionDeleted = true;
+  } else if (newPath) {
+    evidence.allPaths.add(newPath);
+    state.sectionDest = newPath;
+    evidence.survivingDestinations.add(newPath);
+  }
+  return true;
+}
+
+/**
+ * Records Git deletion, rename/copy, and `index` new-blob metadata lines for nested-root disambiguation.
+ *
+ * @param evidence - Accumulated path evidence mutated in place.
+ * @param state - Active section state mutated in place.
+ * @param line - Non-hunk Git metadata line.
+ * @returns Nothing. Updates `evidence` and `state` in place.
+ */
+function applyEvidenceGitMetadataLine(evidence: StdinRootEvidence, state: EvidenceScanState, line: string): void {
+  if (line.startsWith("deleted file mode ")) {
+    state.sectionDeleted = true;
+    return;
+  }
+  if (line.startsWith("rename from ") || line.startsWith("copy from ")) {
+    const fromPath = decodeGitPath(line.slice(line.indexOf("from ") + 5));
+    if (fromPath) evidence.allPaths.add(fromPath);
+    return;
+  }
+  if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+    const destination = line.slice(line.indexOf("to ") + 3);
+    // A real move from b/ to a/ repeats its full destination here. Git never writes its own prefixes on this line.
+    if (state.sectionReversedPaths?.endsWith(` ${destination}`)) state.sectionReversedPaths = undefined;
+    const toPath = decodeGitPath(destination);
+    if (toPath) {
+      evidence.allPaths.add(toPath);
+      state.sectionDest = toPath;
+    }
+    return;
+  }
+  const indexMatch = /^index [0-9a-f]+\.\.([0-9a-f]{4,})(?: [0-7]+)?$/u.exec(line);
+  if (indexMatch?.[1] && !/^0+$/u.test(indexMatch[1])) {
+    state.sectionBlob = indexMatch[1].toLowerCase();
+  }
+}
+
+/**
+ * Reports whether `candidatePath` lies inside `projectRoot` and matches any configured ignore pattern.
+ *
+ * @param projectRoot - Scan root directory owning the ignore list.
+ * @param ignoredPaths - Configured ignore globs relative to `projectRoot`.
+ * @param candidatePath - Absolute path being probed for stdin root disambiguation.
+ * @returns True when `candidatePath` is inside `projectRoot` and ignored; otherwise false.
+ */
+function isIgnoredCandidatePath(projectRoot: string, ignoredPaths: string[], candidatePath: string): boolean {
+  const rel = displayPath(projectRoot, candidatePath);
+  return rel !== ".." && !rel.startsWith("../") && ignoredPaths.some((pattern) => pathMatches(pattern, rel));
+}
+
+/**
+ * Count matching destination blobs under launchRoot and repoRoot to identify the base of a relative patch.
+ * Only retry with LF if neither disk nor index matches, because a possible conversion must not override an exact match.
+ *
+ * @param blobByDest - Map of patch destination paths to expected lowercase new-side blob hex prefixes.
+ * @param launchRoot - Nested launch directory.
+ * @param repoRoot - Git repository root directory.
+ * @param prefix - Slash-terminated relative prefix from repoRoot to launchRoot.
+ * @param projectRoot - Scan project root owning `ignoredPaths`.
+ * @param ignoredPaths - Config exclusions to check before reading candidate content.
+ * @returns Counts of matching files under the launch directory (`below`) and under the repository root (`atRoot`).
+ */
+function countStdinBlobMatches(
+  blobByDest: Map<string, string>,
+  launchRoot: string,
+  repoRoot: string,
+  prefix: string,
+  projectRoot: string,
+  ignoredPaths: string[],
+): { below: number; atRoot: number } {
+  const entries = [...blobByDest.entries()].filter(([rel]) => isSafeRelativePatchPath(rel));
+  if (entries.length === 0) {
+    return { below: 0, atRoot: 0 };
+  }
+  const belowDiskPaths = entries.map(([rel]) => join(launchRoot, rel));
+  const rootDiskPaths = entries.map(([rel]) => join(repoRoot, rel));
+  const eligibleBelow = belowDiskPaths.map((candidatePath) => !isIgnoredCandidatePath(projectRoot, ignoredPaths, candidatePath));
+  const eligibleRoot = rootDiskPaths.map((candidatePath) => !isIgnoredCandidatePath(projectRoot, ignoredPaths, candidatePath));
+  const diskPathsToHash = [
+    ...belowDiskPaths.filter((_, idx) => eligibleBelow[idx]),
+    ...rootDiskPaths.filter((_, idx) => eligibleRoot[idx]),
+  ];
+  const diskBlobs = hashExistingFiles(repoRoot, diskPathsToHash);
+  const belowIndexSpecs = entries.map(([rel]) => `:${prefix}${rel}`);
+  const rootIndexSpecs = entries.map(([rel]) => `:${rel}`);
+  const indexSpecsToLookup = [
+    ...belowIndexSpecs.filter((_, idx) => eligibleBelow[idx]),
+    ...rootIndexSpecs.filter((_, idx) => eligibleRoot[idx]),
+  ];
+  const indexBlobs = lookupGitIndexBlobs(repoRoot, indexSpecsToLookup);
+  return tallyBlobMatches({
+    entries,
+    repoRoot,
+    belowDiskPaths,
+    rootDiskPaths,
+    belowIndexSpecs,
+    rootIndexSpecs,
+    eligibleBelow,
+    eligibleRoot,
+    diskBlobs,
+    indexBlobs,
+  });
+}
+
+// Inputs for counting exact and CRLF-normalized blob matches across candidate roots.
+interface BlobTallyContext {
+  entries: [string, string][];
+  repoRoot: string;
+  belowDiskPaths: string[];
+  rootDiskPaths: string[];
+  belowIndexSpecs: string[];
+  rootIndexSpecs: string[];
+  eligibleBelow: boolean[];
+  eligibleRoot: boolean[];
+  diskBlobs: Map<string, string>;
+  indexBlobs: Map<string, string>;
+}
+
+/**
+ * Evaluates exact disk/index matches for one candidate root at entry `index`.
+ *
+ * @param diskId - Pre-hashed disk blob ID for the candidate, if eligible and readable.
+ * @param indexId - Pre-fetched Git index blob ID for the candidate, if eligible and present.
+ * @param expected - Lowercase blob prefix advertised in the patch.
+ * @returns True when either the disk or index blob starts with `expected`.
+ */
+function matchesExactBlob(diskId: string | undefined, indexId: string | undefined, expected: string): boolean {
+  return Boolean(diskId?.startsWith(expected) || indexId?.startsWith(expected));
+}
+
+/**
+ * Tallies exact disk/index matches first, and only falls back to CRLF text conversion when neither root matched exactly
+ * so an inferred text conversion can never override an exact byte-for-byte match at the other candidate root.
+ *
+ * @param context - Pre-computed disk hashes, index hashes, and ignore eligibility masks.
+ * @returns Match counts for the launch directory (`below`) and repository root (`atRoot`).
+ */
+function tallyBlobMatches(context: BlobTallyContext): { below: number; atRoot: number } {
+  let below = 0;
+  let atRoot = 0;
+  for (const [index, [, expected]] of context.entries.entries()) {
+    const belowPath = context.belowDiskPaths[index] ?? "";
+    const rootPath = context.rootDiskPaths[index] ?? "";
+    const belowDisk = context.eligibleBelow[index] ? context.diskBlobs.get(belowPath) : undefined;
+    const rootDisk = context.eligibleRoot[index] ? context.diskBlobs.get(rootPath) : undefined;
+    const exactBelow = matchesExactBlob(belowDisk, context.eligibleBelow[index] ? context.indexBlobs.get(context.belowIndexSpecs[index] ?? "") : undefined, expected);
+    const exactRoot = matchesExactBlob(rootDisk, context.eligibleRoot[index] ? context.indexBlobs.get(context.rootIndexSpecs[index] ?? "") : undefined, expected);
+    if (exactBelow || exactRoot) {
+      below += exactBelow ? 1 : 0;
+      atRoot += exactRoot ? 1 : 0;
+      continue;
+    }
+    if (belowDisk && matchesTextBlob(context.repoRoot, belowPath, belowDisk, expected)) below += 1;
+    if (rootDisk && matchesTextBlob(context.repoRoot, rootPath, rootDisk, expected)) atRoot += 1;
+  }
+  return { below, atRoot };
+}
+
+/**
+ * Git can store LF while checking out CRLF. Compare only line endings, without invoking a repository's clean filter.
+ * Side effect: reads the candidate file and runs read-only Git commands for its line-ending policy.
+ *
+ * @param repoRoot - Git worktree root.
+ * @param path - Regular file whose disk and index entries did not match.
+ * @param diskId - Full disk ID identifying Git's object format.
+ * @param expected - New blob ID or prefix from the patch.
+ * @returns Whether Git's text conversion accounts for the mismatch.
+ */
+function matchesTextBlob(repoRoot: string, path: string, diskId: string, expected: string): boolean {
+  const options = { cwd: repoRoot, encoding: "utf8", stdio: "pipe" } as const;
+  try {
+    const eol = execFileSync("git", ["--literal-pathspecs", "ls-files", "--cached", "--others", "--eol", "-z", "--", relative(repoRoot, path)], options);
+    const info = eol.split("\t", 1)[0] ?? "";
+    if (!/w\/(crlf|mixed)/u.test(info) || info.includes("attr/-text")) return false;
+    // Unlike forced text/eol, text=auto and core.autocrlf leave existing CRLF in the index alone.
+    const hasText = info.includes("attr/text") || info.includes("attr/eol=lf") || info.includes("attr/eol=crlf");
+    const automatic = !hasText || info.includes("attr/text=auto");
+    if (automatic && /^i\/(crlf|mixed)/u.test(info)) return false;
+    if (!hasText) {
+      const mode = execFileSync("git", ["config", "--get", "core.autocrlf"], options).trim();
+      if (!/^(true|input|yes|on|1)$/iu.test(mode)) return false;
+    }
+    if (!isRegularFileOnDisk(path)) return false;
+    const bytes = readFileSync(path);
+    if (bytes.includes(0)) return false;
+    // Latin-1 maps each byte to one character so conversion preserves non-UTF-8 bytes and the Git byte count.
+    const text = bytes.toString("latin1").replaceAll("\r\n", "\n");
+    return createHash(diskId.length === 64 ? "sha256" : "sha1")
+      .update(`blob ${text.length}\0`).update(text, "latin1").digest("hex").startsWith(expected);
+  } catch {
+    // A vanished file or unavailable Git metadata gives no additional evidence for either root.
+    return false;
+  }
+}
+
+/**
+ * Spawns `git hash-object --stdin-paths` once to compute Git blob object IDs for existing regular files on disk.
+ * Side effect: executes a read-only `git` child process in `repoRoot`.
+ *
+ * @param repoRoot - Repository directory passed to Git.
+ * @param paths - Candidate absolute paths; missing or non-regular paths are skipped.
+ * @returns Map from absolute path to Git blob object ID in the repository's object format.
+ */
+function hashExistingFiles(repoRoot: string, paths: string[]): Map<string, string> {
+  const existing = [...new Set(paths)].filter(isRegularFileOnDisk);
+  const hashes = new Map<string, string>();
+  if (existing.length === 0) {
+    return hashes;
+  }
+  try {
+    const output = execFileSync("git", ["hash-object", "--no-filters", "--stdin-paths"], {
+      cwd: repoRoot,
+      // Git accepts C-quoted paths. An embedded line break must stay inside one input record.
+      input: existing.map((path) => /[\r\n]/u.test(path) ? JSON.stringify(path) : path).join("\n") + "\n",
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const lines = output.replace(/\r?\n$/u, "").split(/\r?\n/);
+    if (lines.length === existing.length) {
+      existing.forEach((filePath, idx) => {
+        const oid = lines[idx]?.trim().toLowerCase();
+        if (oid) hashes.set(filePath, oid);
+      });
+    }
+  } catch {
+    // Unhashable paths fall back to Git index checks or surviving-destination counts.
+  }
+  return hashes;
+}
+
+/**
+ * Spawns `git cat-file --batch-check=%(objectname)` once to resolve Git index blob object IDs for `:path` specs.
+ * Side effect: executes a read-only `git` child process in `repoRoot`.
+ *
+ * @param repoRoot - Repository directory passed to Git.
+ * @param specs - Git object specs such as `:pkg/app.ts`.
+ * @returns Map from spec to lowercase blob object ID for entries present in Git's index.
+ */
+function lookupGitIndexBlobs(repoRoot: string, specs: string[]): Map<string, string> {
+  const unique = [...new Set(specs)];
+  const hashes = new Map<string, string>();
+  if (unique.length === 0) {
+    return hashes;
+  }
+  try {
+    // A filename can contain a newline. In that case Git must separate both requests and replies with NUL bytes.
+    const delimiter = unique.some((spec) => /[\r\n]/u.test(spec)) ? "\0" : "\n";
+    const output = execFileSync("git", ["cat-file", "--batch-check=%(objectname)", ...(delimiter === "\0" ? ["-Z"] : [])], {
+      cwd: repoRoot,
+      input: unique.join(delimiter) + delimiter,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const lines = output.slice(0, -1).split(delimiter);
+    if (lines.length === unique.length) {
+      unique.forEach((spec, idx) => {
+        const line = lines[idx]?.trim().toLowerCase() ?? "";
+        if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(line)) {
+          hashes.set(spec, line);
+        }
+      });
+    }
+  } catch {
+    // If Git rejects the batch, disk hashes or the number of existing destinations can still identify the root.
+  }
+  return hashes;
+}
+
+const INVALID_PATCH = INVALID_PATCH_MESSAGE;
+
+/**
+ * Advances Git metadata-pair validation and throws `ChangedRegionError` when an unpaired or malformed header appears.
+ *
+ * @param line - Non-hunk patch line inside a Git file section.
+ * @param expected - Required second header from the preceding line, if any.
+ * @returns The next required metadata prefix, or undefined when no follow-up header is pending.
+ * @throws {ChangedRegionError} When the line breaks a mode/rename/copy pair or carries a non-octal mode.
+ */
+function requireNextMetadataHeader(line: string, expected: string | undefined): string | undefined {
+  const next = stepMetadataHeader(line, expected);
+  if (next === null) throw new ChangedRegionError(INVALID_PATCH);
+  return next;
+}
+
+/**
+ * Consumes up to two Git binary blocks after `GIT binary patch`, throwing `ChangedRegionError` if outside a section or malformed.
+ *
+ * @param lines - Patch lines without terminators.
+ * @param markerIndex - Index of the `GIT binary patch` line.
+ * @param hasGitHeader - Whether the parser is inside a `diff --git` section.
+ * @returns Index of the blank line ending the final binary block.
+ * @throws {ChangedRegionError} When no Git section is open or the binary payload is malformed or has >2 blocks.
+ */
+function requireBinaryPatchEnd(lines: string[], markerIndex: number, hasGitHeader: boolean): number {
+  if (!hasGitHeader) throw new ChangedRegionError(INVALID_PATCH);
+  const end = consumeBinaryBlocks(lines, markerIndex + 1);
+  if (end === undefined) throw new ChangedRegionError(INVALID_PATCH);
+  return end;
+}
+
+/**
+ * Reports whether stdin patch parsing ended with unfinished state or non-empty non-diff text.
+ *
+ * @param expected - Pending second line of a Git metadata pair, if any.
+ * @param state - Final parser state after consuming all lines.
+ * @param diffText - Original patch text supplied on stdin.
+ * @returns True when the stdin patch is incomplete or contained no valid diff sections.
+ */
+function isIncompleteStdinPatch(expected: string | undefined, state: DiffParseState, diffText: string): boolean {
+  return Boolean(expected || state.oldLinesRemaining || state.newLinesRemaining || state.pending || (!state.change && diffText.trim()));
+}
 
 /**
  * Consumes the advertised line counts before recognizing another header because added source can start with +++.
@@ -612,26 +1276,49 @@ const INVALID_PATCH = "stdin did not contain a unified diff with complete file h
  * @returns Changed target files and added line ranges relative to the scan directory.
  * @throws {ChangedRegionError} When a file section or hunk is incomplete.
  */
-function parseUnifiedDiff(diffText: string, changedScope: ChangedScopeMode, stdin?: { prefix: string }): ChangedRegionScope {
+function parseUnifiedDiff(diffText: string, changedScope: ChangedScopeMode, stdin?: { prefix: string; prependPrefix: string }): ChangedRegionScope {
   const scope: ChangedRegionScope = { mode: changedScope, rangesByFile: new Map(), wholeFiles: new Set(), changedFiles: new Set() };
-  const state: DiffParseState = { currentFile: undefined, isNewFile: false, targetLine: undefined, prefix: stdin?.prefix ?? "",
-    oldLinesRemaining: 0, newLinesRemaining: 0, gitHeader: undefined, filePair: false, oldPath: false, pending: false, change: false };
+  const state: DiffParseState = { currentFile: undefined, wholeFile: false, sectionDeleted: false, renameTarget: undefined, targetLine: undefined, prefix: stdin?.prefix ?? "",
+    prependPrefix: stdin?.prependPrefix ?? "",
+    oldLinesRemaining: 0, newLinesRemaining: 0, gitHeader: undefined, filePair: false, oldPath: undefined, pending: false, pendingContent: undefined, change: false };
   // A final newline terminates the preceding record. Only another newline represents an empty context record.
-  for (const line of diffText.replace(/\r?\n$/u, "").split(/\r?\n/)) {
+  const lines = diffText.replace(/\r?\n$/u, "").split(/\r?\n/);
+  let expected: string | undefined;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
     // Git’s end-of-file marker belongs to the preceding source line and uses no hunk lines.
     if (line === "\\ No newline at end of file") continue;
     // While either side still has lines, a line beginning with +++ or --- can be changed source text.
     if (state.oldLinesRemaining || state.newLinesRemaining) {
       consumeHunkBody(scope, state, line);
     } else {
+      if (state.gitHeader) expected = requireNextMetadataHeader(line, expected);
       readDiffHeader(scope, state, line);
+      if (line === "GIT binary patch") {
+        index = requireBinaryPatchEnd(lines, index, Boolean(state.gitHeader));
+      }
     }
   }
+  finishPureRenameSection(scope, state);
   // A piped patch with unfinished ranges or headers cannot safely select changed lines. Empty input is a clean diff.
-  if (stdin && (state.oldLinesRemaining || state.newLinesRemaining || state.pending || (!state.change && diffText.trim()))) {
+  if (stdin && isIncompleteStdinPatch(expected, state, diffText)) {
     throw new ChangedRegionError(INVALID_PATCH);
   }
   return scope;
+}
+
+/**
+ * Promotes a pure rename or copy section (no `---`/`+++` text hunks) to whole-file coverage per FAMILY-CONTRACT.md section 7.
+ *
+ * @param scope - Scope whose `wholeFiles` receives the surviving rename destination when no text diff followed.
+ * @param state - Active parse state carrying `renameTarget` and `currentFile`.
+ * @returns Nothing. Clears `state.renameTarget` after checking it.
+ */
+function finishPureRenameSection(scope: ChangedRegionScope, state: DiffParseState): void {
+  if (state.renameTarget !== undefined && state.currentFile !== undefined) {
+    scope.wholeFiles.add(state.currentFile);
+  }
+  state.renameTarget = undefined;
 }
 
 /**
@@ -654,7 +1341,8 @@ function consumeHunkBody(scope: ChangedRegionScope, state: DiffParseState, line:
 }
 
 /**
- * Reads a file boundary, paired file headers, metadata or hunk header outside the hunk body.
+ * Reads file headers outside hunks so header-shaped source edits cannot change the selected path.
+ *
  * @param scope - Destination for files appearing in this patch.
  * @param state - Current file section and hunk cursor.
  * @param line - A possible header from the patch.
@@ -663,34 +1351,98 @@ function consumeHunkBody(scope: ChangedRegionScope, state: DiffParseState, line:
  */
 function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
   // After an old path, Git must name the new path before metadata or another file can begin.
-  if (state.oldPath && !(line.startsWith("+++ ") && line.slice(4).trim())) throw new ChangedRegionError(INVALID_PATCH);
+  if (state.oldPath !== undefined) {
+    if (!line.startsWith("+++ ")) throw new ChangedRegionError(INVALID_PATCH);
+    const destination = validatedPlusPath(line.slice(4));
+    if (destination === "/dev/null") recordRemovedFile(scope, state, state.oldPath);
+    state.oldPath = undefined;
+    state.filePair = true;
+    selectDiffFile(scope, state, destination);
+    return;
+  }
   // Each Git file section must supply its own change or metadata.
   if (line.startsWith("diff --git ")) {
+    finishPureRenameSection(scope, state);
     // A new section cannot complete an unfinished one for a different file.
     if (state.pending) throw new ChangedRegionError(INVALID_PATCH);
     state.gitHeader = line;
-    state.filePair = state.oldPath = state.isNewFile = false;
+    state.filePair = state.wholeFile = state.sectionDeleted = false;
+    state.pendingContent = undefined;
     state.currentFile = undefined;
     state.pending = true;
   } else if (line.startsWith("--- ")) {
     // Another old-path header means the previous file lacks its new path or its hunk.
     if (!line.slice(4).trim() || (state.filePair && state.pending)) throw new ChangedRegionError(INVALID_PATCH);
-    state.oldPath = true;
-    // Text headers end the metadata section. This file now needs a new path and a hunk.
+    state.oldPath = diffPath(line.slice(4));
+    // Text headers end the metadata section. This file now needs a new path and a hunk, so it is no longer a pure rename.
     state.gitHeader = undefined;
-    state.isNewFile = line === "--- /dev/null";
+    state.renameTarget = undefined;
+    state.wholeFile = line === "--- /dev/null";
     state.filePair = false;
     state.pending = true;
-  } else if (state.oldPath) {
-    state.filePair = true;
-    state.oldPath = false;
-    selectDiffFile(scope, state, diffPath(line.slice(4)));
-  } else if (state.gitHeader && indexNamesChangedContent(line)) {
-    // A mode change or rename completes its file section, so a patch cut off before the content diff it announces would pass.
+  } else if (state.gitHeader && line.startsWith("rename from ")) {
+    recordRemovedFile(scope, state, decodeGitPath(line.slice("rename from ".length)));
+  } else if (state.gitHeader && similarityNeedsContentDiff(line)) {
+    state.pendingContent = "edit";
     state.pending = true;
   } else {
     readDiffChange(scope, state, line);
   }
+}
+
+/**
+ * Decodes a `+++ ` destination path and refuses blank or root-only headers such as `+++ b/` or `+++ ./`.
+ * A drive-like name such as `a:b.ts` can only come from Git here, because `assertStdinPatchPathsSafe` refuses it in a piped patch.
+ * Discovery then decides whether the scan needs that file.
+ *
+ * @param rawPath - Raw path text following `"+++ "`.
+ * @returns Normalized destination path or `"/dev/null"`.
+ * @throws {ChangedRegionError} When the decoded destination is empty or not a safe relative path.
+ */
+function validatedPlusPath(rawPath: string): string {
+  const dest = diffPath(rawPath);
+  if (!dest.trim() || (dest !== "/dev/null" && !/^[A-Za-z]:/u.test(dest) && !isSafeRelativePatchPath(dest))) {
+    throw new ChangedRegionError(INVALID_PATCH);
+  }
+  return dest;
+}
+
+/**
+ * Reports whether a Git similarity (<100%) or dissimilarity header implies a following content diff.
+ *
+ * @param line - Non-hunk metadata line inside a Git file section.
+ * @returns True for `dissimilarity index` or `similarity index <N>%` below 100%; otherwise false.
+ */
+function similarityNeedsContentDiff(line: string): boolean {
+  if (line.startsWith("dissimilarity index ")) {
+    return true;
+  }
+  if (!line.startsWith("similarity index ")) {
+    return false;
+  }
+  const pctText = line.slice("similarity index ".length).trim().replace(/%$/u, "");
+  return !/^\d+$/u.test(pctText) || Number(pctText) < 100;
+}
+
+/**
+ * Parses and validates one unified-diff hunk header (`@@ -old +new @@`) into `state`.
+ *
+ * @param state - Active parse state updated with hunk line counters and target cursor.
+ * @param line - Hunk header line starting with `@@`.
+ * @returns Nothing. Mutates `state` in place when valid.
+ * @throws {ChangedRegionError} When no file pair is open or the hunk coordinates are malformed.
+ */
+function openDiffHunk(state: DiffParseState, line: string): void {
+  const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+  // A missing path pair or invalid range leaves no reliable location for a finding.
+  if (!state.filePair || !hunk) throw new ChangedRegionError(INVALID_PATCH);
+  state.oldLinesRemaining = Number(hunk[2] ?? 1);
+  state.newLinesRemaining = Number(hunk[4] ?? 1);
+  state.targetLine = Number(hunk[3]);
+  if ((Number(hunk[1]) === 0 && state.oldLinesRemaining) || (state.targetLine === 0 && state.newLinesRemaining)) {
+    throw new ChangedRegionError(INVALID_PATCH);
+  }
+  state.pendingContent = undefined;
 }
 
 /**
@@ -702,49 +1454,97 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
  * @throws {ChangedRegionError} When a hunk has no file pair or a file has unexpected body lines.
  */
 function readDiffChange(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
+  // An index can prove an empty file change or leave the section waiting for content.
+  if (state.gitHeader && line.startsWith("index ")) return readIndexHeader(state, line);
   // A hunk identifies changed lines within the file named by the preceding headers.
   if (line.startsWith("@@")) {
-    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    // A missing path pair or invalid range leaves no reliable location for a finding.
-    if (!state.filePair || !hunk) throw new ChangedRegionError(INVALID_PATCH);
-    state.oldLinesRemaining = Number(hunk[1] ?? 1);
-    state.newLinesRemaining = Number(hunk[3] ?? 1);
-    state.targetLine = Number(hunk[2]);
-  } else if (state.gitHeader && (line === "GIT binary patch" || GIT_METADATA_PREFIXES.some(prefix => line.startsWith(prefix)))) {
-    // Git omits the target header for mode-only changes and empty additions. A rename or copy supplies its own destination below.
-    if (line.startsWith("new mode ") || line.startsWith("new file mode ")) {
-      const target = /^diff --git ("?)a\/(.+)\1 (\1b\/\2\1)$/u.exec(state.gitHeader)?.[3];
-      // Matching both spellings keeps spaces in the path, even when a directory name contains " b/".
-      if (target) {
-        state.isNewFile = line.startsWith("new file mode ");
-        selectDiffFile(scope, state, diffPath(target));
-      }
-    }
-    // A rename or copy can select a destination even when none of its lines changed.
-    if (line.startsWith("rename to ") || line.startsWith("copy to ")) selectDiffFile(scope, state, decodeGitPath(line.slice(line.indexOf("to ") + 3)));
+    openDiffHunk(state, line);
+  } else if (state.gitHeader && (isBinaryMarker(line) || GIT_METADATA_PREFIXES.some(prefix => line.startsWith(prefix)))) {
+    applyGitMetadataChange(scope, state, line);
   } else {
-    // Trailing body lines overrun the advertised range. Git’s email footer is allowed after a complete hunk.
+    if (state.gitHeader && line.startsWith("Binary files ")) throw new ChangedRegionError(INVALID_PATCH);
+    // Trailing body lines overrun the advertised range. Git's email footer is allowed after a complete hunk.
     if (state.filePair && /^[ +\-]/u.test(line) && line !== "-- ") throw new ChangedRegionError(INVALID_PATCH);
     return;
   }
   state.change = true;
-  state.pending = false;
+  state.pending = state.pendingContent !== undefined;
 }
 
 /**
- * Decides whether a Git `index` line promises a text hunk or binary marker for an existing file.
- * An all-zero blob ID makes no promise: an added file is scanned whole and a deleted file has no lines to scan, and Git prints
- * that header alone for an empty file, or when an option such as `-I` hides every line.
- * Options such as `-w` can hide every line of a mode change or rename and print the same header alone; that output is refused,
- * because it matches a patch cut off after this line.
- * @param line - Patch line inside a Git file section, before its text headers.
- * @returns True when both blob IDs are nonzero and different, or when the line stops before it can show them equal.
+ * Records the content required by an addition or deletion after checking its mode.
+ *
+ * @param state - Git section being read. A second mode cannot cancel outstanding content.
+ * @param line - Candidate Git metadata header line.
+ * @returns Nothing. Leaves other metadata unchanged.
+ * @throws {ChangedRegionError} When a file-mode header carries a non-octal value.
  */
-function indexNamesChangedContent(line: string): boolean {
-  const blobs = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-7]+)?$/u.exec(line);
-  // A line cut off inside its blob IDs, or before its mode, cannot show that the content is unchanged.
-  if (!blobs) return /^index [0-9a-f]*\.{0,2}[0-9a-f]* ?$/u.test(line);
-  return blobs[1] !== blobs[2] && !/^0+$/u.test(blobs[1] ?? "") && !/^0+$/u.test(blobs[2] ?? "");
+function readFileModeHeader(state: DiffParseState, line: string): void {
+  for (const [prefix, change] of [["new file mode ", "addition"], ["deleted file mode ", "deletion"]] as const) {
+    if (!line.startsWith(prefix)) continue;
+    if (!isValidGitMode(line.slice(prefix.length))) throw new ChangedRegionError(INVALID_PATCH);
+    state.pendingContent = state.pendingContent ? "edit" : change;
+  }
+}
+
+/**
+ * Records a Git metadata-only change (mode, empty new file, rename/copy, or binary marker) against `scope` and `state`.
+ *
+ * @param scope - Selection receiving surviving destinations and prior paths for deletions.
+ * @param state - Active parse state updated in place.
+ * @param line - Validated Git metadata change line.
+ * @returns Nothing. Updates `scope` and `state` in place.
+ * @throws {ChangedRegionError} When a file-mode header carries a non-octal value.
+ */
+function applyGitMetadataChange(scope: ChangedRegionScope, state: DiffParseState, line: string): void {
+  readFileModeHeader(state, line);
+  if (state.gitHeader && line.startsWith("deleted file mode ")) {
+    state.sectionDeleted = true;
+    const oldPath = parseGitHeaderPaths(state.gitHeader).oldPath;
+    if (oldPath) recordRemovedFile(scope, state, oldPath);
+  }
+  const binary = isBinaryMarker(line);
+  if (binary) state.pendingContent = undefined;
+  // Binary edits have no text hunks. The surviving file still needs parsing so a NUL byte can invalidate the scan.
+  if (state.gitHeader && !state.sectionDeleted && (binary || line.startsWith("new mode ") || line.startsWith("new file mode "))) {
+    const target = sameGitHeaderPath(state.gitHeader);
+    if (target) {
+      state.wholeFile = binary || line.startsWith("new file mode ");
+      selectDiffFile(scope, state, target);
+    }
+  }
+  // A rename or copy can select a destination even when none of its lines changed.
+  if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
+    const target = decodeGitPath(line.slice(line.indexOf("to ") + 3));
+    state.renameTarget = target;
+    selectDiffFile(scope, state, target);
+  }
+}
+
+/**
+ * Check whether an index header proves that an added or deleted file was empty.
+ * For an addition, Git writes zeros on the old side and the empty blob ID on the new side. A deletion reverses them.
+ * A second index cannot replace content promised by the first.
+ *
+ * @param state - Current section and any change announced by its metadata.
+ * @param line - Git index header before the text headers.
+ * @returns Nothing. Updates the section's pending content requirement.
+ */
+function readIndexHeader(state: DiffParseState, line: string): void {
+  const blobs = /^index ([0-9a-f]{4,})\.\.([0-9a-f]{4,})(?: [0-7]{6})?$/u.exec(line);
+  const oldBlob = blobs?.[1] ?? "";
+  const newBlob = blobs?.[2] ?? "";
+  let presentBlobId: string | undefined;
+  if (state.pendingContent === "addition" && /^0+$/u.test(oldBlob)) presentBlobId = newBlob;
+  if (state.pendingContent === "deletion" && /^0+$/u.test(newBlob)) presentBlobId = oldBlob;
+  if (presentBlobId && EMPTY_BLOBS.some(id => id.startsWith(presentBlobId))) {
+    state.pendingContent = undefined;
+    state.pending = false;
+  } else if (state.pendingContent || !blobs || oldBlob !== newBlob) {
+    // A header cut off part way, such as `index 1234567..89abcde 100`, also promises content.
+    state.pendingContent = "edit";
+    state.pending = true;
+  }
 }
 
 /**
@@ -755,13 +1555,38 @@ function indexNamesChangedContent(line: string): boolean {
  * @returns Nothing. Adds the project-relative target when it falls inside the scan.
  */
 function selectDiffFile(scope: ChangedRegionScope, state: DiffParseState, path: string): void {
-  state.currentFile = path !== "/dev/null" && path.startsWith(state.prefix) ? path.slice(state.prefix.length) : undefined;
+  state.currentFile = mappedDiffPath(state, path);
   // Keep only surviving files inside the selected project when Git reports repository-relative paths.
   if (state.currentFile) {
     scope.changedFiles.add(state.currentFile);
-    // All findings in a newly added file belong to this change.
-    if (state.isNewFile) scope.wholeFiles.add(state.currentFile);
+    if (state.wholeFile) scope.wholeFiles.add(state.currentFile);
   }
+}
+
+/**
+ * Remember a removed source for Git replay without adding a missing file to the live scan.
+ *
+ * @param scope - change selection that owns the prior path
+ * @param state - prefixes selected for this patch
+ * @param path - decoded old name
+ * @returns Nothing. Paths outside the project are skipped.
+ */
+function recordRemovedFile(scope: ChangedRegionScope, state: DiffParseState, path: string): void {
+  const file = mappedDiffPath(state, path);
+  if (file && isSafeRelativePatchPath(file)) (scope.removedFiles ??= new Set()).add(file);
+}
+
+/**
+ * Map an old or new Git name into the selected project.
+ *
+ * @param state - prefixes selected for this patch
+ * @param path - decoded path without a Git side prefix
+ * @returns A project-relative name, or undefined for the missing side of a change (`/dev/null`) or a path outside the project.
+ */
+function mappedDiffPath(state: DiffParseState, path: string): string | undefined {
+  if (path === "/dev/null") return undefined;
+  const full = state.prependPrefix + path;
+  return full.startsWith(state.prefix) ? full.slice(state.prefix.length) : undefined;
 }
 
 /**
@@ -788,39 +1613,6 @@ function applyHunkBodyLine(scope: ChangedRegionScope, state: DiffParseState, lin
 }
 
 /**
- * Normalizes a unified-diff target-header path for finding lookup while preserving `/dev/null` as the deleted-target marker.
- *
- * @param rawPath - Raw path suffix extracted after the `+++ ` header prefix.
- * @returns Normalized forward-slash path relative to the diff root, or `/dev/null` for deleted targets.
- */
-function diffPath(rawPath: string): string {
-  // Git separates an optional timestamp with a tab. Spaces before the tab belong to the filename.
-  const path = rawPath.replace(/\t.*$/u, "");
-  return decodeGitPath(path).replace(/^(?:a|b)\//u, "");
-}
-
-// Git quotes non-ASCII bytes in octal and uses named escapes for control characters, quotation marks and literal backslashes.
-const GIT_PATH_ESCAPES: Record<string, string> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", '"': '"', "\\": "\\" };
-
-/**
- * Decode the pathname Git prints in patch headers or rename metadata so it matches the file discovered on disk.
- *
- * @param path - A pathname from the patch, optionally enclosed in double quotes.
- * @returns The decoded Git pathname, including any directory prefix supplied by the caller.
- */
-function decodeGitPath(path: string): string {
-  // Git leaves ordinary names unquoted, including any spaces in the filename.
-  if (!path.startsWith('"') || !path.endsWith('"')) return path;
-  return path.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\([abtnvfr"\\])/gu, (escaped: string, named: string | undefined) => {
-    // Named escapes represent literal characters in the filename, such as a tab or quotation mark.
-    if (named !== undefined) return GIT_PATH_ESCAPES[named] ?? named;
-    // A UTF-8 character can span several octal-escaped bytes. Decode each run together.
-    const octets = escaped.split("\\").slice(1).map(digits => Number.parseInt(digits, 8));
-    return Buffer.from(octets).toString("utf8");
-  });
-}
-
-/**
  * Collects new, non-ignored files for a working-tree review because Git has no hunks yet for these files.
  * Reads NUL-separated paths from `git ls-files` to keep filenames with spaces or newlines intact.
  *
@@ -844,6 +1636,7 @@ function untrackedFileScope(changedScope: ChangedScopeMode, projectRoot: string)
 function mergeScopes(scopes: ChangedRegionScope[], changedScope: ChangedScopeMode): ChangedRegionScope {
   const merged: ChangedRegionScope = { mode: changedScope, rangesByFile: new Map(), wholeFiles: new Set(), changedFiles: new Set() };
   for (const scope of scopes) {
+    for (const file of scope.removedFiles ?? []) (merged.removedFiles ??= new Set()).add(file);
     for (const file of scope.changedFiles) {
       merged.changedFiles.add(file);
     }
@@ -905,7 +1698,8 @@ function mergeRanges(ranges: ChangedRange[]): ChangedRange[] {
  */
 function gitOutput(args: string[], projectRoot: string): string {
   try {
-    return execFileSync("git", args, { cwd: projectRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    // One lockfile change can pass Node's default limit of 1 MiB, which would refuse the whole scan.
+    return execFileSync("git", args, { cwd: projectRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: Infinity });
   } catch (error) {
     // For example, `--since main` can fail in a shallow checkout where that branch is missing.
     // When Git supplies no detail, the user still sees that the change selection failed.

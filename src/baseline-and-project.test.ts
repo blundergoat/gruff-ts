@@ -236,7 +236,8 @@ test("working-tree diff treats untracked files as whole-file changed", () => {
 
       const report = analyse({ ...baselineRoundTripOptions(), diff: "working-tree" });
       assert.deepEqual([...evalFindingFiles(report)], ["untracked.ts"]);
-      assert.equal(report.suppressedCount !== undefined && report.suppressedCount > 0, true);
+      assert.equal(report.paths.analysedFiles, 1);
+      assert.equal(report.suppressedCount, 0);
     },
   );
 });
@@ -511,6 +512,27 @@ test("a scan of one file leaves reviewed findings in unscanned files unresolved"
     // b.ts was never read, so its reviewed findings are unknown rather than resolved.
     assert.equal(partial.baseline?.resolvedFindings, 0);
     assert.ok((partial.baseline?.unchangedFindings ?? 0) > 0, "a.ts findings stay reviewed");
+  });
+});
+
+test("a security-only scan leaves reviews from other pillars unresolved", () => {
+  withTwoFileBaseline((baseline) => {
+    const execution = { securityProfile: true, includeRules: [], excludeRules: [], includePillars: [], excludePillars: [] };
+    const review = analyse({ ...baselineRoundTripOptions(), baseline, shouldSkipBaseline: false, execution });
+    assert.ok((review.baseline?.unchangedFindings ?? 0) > 0);
+    assert.equal(review.baseline?.resolvedFindings, 0);
+  });
+});
+
+test("baseline generation saves both files while a diff reports only the selected file", () => {
+  withTwoFileBaseline((baseline) => {
+    const diffPatch = "--- a/a.ts\n+++ b/a.ts\n@@ -2 +2 @@\n-old();\n+  eval(value);\n";
+    const generated = analyse({ ...baselineRoundTripOptions(), generateBaseline: baseline, diffPatch });
+    assert.equal(generated.paths.analysedFiles, 1);
+    assert.deepEqual(generated.paths.scanned, ["a.ts"]);
+    assert.equal(generated.baseline?.generated, true);
+    const review = analyse({ ...baselineRoundTripOptions(), baseline, shouldSkipBaseline: false });
+    assert.deepEqual(review.findings, []);
   });
 });
 

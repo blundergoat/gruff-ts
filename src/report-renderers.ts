@@ -3,7 +3,7 @@
 // Use JSON for individual findings, summary JSON for totals, and hotspot JSON for the highest-priority files.
 // Converts report paths to project-relative form so a reader can compare output from different machines.
 import { findingIdentities } from "./baseline-identity.ts";
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { AnalysisReport, Finding, OutputFormat, ScanSurfaceNote, Severity, SkippedPath, SuppressionSummary } from "./types.ts";
 import { OUTPUT_VOLUME_HINT_THRESHOLD } from "./constants.ts";
 import { MINIFIED_FILE_PATTERN } from "./discovery.ts";
@@ -129,7 +129,7 @@ interface MachineEnvelopeCore {
     topOffenders: Array<{ file: string; score: number | null; penalty: number; findings: number }>;
   };
   diagnostics: MachineDiagnostic[];
-  paths: { analysedFiles: number; details: MachinePathDetail[]; ignoredPaths: string[]; missingPaths: string[] };
+  paths: { analysedFiles: number; extensions: { ts: { paths: { scanned: string[] } } }; details: MachinePathDetail[]; ignoredPaths: string[]; missingPaths: string[] };
   suppressions: MachineSuppression[];
   baseline?: { applied: boolean; generated: boolean; path?: string; source: string; suppressedFindings: number; entries: number; newFindings: number; unchangedFindings: number; resolvedFindings: number };
   diff?: { enabled: true; filteredFindings: number; mode: "changed-regions" };
@@ -177,7 +177,10 @@ function toJsonSummary(report: AnalysisReport, exitCode?: number): JsonSummaryRe
  */
 function machineEnvelopeCore(report: AnalysisReport, exitCode = exitFor(report, report.run.failOn)): MachineEnvelopeCore {
   const { details, ignoredPaths } = machinePathProjection(report);
-  const missingPaths = machinePaths(report.paths.missingPaths, report.run.projectRoot);
+  const missingPaths = machinePaths(report.paths.missingPaths.filter((path) => canPublish(path, report.run.projectRoot)), report.run.projectRoot);
+  // Match the other ports' UTF-8 ordering even for names outside the Unicode basic multilingual plane.
+  const scanned = machinePaths(report.paths.scanned, report.run.projectRoot)
+    .sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
   return {
     tool: report.tool,
     run: machineRun(report),
@@ -199,6 +202,7 @@ function machineEnvelopeCore(report: AnalysisReport, exitCode = exitFor(report, 
     diagnostics: report.diagnostics.map((diagnostic) => machineDiagnostic(diagnostic, report.run.projectRoot)),
     paths: {
       analysedFiles: report.paths.analysedFiles,
+      extensions: { ts: { paths: { scanned } } },
       details,
       ignoredPaths,
       missingPaths,
@@ -223,7 +227,7 @@ function machineEnvelopeCore(report: AnalysisReport, exitCode = exitFor(report, 
       diff: { enabled: true as const, filteredFindings: report.suppressedCount, mode: "changed-regions" as const },
     }),
     ...(report.notes === undefined ? {} : {
-      extensions: { ts: { topLevel: { notes: report.notes.map((note) => {
+      extensions: { ts: { topLevel: { notes: report.notes.filter((note) => canPublish(note.path, report.run.projectRoot)).map((note) => {
         const path = machinePath(note.path, report.run.projectRoot);
         return { ...note, path, message: note.message.replace(note.path, () => path) };
       }) } } },
@@ -243,7 +247,7 @@ function machineRun(report: AnalysisReport): MachineEnvelopeCore["run"] {
   return {
     failOn: report.run.failOn,
     format: report.run.format,
-    inputs: machinePaths(report.run.inputs ?? ["."], report.run.projectRoot),
+    inputs: machinePaths((report.run.inputs ?? ["."]).filter((path) => canPublish(path, report.run.projectRoot)), report.run.projectRoot),
     projectRoot: ".",
     ...(report.run.config === undefined ? {} : optionalMachinePath("config", report.run.config, report.run.projectRoot)),
     ...(report.run.includeIgnored === true ? { includeIgnored: true as const } : {}),
@@ -371,8 +375,9 @@ function machineSuppression(suppression: SuppressionSummary, projectRoot: string
  * @throws {Error} Normalized ignored paths and skip-detail paths differ in length, value, or order.
  */
 function machinePathProjection(report: AnalysisReport): { details: MachinePathDetail[]; ignoredPaths: string[] } {
-  const details = report.paths.skipped.map((skipped) => machinePathDetail(skipped, report.run.projectRoot));
-  const ignoredPaths = machinePaths(report.paths.ignoredPaths, report.run.projectRoot);
+  const { projectRoot } = report.run;
+  const details = report.paths.skipped.filter((skipped) => canPublish(skipped.path, projectRoot)).map((skipped) => machinePathDetail(skipped, projectRoot));
+  const ignoredPaths = machinePaths(report.paths.ignoredPaths.filter((path) => canPublish(path, projectRoot)), projectRoot);
   if (ignoredPaths.length !== details.length || ignoredPaths.some((path, index) => path !== details[index]?.path)) {
     throw new Error("Machine ignored paths must be the exact projection of path details.");
   }
@@ -442,6 +447,18 @@ function machinePaths(values: readonly string[], projectRoot: string): string[] 
 }
 
 /**
+ * Reports whether a report location can express a path. A name such as `a:b.ts` cannot be told apart from a drive path.
+ * Callers leave the path out. That loses no result, because Gruff never scans such a file, and a missing one still fails the run.
+ *
+ * @param pathValue - File or directory path from the native report.
+ * @param projectRoot - Root directory that a relative path starts from.
+ * @returns False when the project-relative path starts like a Windows drive.
+ */
+function canPublish(pathValue: string, projectRoot: string): boolean {
+  return !/^[A-Za-z]:/u.test(relative(projectRoot, resolve(projectRoot, pathValue)));
+}
+
+/**
  * Includes a portable path when a report can point to a file inside the selected project.
  * An empty object omits an external path, such as a config the user keeps in a sibling project.
  *
@@ -453,7 +470,7 @@ function machinePaths(values: readonly string[], projectRoot: string): string[] 
 function optionalMachinePath<Key extends string>(key: Key, pathValue: string, projectRoot: string): Partial<Record<Key, string>> {
   const relativeValue = (isAbsolute(pathValue) ? relative(projectRoot, pathValue) : pathValue).replaceAll("\\", "/");
   // An external settings file can affect the run without appearing as a location in its JSON.
-  if (isAbsolute(relativeValue) || relativeValue === ".." || relativeValue.startsWith("../")) {
+  if (isAbsolute(relativeValue) || relativeValue === ".." || relativeValue.startsWith("../") || !canPublish(pathValue, projectRoot)) {
     return {};
   }
   return { [key]: machinePath(pathValue, projectRoot) } as Partial<Record<Key, string>>;

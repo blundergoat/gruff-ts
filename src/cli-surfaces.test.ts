@@ -13,7 +13,7 @@ import { analyse, buildProgram, renderReport, ruleDescriptors } from "./cli.ts";
 import { VERSION } from "./constants.ts";
 import type { AnalysisReport } from "./cli.ts";
 import { ruleDefaultEnabled } from "./rules.ts";
-import { analyseFixture, REPO_ROOT } from "./test-fixtures.ts";
+import { analyseFixture, analyseProject, REPO_ROOT } from "./test-fixtures.ts";
 
 const VERSION_PATTERN = VERSION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -487,6 +487,14 @@ test("json report emits only canonical v3 paths without mutating findings", () =
   assert.equal("file" in nativeFinding, false);
 });
 
+// A literal backslash can alias a different source after path normalization.
+test("refuse ambiguous POSIX source names", { skip: process.platform === "win32" }, () => {
+  for (const name of ["a:b.ts", "dir\\name.ts"]) {
+    const files = { [name]: "export {};", "dir/name.ts": "export {};" };
+    assert.throws(() => analyseProject(files), /drive prefix or literal backslash/u);
+  }
+});
+
 // A scan launched from a sibling directory names its target as `../project`. The JSON report must still be
 // published, with the operand made project-relative, and a baseline outside the project simply has no path.
 // Spawns the built binary three times and writes a project and a baseline inside a fresh temporary directory,
@@ -710,7 +718,7 @@ const SARIF_FIXTURE_REPORT: AnalysisReport = {
   tool: { name: "gruff-ts", version: "0.1.0-test" },
   run: { projectRoot: "/tmp/project", format: "sarif", failOn: "none", generatedAt: "2026-05-15T00:00:00.000Z" },
   summary: { advisory: 1, warning: 1, error: 1, total: 3 },
-  paths: { analysedFiles: 1, ignoredPaths: [], skipped: [], missingPaths: [] },
+  paths: { analysedFiles: 1, scanned: ["src/bad.ts"], ignoredPaths: [], skipped: [], missingPaths: [] },
   diagnostics: [],
   suppressions: [],
   findings: [
@@ -908,7 +916,7 @@ const ESCAPING_FIXTURE_REPORT: AnalysisReport = {
   tool: { name: "gruff-ts", version: "0.1.0-test<script>" },
   run: { projectRoot: "/tmp/project", format: "html", failOn: "none", generatedAt: "2026-05-15T00:00:00.000Z" },
   summary: { advisory: 0, warning: 1, error: 1, total: 2 },
-  paths: { analysedFiles: 1, ignoredPaths: [], skipped: [], missingPaths: [] },
+  paths: { analysedFiles: 1, scanned: ["src/<bad>.ts"], ignoredPaths: [], skipped: [], missingPaths: [] },
   diagnostics: [],
   suppressions: [],
   findings: [

@@ -2,8 +2,9 @@
 //
 // Owns the single allowlist of scannable extensions (`pushSourceFile`), applies ignore rules in precedence order
 // (`paths.ignore`, VCS directories, `.gitignore`, third-party/minified defaults, and fallback directories), and normalizes display paths.
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { ConfigLoadError } from "./config-load-error.ts";
 import type { AnalysisOptions, Config, IgnoreSource, ScanSurfaceNote, SkippedPath } from "./types.ts";
 
 // `absolutePath` is what `node:fs` operates on; `displayPath` is project-relative inside the run root and absolute outside it.
@@ -48,15 +49,18 @@ interface GitIgnoreRule {
 }
 
 /**
- * Reads the filesystem, resolving options' paths against projectRoot and using config and options to decide what to skip.
- * With no paths, scans projectRoot. Deduplicates files by absolute path and sorts files and skips to preserve stable report order.
+ * Discover sources under the requested paths or the whole project when no paths are supplied.
+ * Keep unchanged files with portable names so project rules can read them for context.
+ * Deduplicate files by absolute path and sort files and skips for stable report order.
  *
  * @param projectRoot - base directory used to resolve requested paths and format report paths
  * @param options - scan options supplying target paths and ignore bypass settings
  * @param config - user configuration supplying explicit ignore patterns
+ * @param selected - paths that must be unambiguous. Omit to validate every source. An empty set lets an empty diff skip all ambiguous names.
  * @returns discovered files, missing paths, skipped paths and reasons, and notes for inputs that add no files or missing paths
+ * @throws {ConfigLoadError} when an ambiguous name or its normalized spelling matches a required path
  */
-export function discoverSources(projectRoot: string, options: AnalysisOptions, config: Config): SourceDiscoveryResult {
+export function discoverSources(projectRoot: string, options: AnalysisOptions, config: Config, selected?: ReadonlySet<string>): SourceDiscoveryResult {
   const discovery: SourceDiscovery = { files: [], missingPaths: [], skipped: new Map<string, SkippedPath>() };
   const inputs = options.paths.length > 0 ? options.paths : ["."];
   const notes: ScanSurfaceNote[] = [];
@@ -72,6 +76,13 @@ export function discoverSources(projectRoot: string, options: AnalysisOptions, c
     }
   }
 
+  discovery.files = discovery.files.filter((file) => {
+    const path = relative(projectRoot, file.absolutePath);
+    if ((sep !== "/" || !path.includes("\\")) && !/^[A-Za-z]:/u.test(path)) return true;
+    // On POSIX a literal backslash can make two different files share one display path. Check both spellings before skipping a file.
+    if (selected && !selected.has(path) && !selected.has(file.displayPath)) return false;
+    throw new ConfigLoadError("A source path has a drive prefix or literal backslash.", "Rename it or exclude it from the scan.");
+  });
   discovery.files.sort((left, right) => left.displayPath.localeCompare(right.displayPath));
   const skipped = [...discovery.skipped.values()].sort((left, right) => left.path.localeCompare(right.path));
   return { files: uniqueFiles(discovery.files), missingPaths: discovery.missingPaths, ignoredPaths: skipped.map((entry) => entry.path), skipped, notes };
@@ -230,7 +241,7 @@ function isScannableSourceFile(absolutePath: string): boolean {
  * @param absolutePath - candidate file path whose lowercase extension is checked
  * @returns true when the extension belongs to the script file allowlist
  */
-function isScriptFile(absolutePath: string): boolean {
+export function isScriptFile(absolutePath: string): boolean {
   return SCRIPT_FILE_EXTENSIONS.includes(extname(absolutePath).slice(1).toLowerCase());
 }
 
@@ -903,7 +914,7 @@ function isInsideProject(projectRoot: string, path: string): boolean {
  * @param path - candidate display path to test
  * @returns true when the candidate path matches the config ignore pattern
  */
-function pathMatches(pattern: string, path: string): boolean {
+export function pathMatches(pattern: string, path: string): boolean {
   if (pattern === path) {
     return true;
   }
@@ -987,6 +998,58 @@ export function displayPath(projectRoot: string, inputPath: string): string {
     return absoluteInputPath.replaceAll("\\", "/");
   }
   return projectRelativePath;
+}
+
+/**
+ * Finds the report path of what `inputPath` names on disk after following links. Git lists files under these names, never through a link.
+ *
+ * @param projectRoot - run root that anchors relative paths
+ * @param inputPath - path that may name a link or go through one
+ * @returns The target's path, absolute when it lies outside the run root, or undefined when nothing exists there
+ */
+export function linkTargetPath(projectRoot: string, inputPath: string): string | undefined {
+  const absolute = absolutize(projectRoot, inputPath);
+  return existsSync(absolute) ? displayPath(realpathSync(projectRoot), realpathSync(absolute)) : undefined;
+}
+
+/**
+ * Finds the names a scan gives to files that the requested paths reach through a link.
+ *
+ * @param projectRoot - run root that every name is relative to
+ * @param paths - requested scan paths, which may name a link or go through one
+ * @param realNames - report paths as Git lists them
+ * @returns Each linked name with the real name behind it. Missing paths and links leaving the project add nothing.
+ */
+export function linkedFileNames(projectRoot: string, paths: string[], realNames: string[]): Map<string, string> {
+  const linked = new Map<string, string>();
+  for (const path of paths) {
+    const name = displayPath(projectRoot, absolutize(projectRoot, path));
+    const target = linkTargetPath(projectRoot, path);
+    if (target === undefined || target === name || isAbsolute(target)) continue;
+    const directory = target === "." ? "" : `${target}/`;
+    for (const file of realNames) {
+      if (file === target) linked.set(name, file);
+      else if (file.startsWith(directory)) linked.set(`${name}/${file.slice(directory.length)}`, file);
+    }
+  }
+  return linked;
+}
+
+/**
+ * Finds the first requested path that is named inside the project but leads to a scanned file outside it.
+ *
+ * @param projectRoot - run root that separates inside from outside
+ * @param paths - requested scan paths
+ * @param files - discovered files. A link to only ignored or unsupported files leads to none of them.
+ * @returns The path as requested, or undefined when every scanned file lies where its name says
+ */
+export function pathLeavingProject(projectRoot: string, paths: string[], files: SourceFile[]): string | undefined {
+  return paths.find((path) => {
+    const name = displayPath(projectRoot, absolutize(projectRoot, path));
+    const target = linkTargetPath(projectRoot, path);
+    if (target === undefined || !isAbsolute(target) || isAbsolute(name)) return false;
+    return files.some((file) => file.displayPath === name || file.displayPath.startsWith(`${name}/`));
+  });
 }
 
 /**

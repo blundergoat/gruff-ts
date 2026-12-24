@@ -1,13 +1,18 @@
 // Dead-code rules: unused private methods, unreachable statements after terminators, unused
 // named imports. Invoked from the analyseTypeScriptRules orchestrator alongside the line-rules
 // pass; they share the same `codeSource` mask and emit findings on a stable per-file order.
+import { createRequire } from "node:module";
+import type { Identifier, Node } from "typescript";
 import { type SourceFile } from "./discovery.ts";
 import { commentRecords, type CommentRecord } from "./comment-scanner.ts";
 import { makeFinding } from "./findings.ts";
 import { escapeRegex, finding } from "./findings-helpers.ts";
 import { decoratedPrivateModifiers, namedImportBindings, type ParsedScript } from "./parsed-script.ts";
+import { isImportedCalleeShadowed } from "./security-flow-rules.ts";
 import { byteLine, countMatches } from "./text-scans.ts";
 import type { Finding } from "./types.ts";
+
+const syntax = createRequire(import.meta.url)("typescript") as typeof import("typescript");
 
 /**
  * Scans for likely unused private methods. The declaration counts as one call-shaped match.
@@ -182,9 +187,8 @@ function isTerminatingStatement(trimmedLine: string): boolean {
 }
 
 /**
- * Reports `waste.unused-import` for named specifiers unused elsewhere, preferring the shared AST (`parsed`) over masked text scanning.
- * Checks both masked code and raw template-literal `${...}` interpolations so interpolated identifiers still count as used.
- * Never throws; writes to `findings` under the public per-file rule contract so finding order and message shape remain stable.
+ * Reports named imports with no visible use in this file. The shared parse distinguishes local bindings and sees template expressions.
+ * If syntax errors make the scope unclear, keep the text check so an incomplete tree cannot hide a use.
  *
  * @param file - provides the file path metadata for emitted findings
  * @param source - masked code used for fallback import scanning and identifier reference counts
@@ -197,8 +201,13 @@ function isTerminatingStatement(trimmedLine: string): boolean {
 export function analyseUnusedImports(file: SourceFile, source: string, rawSource: string, findings: Finding[], parsed?: ParsedScript, comments?: CommentRecord[]): void {
   const linked = jsDocLinkTargets(rawSource, comments);
   if (parsed) {
-    for (const binding of namedImportBindings(parsed)) {
-      if (!linked.has(binding.name) && isUnusedImportBinding(source, rawSource, binding.name)) {
+    const bindings = namedImportBindings(parsed).filter((binding) => !linked.has(binding.name));
+    const unused = new Set(bindings.map((binding) => binding.name));
+    if (parsed.diagnostics.length === 0) {
+      removeReferencedImports(parsed.sourceFile, unused);
+    }
+    for (const binding of bindings) {
+      if (unused.has(binding.name) && (parsed.diagnostics.length === 0 || isUnusedImportBinding(source, rawSource, binding.name))) {
         findings.push(unusedImportFinding(file, binding.name, binding.line));
       }
     }
@@ -213,6 +222,65 @@ export function analyseUnusedImports(file: SourceFile, source: string, rawSource
       findings.push(unusedImportFinding(file, name, statement.line));
     }
   }
+}
+
+/**
+ * Removes names as soon as the file uses their imported bindings. The import list itself supplies no uses.
+ *
+ * @param node - syntax subtree to search
+ * @param unused - local names that still need a reference
+ * @returns Nothing. Leaves only unreferenced names in unused.
+ */
+function removeReferencedImports(node: Node, unused: Set<string>): void {
+  if (unused.size === 0 || syntax.isImportDeclaration(node)) return;
+  if (syntax.isIdentifier(node) && unused.has(node.text) && referencesImport(node)) {
+    unused.delete(node.text);
+  }
+  node.forEachChild((child) => removeReferencedImports(child, unused));
+}
+
+/**
+ * Distinguishes the imported name from a property key, a parameter or a local variable with the same spelling.
+ *
+ * @param node - identifier with the same name as a named import
+ * @returns True when the identifier can refer to that import.
+ */
+function referencesImport(node: Identifier): boolean {
+  const parent = node.parent;
+  if (syntax.isQualifiedName(parent)) return parent.left === node;
+  if (syntax.isBindingElement(parent) && parent.propertyName === node) return false;
+  if (syntax.isExportSpecifier(parent) && parent.propertyName && parent.name === node) return false;
+  if (namesMemberOrParameter(node)) return false;
+  // In `price: price`, the parameter hides a value, but its annotation can still use the imported type.
+  if (syntax.isTypeReferenceNode(parent)) return true;
+  // Interfaces and implements clauses use types. A class's extends expression reads a runtime value.
+  if (isTypeHeritageReference(parent)) return true;
+  return !isImportedCalleeShadowed(node, node.text);
+}
+
+/**
+ * Recognises a name that a member or parameter introduces, which never reads an outer binding.
+ *
+ * @param node - identifier with the same name as a named import
+ * @returns True for a property, method or parameter name, including one in a method signature of an interface.
+ */
+function namesMemberOrParameter(node: Identifier): boolean {
+  const parent = node.parent;
+  return (syntax.isPropertyAccessExpression(parent) || syntax.isPropertyAssignment(parent) || syntax.isClassElement(parent)
+    || syntax.isTypeElement(parent) || syntax.isMethodDeclaration(parent) || syntax.isParameter(parent)) && parent.name === node;
+}
+
+/**
+ * Distinguish type heritage from the constructor expression a class extends at runtime.
+ *
+ * @param node - parent of the potential type name
+ * @returns True for a class's `implements` clause or an interface's `extends` clause, where a value parameter cannot hide the imported type.
+ */
+function isTypeHeritageReference(node: Node): boolean {
+  // A qualified type such as Models.Shape reads the imported namespace at the left edge.
+  while (syntax.isPropertyAccessExpression(node)) node = node.parent;
+  return syntax.isExpressionWithTypeArguments(node) && syntax.isHeritageClause(node.parent)
+    && (node.parent.token === syntax.SyntaxKind.ImplementsKeyword || syntax.isInterfaceDeclaration(node.parent.parent));
 }
 
 /**
@@ -324,7 +392,7 @@ function unusedImportFinding(file: SourceFile, name: string, line: number): Find
     pillar: "maintainability",
     confidence: "medium",
     symbol: name,
-    remediation: "Remove the unused import.",
+    remediation: "Check for type uses and preserve any module side effects with a bare import. Remove the unused import.",
     metadata: { importName: name },
   });
 }

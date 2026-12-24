@@ -50,6 +50,16 @@ const parsedSyntaxIndexes = new WeakMap<ParsedScript, ParsedSyntaxIndex>();
 export function decoratedPrivateModifiers(parsed: ParsedScript): Set<number> {
   return parsedSyntaxIndex(parsed).decoratedPrivateModifiers;
 }
+
+/**
+ * Distinguishes interface and object type members from class methods and function overloads.
+ * @param node - callable from the shared parse, absent in a text-only scan
+ * @returns True only for a method signature in a type.
+ */
+export function isTypeOnlyMethod(node: TsNode | undefined): boolean {
+  return node !== undefined && typescriptSyntax.isMethodSignature(node);
+}
+
 const overloadGroups = new WeakMap<TsNode, Set<TsNode>>();
 
 /**
@@ -775,7 +785,7 @@ export interface DestructuredParameterSlot {
  * One documented callable projected for docblock tag rules (`docs.missing-param-tag`, `docs.missing-return-tag`, `docs.stale-param-tag`).
  *
  * Covers exported declarations plus constants, methods, and private callables when `everyCallable` is enabled:
- * - `docText` holds JSDoc interior text (empty when `hasJsDoc` is false for `//` or `/* *\/` comments);
+ * - `docText` holds the JSDoc body or the original plain comment, including its delimiters.
  * - `parameterNames` lists identifier parameters while `destructuredParameters` tracks object/array binding patterns separately;
  * - `line` anchors findings on the comment's one-based start line for stable fingerprints.
  */
@@ -1116,7 +1126,8 @@ function documentedCallable(sourceFile: TsSourceFile, docHost: TsNode, name: str
   if (nonJsDocStart === undefined) {
     return undefined;
   }
-  return buildDocumentedCallableRecord(sourceFile, name, callable, "", false, nonJsDocStart);
+  const comment = sourceFile.text.slice(nonJsDocStart, docHost.getStart(sourceFile)).trimEnd();
+  return buildDocumentedCallableRecord(sourceFile, name, callable, comment, false, nonJsDocStart);
 }
 
 /**
@@ -1125,7 +1136,7 @@ function documentedCallable(sourceFile: TsSourceFile, docHost: TsNode, name: str
  * @param sourceFile - parsed TypeScript source file supplying text and line numbers
  * @param name - callable display name used in finding messages and fingerprints
  * @param callable - signature node supplying declared and destructured parameters
- * @param docText - JSDoc body text between markers, or empty string for non-JSDoc comments
+ * @param docText - JSDoc body text between markers or the full plain comment
  * @param hasJsDoc - true when the comment is a `/** ... *\/` JSDoc block; false for `//` or `/* *\/` comments
  * @param commentStartPos - zero-based character offset where the leading comment begins
  * @returns Populated `DocumentedExportFunction` record ready for doc-rule evaluation.
@@ -1311,12 +1322,12 @@ export function directivePrologueEnd(parsed: ParsedScript): number {
 }
 
 /**
- * Reports whether a callable throws in its own body; a throw inside a nested function or method does not count.
+ * Reports whether an explicit throw can reach the caller. A nested function owns its own errors.
  * Without a syntax node it falls back to a `throw` keyword search of the masked body, which also matches nested throws.
  *
  * @param callableNode - Shared syntax node when available.
  * @param codeBody - Masked fallback used without the shared parse.
- * @returns True when a throw is present in the callable's own scope.
+ * @returns True when a throw has no enclosing handler in the callable or the fallback finds a throw keyword.
  */
 export function callableHasOwnThrow(callableNode: TsNode | undefined, codeBody: string): boolean {
   if (!callableNode) {
@@ -1324,14 +1335,18 @@ export function callableHasOwnThrow(callableNode: TsNode | undefined, codeBody: 
   }
 
   /**
-   * Visits one child node and returns at the first `throw`; nested functions and methods are not entered.
+   * Searches a child for throws that can escape this part of the callable.
    *
    * @param node - Child syntax to inspect or traverse.
-   * @returns True at the first throw, or undefined to continue the walk.
+   * @returns True at the first escaping throw, or undefined to continue the walk.
    */
   const findThrow = (node: TsNode): true | undefined => {
     if (typescriptSyntax.isThrowStatement(node)) {
       return true;
+    }
+    // The catch handles every throw from its try block. A rethrow or a cleanup failure can still reach an outer handler.
+    if (typescriptSyntax.isTryStatement(node) && node.catchClause) {
+      return findThrow(node.catchClause) ?? (node.finallyBlock && findThrow(node.finallyBlock));
     }
     return typescriptSyntax.isFunctionLike(node) ? undefined : node.forEachChild(findThrow);
   };

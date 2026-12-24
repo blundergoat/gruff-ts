@@ -22,7 +22,7 @@ Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than 
 
 | Field | Value |
 | --- | --- |
-| Release line | `0.6.0` |
+| Release line | `0.8.0` |
 | Runtime | Node.js `22.12+`; release CI covers 22, 24, and 26 |
 | Runtime dependencies | `commander`, `tsx`, and `typescript` |
 | Package | `@blundergoat/gruff-ts` |
@@ -95,7 +95,7 @@ Open `http://127.0.0.1:8767/` for the dashboard.
 | `summary [paths...]` | Print compact score, pillar, rule, and file summaries. |
 | `report [paths...]` | Render an HTML or JSON report to stdout or `--output`. |
 | `init` | Write the default `.gruff-ts.yaml` to the current directory (`--force` to overwrite). |
-| `migrate-config` | Rewrite a 0.5 config for 0.6 (pruning retired rules, allowlists, and exclusions and validating output), writing to a different file. |
+| `migrate-config` | Rewrite a 0.5 config for the current version (pruning retired rules, allowlists, and exclusions and validating output), writing to a different file. |
 | `list-rules` | Print rule metadata as text or JSON. |
 | `list-profiles` | Print the built-in profiles (`gruff.minimal`, `gruff.recommended`, `gruff.strict`) with their rule-count summary, as text or JSON. |
 | `check-ignore <paths...>` | Report whether each path is ignored (config, gitignore, or default) with the matching source and pattern; runs no analysis. |
@@ -107,6 +107,8 @@ Open `http://127.0.0.1:8767/` for the dashboard.
 Global console options match the broader gruff CLI surface: `--silent`, `--quiet`, `--ansi` / `--no-ansi`, `--no-interaction`, and `-v` / `-vv` / `-vvv`.
 
 ## Output Formats
+
+In the JSON analysis report, `paths.extensions.ts.paths.scanned` lists the project-relative paths counted in `paths.analysedFiles`, sorted with each file listed once.
 
 `analyse --format <fmt>` accepts:
 
@@ -197,6 +199,12 @@ See [Configuration](docs/configuration.md) for the full config shape.
 
 ## Profiles
 
+On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables all `security` and `sensitive-data` rules — including rules that are off by default in the catalogue or disabled in project settings. Only pillars with active rules count toward the grade. On `analyse`, CLI filters then narrow the selection. The command exits with code `2` if they remove every rule or `--include-rule` names a rule outside the profile. Don't save your usual baseline with `--profile security` or `--include-rule`. The save replaces the whole file with only what that run found, so every other review is lost. Use a separate file name instead.
+
+To load a profile file, include its extension, for example `--profile ./default.json` or `--profile ./security.yaml`.
+
+### Named profiles and files
+
 A `profile:` selects a named bundle of rules instead of enumerating every rule by hand. Three profiles ship with the binary:
 
 | Profile | Intent |
@@ -226,11 +234,11 @@ profile:
     - "examples/**"
 ```
 
-`--profile <name-or-path>` applies a profile for one run (on `analyse`, `report`, `summary`, and `dashboard`) and overrides a config-file `profile:`. The value is a built-in name (the bare `minimal` / `recommended` / `strict` short forms are accepted too) or a path to a `.yaml`/`.yml`/`.json` profile file.
+For named profiles and files, `--profile <name-or-path>` applies a profile for one run (on `analyse`, `report`, `summary`, and `dashboard`) and overrides a config-file `profile:`. The value is a built-in name (the bare `minimal` / `recommended` / `strict` short forms are accepted too) or a path to a `.yaml`/`.yml`/`.json` profile file.
 
 Semantics:
 
-- **Precedence (highest first):** `--profile` flag, config `profile:` block, the `extends:` base chain, the built-in default `gruff.recommended`. A top-level `rules:` entry still overrides the profile for that rule.
+- **Named profile precedence (highest first):** `--profile` flag, config `profile:` block, the `extends:` base chain, the built-in default `gruff.recommended`. A top-level `rules:` entry still overrides the profile for that rule.
 - **`extends:`** accepts a built-in name or a relative file path - never a remote URL, never shell. A shared profile file's top level is itself a profile spec (`extends` / `rules` / `ignoredPaths`).
 - **Last-wins, deterministic:** a child profile's per-rule fields override the parent's same-rule fields, and a child `ignoredPaths` array replaces (does not concatenate) the parent's.
 - **Validated at load time:** an unknown built-in name resolved as a missing file, a missing `extends:` file, an `extends:` cycle, and a rule id outside the catalogue all fail with a clear error before any scan runs.
@@ -292,7 +300,7 @@ git diff | npx gruff-ts analyse --format=json --diff -
 
 Piped Git patches use paths relative to the repository root, including when the scan targets a nested package. From a nested directory, `git diff --no-relative` produces those paths.
 
-Pipe the patch as Git prints it by default. An option that hides every changed line of a file, such as `-w`, `-b` or `-I`, can leave a mode change or rename with no hunk, and that run exits `2`. Paths need the default `a/` and `b/` prefixes: with `diff.mnemonicPrefix` set, add `--src-prefix=a/ --dst-prefix=b/`.
+Pipe the patch as Git prints it by default. An option that hides every changed line of a file, such as `-w`, `-b` or `-I`, can leave a mode change or rename with no hunk, and that run exits `2`. Paths need the default `a/` and `b/` prefixes: with `diff.mnemonicPrefix` set, add `--src-prefix=a/ --dst-prefix=b/`. A reversed patch from `git diff -R` also exits `2`, because its line numbers may not match your files.
 
 Use `--changed-scope file` when a CI workflow intentionally wants every finding from touched
 files, including file-wide metrics such as `size.file-length`. The default `symbol` scope keeps

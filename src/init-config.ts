@@ -26,6 +26,16 @@ const DEFAULT_ACCEPTED_ABBREVIATIONS: readonly string[] = [
   "age", "app", "db", "fs", "id", "io", "key", "log", "max", "min", "now", "raw", "rx", "tx", "ui", "url",
 ];
 
+// Starter agent-harness ignore globs seeded into `paths.ignore` on fresh `gruff-ts init`.
+// `.github/**` is intentionally omitted so GitHub Actions security rules run on newly initialized repositories.
+const DEFAULT_IGNORED_PATHS: readonly string[] = [
+  ".agents/**",
+  ".antigravitycli/**",
+  ".claude/**",
+  ".codex/**",
+  ".goat-flow/**",
+];
+
 // Result of an init write attempt, including the no-clobber branch for existing config files.
 interface InitResult {
   path: string;
@@ -54,6 +64,7 @@ interface InitPromptContext {
  */
 interface PreservedInitConfig {
   ignoredPaths: readonly string[];
+  hasIgnoredPaths: boolean;
   failOn: ReadonlyMap<MinimumSeverityCommand, FailThreshold>;
   sensitiveExclusions: readonly PreservedSensitiveExclusionEntry[];
 }
@@ -66,20 +77,25 @@ interface PreservedSensitiveExclusionEntry {
   reason: string;
 }
 
-const EMPTY_PRESERVED_CONFIG: PreservedInitConfig = { ignoredPaths: [], failOn: new Map(), sensitiveExclusions: [] };
+const EMPTY_PRESERVED_CONFIG: PreservedInitConfig = {
+  ignoredPaths: [],
+  hasIgnoredPaths: false,
+  failOn: new Map(),
+  sensitiveExclusions: [],
+};
 
 /**
  * Render the default .gruff-ts.yaml content from the rule descriptor registry. Output order is schemaVersion → failOn → paths → allowlists →
  * sensitiveExclusions → rules so the highest-impact CI behaviour (gating threshold per command) sits near the top of the file. Sections are separated
  * by blank lines for readability.
  *
- * @param ignoredPaths - path exclusions kept by gruff-ts init --force. An empty list emits ignore: [].
+ * @param ignoredPaths - path exclusions kept by gruff-ts init --force, defaulting to `DEFAULT_IGNORED_PATHS`. An explicit empty list emits `ignore: []`.
  * @param preservedFailOn - existing command gates. Missing entries default to advisory for analyse and none for summary and report.
  * @param preservedSensitiveExclusions - existing reviewed suppressions, re-emitted below the guidance comments; an empty list emits only the comments
  * @returns A YAML document string terminated by a trailing newline.
  */
 function renderDefaultConfig(
-  ignoredPaths: readonly string[] = [],
+  ignoredPaths: readonly string[] = DEFAULT_IGNORED_PATHS,
   preservedFailOn: ReadonlyMap<MinimumSeverityCommand, FailThreshold> = new Map(),
   preservedSensitiveExclusions: readonly PreservedSensitiveExclusionEntry[] = [],
 ): string {
@@ -210,7 +226,8 @@ function writeDefaultConfig(projectRoot: string, shouldOverwrite: boolean): Init
   // An existing alias can supply that policy when the project has no canonical file.
   // If the existing settings cannot be read, regeneration uses defaults.
   const preserved = existingConfigPath !== undefined ? readExistingPreservedConfig(existingConfigPath) : EMPTY_PRESERVED_CONFIG;
-  writeFileSync(targetPath, renderDefaultConfig(preserved.ignoredPaths, preserved.failOn, preserved.sensitiveExclusions));
+  const ignoredPaths = preserved.hasIgnoredPaths ? preserved.ignoredPaths : DEFAULT_IGNORED_PATHS;
+  writeFileSync(targetPath, renderDefaultConfig(ignoredPaths, preserved.failOn, preserved.sensitiveExclusions));
   return { path: targetPath, status: targetExists ? "overwritten" : "written" };
 }
 
@@ -232,9 +249,9 @@ function readExistingPreservedConfig(existingConfigPath: string): PreservedInitC
 
 /**
  * Build the `paths` YAML section with guidance comments and configured ignore patterns.
- * With no supplied exclusions, it emits an empty ignore list because discovery already applies built-in ignores.
+ * Fresh configs seed `DEFAULT_IGNORED_PATHS`; an explicit empty list emits `ignore: []`.
  *
- * @param ignoredPaths - existing path exclusions preserved so user entries survive forced regeneration
+ * @param ignoredPaths - starter or preserved path exclusions written under `paths.ignore`
  * @returns YAML `paths:` block containing either `ignore: []` or JSON-quoted ignore list entries
  */
 function renderPathsSection(ignoredPaths: readonly string[]): string {
@@ -363,4 +380,12 @@ async function promptYesNo(question: string): Promise<boolean> {
 }
 
 export type { InitPromptContext, InitResult };
-export { DEFAULT_CONFIG_FILE_NAME, RULE_OPTION_DEFAULTS, promptYesNo, renderDefaultConfig, shouldPromptForInit, writeDefaultConfig };
+export {
+  DEFAULT_CONFIG_FILE_NAME,
+  DEFAULT_IGNORED_PATHS,
+  RULE_OPTION_DEFAULTS,
+  promptYesNo,
+  renderDefaultConfig,
+  shouldPromptForInit,
+  writeDefaultConfig,
+};

@@ -33,6 +33,7 @@ test("extractPreservedConfigFields reads paths.ignore from a pre-schemaVersion Y
     const preserved = extractPreservedConfigFields(configPath);
 
     assert.deepEqual(preserved.ignoredPaths, ["legacy/**", "vendored/**"]);
+    assert.equal(preserved.hasIgnoredPaths, true);
     assert.equal(preserved.failOn.size, 0);
   });
 });
@@ -63,7 +64,14 @@ test("extractPreservedConfigFields returns empty fields for an empty config file
     const preserved = extractPreservedConfigFields(configPath);
 
     assert.deepEqual(preserved.ignoredPaths, []);
+    assert.equal(preserved.hasIgnoredPaths, false);
     assert.equal(preserved.failOn.size, 0);
+
+    // An explicit empty `paths.ignore: []` stays distinguished from an omitted key so `init --force` does not re-seed defaults.
+    writeFileSync(configPath, "paths:\n  ignore: []\n");
+    const explicitEmpty = extractPreservedConfigFields(configPath);
+    assert.deepEqual(explicitEmpty.ignoredPaths, []);
+    assert.equal(explicitEmpty.hasIgnoredPaths, true);
   });
 });
 

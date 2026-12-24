@@ -11,7 +11,7 @@ const MARKDOWN_SAFETY_REPORT: AnalysisReport = {
   tool: { name: "gruff-ts", version: "0.5.0-test" },
   run: { projectRoot: "/tmp/markdown-project", format: "markdown", failOn: "none", generatedAt: "2026-07-12T00:00:00.000Z" },
   summary: { advisory: 1, warning: 2, error: 0, total: 3 },
-  paths: { analysedFiles: 2, ignoredPaths: [], skipped: [], missingPaths: [] },
+  paths: { analysedFiles: 2, scanned: ["src/[guide]|<tag>`name`.ts", "src/cluster`path.ts"], ignoredPaths: [], skipped: [], missingPaths: [] },
   diagnostics: [],
   suppressions: [],
   findings: [

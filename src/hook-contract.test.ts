@@ -83,10 +83,10 @@ test("hook capabilities advertises gruff.hook.v2", () => {
 
   assert.equal(capabilities.contractVersion, "gruff.hook.v2");
   assert.deepEqual(capabilities.analyzer.name, "gruff-ts");
-  // The twelve family capabilities, each true only because the behaviour behind it exists here.
+  // The family capabilities, each true only because the behaviour behind it exists here.
   assert.deepEqual(Object.keys(capabilities.supports ?? {}).sort(), [
     "baseline", "baselineV3", "changedRanges", "confidenceGate", "deepScanBudget",
-    "diagnostics", "diff", "ignoreReport", "metadata", "newOnly", "scopeField", "stableIdentity",
+    "diagnostics", "diff", "ignoreReport", "metadata", "newOnly", "scopeField", "sizeBandCrossings", "stableIdentity",
   ]);
   assert.equal(Object.values(capabilities.supports ?? {}).every((supported) => supported === true), true);
   assert.deepEqual(capabilities.flags, {
@@ -96,6 +96,7 @@ test("hook capabilities advertises gruff.hook.v2", () => {
     diff: "--diff",
     failOnDiagnostics: "--fail-on-diagnostics",
     minConfidence: "--min-confidence",
+    sizeBandCrossings: "--report-size-crossings",
   });
   assert.equal(capabilities.flagOrder, "any");
 });
@@ -472,6 +473,49 @@ test("hook diff new-only keeps each occurrence beyond the base count", () => {
 
     const equal = runHook(dir, ["hook", "--format", "json", "--no-config", "--diff", "working-tree", "tasks.ts"]);
     assert.deepEqual(asyncForEachLines(equal), []);
+  });
+});
+
+test("size crossings reject ranges and multiple diff selectors before reading Git", () => {
+  const ranges = ["HEAD..HEAD", "HEAD^!", "HEAD^@", "HEAD^-", "HEAD^-1", "HEAD^-12"];
+  for (const selectors of [["--diff", "staged", "--diff", "HEAD"], ["--diff=HEAD", "--diff=staged"], ["--diff=HEAD~1...HEAD"], ...ranges.map((range) => ["--diff", range])]) {
+    const result = spawnSync("bash", [BIN, "hook", "--report-size-crossings", ...selectors], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(result.status, 2, result.stderr);
+    const payload = JSON.parse(result.stdout) as HookPayload;
+    assert.deepEqual(payload.findings, []);
+    assert.deepEqual(payload.diagnostics?.map((row) => row.type), ["usage-error"]);
+  }
+});
+
+test("size crossing opt-in reports only the matched function reaching the upper band", () => {
+  if (!gitAvailable()) {
+    return;
+  }
+  // The signature, return and closing brace count toward `lines`. The documentation above the function does not.
+  const source = (lines: number) => `/** Grow the value. */\nexport function grow(value: number): number {\n${"  value += 1;\n".repeat(lines - 3)}  return value;\n}\n`;
+  withProject({ "growth.ts": source(240) }, (dir) => {
+    initGitCommit(dir);
+    const args = ["hook", "--no-config", "--diff", "working-tree", "growth.ts"];
+    const requested = [...args, "--report-size-crossings"];
+    // The original 240-line function already exceeds the limit. Only the 300-line edit reaches the upper band.
+    writeProjectFile(dir, "growth.ts", source(299));
+    assert.equal(runHook(dir, requested).findings.some((row) => row.ruleId === "size.function-length"), false);
+    writeProjectFile(dir, "growth.ts", source(300));
+    assert.equal(runHook(dir, args).findings.some((row) => row.ruleId === "size.function-length"), false);
+    const after = runHook(dir, requested);
+    assert.deepEqual(after.findings.filter((row) => row.ruleId === "size.function-length").map((row) => row.metadata.measured), [300]);
+  });
+});
+
+test("removing an earlier same-name method cannot transfer its size measurement", { skip: !gitAvailable() }, () => {
+  // Build a class with the given name and a run method of the requested length.
+  const method = (name: string, lines: number) => `class ${name} {\n  run() {\n${"    work();\n".repeat(lines - 2)}  }\n}\n`;
+  const second = method("Second", 350);
+  withProject({ "tasks.ts": method("First", 240) + second }, (dir) => {
+    initGitCommit(dir);
+    writeProjectFile(dir, "tasks.ts", second.replace("work();", "other();"));
+    const after = runHook(dir, ["hook", "--no-config", "--diff", "working-tree", "--report-size-crossings"]);
+    assert.equal(after.findings.some((row) => row.ruleId === "size.function-length"), false);
   });
 });
 
@@ -1036,4 +1080,163 @@ test("hook exits 2 for a missing or unreadable target and keeps parse errors in-
   assert.equal(hookExitCode(envelopeWith("read-error"), gate), 2);
   assert.equal(hookExitCode(envelopeWith("parse-error"), gate), 0);
   assert.equal(hookExitCode(envelopeWith("parse-error"), { ...gate, shouldFailOnDiagnostics: true }), 1);
+});
+
+test("hook <dir> --diff - skips syntax-broken files when the diff selects nothing and refuses malformed stdin", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-hook-zero-match-"));
+  try {
+    mkdirSync(join(root, "pkg"), { recursive: true });
+    mkdirSync(join(root, "other"), { recursive: true });
+    writeFileSync(join(root, "pkg/clean.ts"), "/** Clean fixture. */\nexport const cleanValue = 1;\n");
+    writeFileSync(join(root, "pkg/broken.ts"), "export function broken( {\n");
+    writeFileSync(join(root, "other/outside.ts"), "/** Outside. */\nexport const outside = 1;\n");
+
+    const unscoped = spawnSync("bash", [BIN, "hook", "--no-config", "--format", "json", "pkg"], { cwd: root, encoding: "utf8" });
+    const unscopedPayload = JSON.parse(unscoped.stdout) as HookPayload;
+    assert.equal((unscopedPayload.diagnostics ?? []).some((entry) => entry.type === "parse-error" && entry.severity === "fatal"), true);
+
+    const deletionPatch = "diff --git a/pkg/removed.ts b/pkg/removed.ts\ndeleted file mode 100644\n--- a/pkg/removed.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-export const x = 1;\n";
+    const outsidePatch = "diff --git a/other/outside.ts b/other/outside.ts\n--- a/other/outside.ts\n+++ b/other/outside.ts\n@@ -2 +2 @@\n-export const outside = 1;\n+export const outside = 2;\n";
+    for (const [label, patch] of [["empty", ""], ["deletion", deletionPatch], ["outside", outsidePatch]] as const) {
+      const result = spawnSync("bash", [BIN, "hook", "--no-config", "--diff", "-", "--format", "json", "--fail-on-diagnostics", "pkg"], {
+        cwd: root,
+        input: patch,
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+      const payload = JSON.parse(result.stdout) as HookPayload;
+      assert.equal(payload.run?.analysedFiles, 0, label);
+      assert.equal(payload.findings.length, 0, label);
+      assert.equal((payload.diagnostics ?? []).length, 0, label);
+    }
+
+    const malformed = spawnSync("bash", [BIN, "hook", "--no-config", "--diff", "-", "--format", "json", "pkg"], {
+      cwd: root,
+      input: "upstream patch unavailable\n",
+      encoding: "utf8",
+    });
+    assert.equal(malformed.status, 2);
+    const malformedPayload = JSON.parse(malformed.stdout) as HookPayload;
+    assert.equal(malformedPayload.findings.length, 0);
+    const malformedDiagnostics = malformedPayload.diagnostics ?? [];
+    assert.equal(malformedDiagnostics.length, 1);
+    assert.equal(malformedDiagnostics[0]?.type, "changed-region");
+    assert.equal(malformedDiagnostics[0]?.severity, "fatal");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Fixture purpose: verifies the hook analysedFiles invariant and large-module concentration under diff narrowing with and without a baseline.
+// Side effects: writes temporary directories, invokes analyseHookReports and the CLI binary, and removes the directories.
+test("hook --diff - with --baseline counts scoped analysedFiles without subtracting unrelated non-text files", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-hook-baseline-nontext-"));
+  try {
+    writeFileSync(join(root, "app.ts"), "/** Fixture. */\nexport const value = 1;\n");
+    writeFileSync(join(root, "binary1.json"), Buffer.from([0x00, 0xff, 0xfe]));
+    writeFileSync(join(root, "binary2.json"), Buffer.from([0x00, 0xaa, 0xbb]));
+    writeBaseline(root, []);
+
+    const patch = "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -2 +2 @@\n-export const value = 0;\n+export const value = 1;\n";
+    // Supplying the baseline directly makes the comparison scan read both binary files. Neither belongs in the diff's file count.
+    const currentOptions = {
+      paths: [root],
+      shouldSkipConfig: true,
+      format: "json" as const,
+      failOn: "none" as const,
+      shouldIncludeIgnored: false,
+      changedScope: "symbol" as const,
+      shouldSkipBaseline: false,
+      baseline: join(root, "gruff-baseline.json"),
+    };
+    const reports = analyseHookReports(currentOptions, { ...currentOptions, diff: "-", diffPatch: patch }, true);
+    assert.equal(reports.scopedReport.paths.analysedFiles, 1);
+
+    const result = spawnSync("bash", [BIN, "hook", "--no-config", "--diff", "-", "--baseline", "gruff-baseline.json", "--format", "json", "."], {
+      cwd: root,
+      input: patch,
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(result.stdout) as HookPayload;
+    assert.equal(payload.run?.analysedFiles, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A Git replay needs the production peers even though none of them has a finding to replay.
+test("editing a constant in an already dominant module does not introduce concentration", { skip: !gitAvailable() }, () => {
+  const large = Array.from({ length: 90 }, (_, index) => `export const value${index} = 1;\n`).join("");
+  const peer = "/** Peer. */\nexport const small = 1;\n";
+  withProject({ "large.ts": large, "a.ts": peer, "b.ts": peer, "c.ts": peer }, (dir) => {
+    initGitCommit(dir);
+    assert.equal(requiredFinding(runHook(dir, ["hook", "--no-config"]), "design.large-module-concentration").file, "large.ts");
+    writeProjectFile(dir, "large.ts", large.replace("value50 = 1", "value50 = 2"));
+    for (const mode of ["working-tree", "unstaged"]) {
+      const after = runHook(dir, ["hook", "--no-config", "--diff", mode]);
+      assert.equal(after.run?.analysedFiles, 1);
+      assert.equal(after.findings.some((row) => row.ruleId === "design.large-module-concentration"), false, mode);
+    }
+  });
+});
+
+test("a peer can make an untouched module newly dominant only when the diff selects files", { skip: !gitAvailable() }, () => {
+  const large = Array.from({ length: 90 }, (_, index) => `export const value${index} = 1;\n`).join("");
+  const small = "/** Peer. */\nexport const small = 1;\n";
+  withProject({ "large.ts": large, "peer.ts": large, "a.ts": small, "b.ts": small, "c.ts": small }, (dir) => {
+    writeBaseline(dir, []);
+    initGitCommit(dir);
+    const args = ["hook", "--no-config", "--diff", "working-tree"];
+    assert.deepEqual(runHook(dir, args).findings, []);
+    writeProjectFile(dir, "peer.ts", small);
+    const shrink = runHook(dir, args);
+    assert.equal(shrink.run?.analysedFiles, 1);
+    assert.equal(requiredFinding(shrink, "design.large-module-concentration").file, "large.ts");
+    // Spawns Git and the hook in the fixture directory. Returns the hook exit code and output for the current patch.
+    const runWithBaseline = () => {
+      const input = execFileSync("git", ["diff", "--src-prefix=a/", "--dst-prefix=b/"], { cwd: dir });
+      return spawnSync("bash", [BIN, "hook", ".", "--no-config", "--diff", "-", "--baseline", "gruff-baseline.json", "--fail-on-new", "--fail-on-diagnostics"], { cwd: dir, input, encoding: "utf8" });
+    };
+    const result = runWithBaseline();
+    assert.equal(result.status, 1, result.stderr);
+    const baseline = JSON.parse(result.stdout) as HookPayload;
+    assert.equal(requiredFinding(baseline, "design.large-module-concentration").file, "large.ts");
+    assert.equal(baseline.run?.analysedFiles, 1);
+    rmSync(join(dir, "peer.ts"));
+    const deleted = runWithBaseline();
+    assert.equal(deleted.status, 0, deleted.stderr);
+    for (const deletion of [runHook(dir, args), JSON.parse(deleted.stdout) as HookPayload]) {
+      assert.equal(deletion.run?.analysedFiles, 0);
+      assert.deepEqual(deletion.findings, []);
+      assert.deepEqual(deletion.diagnostics, []);
+    }
+    writeProjectFile(dir, "a.ts", small.replace("= 1", "= 2"));
+    const mixed = runHook(dir, args);
+    assert.equal(mixed.run?.analysedFiles, 1);
+    assert.equal(requiredFinding(mixed, "design.large-module-concentration").file, "large.ts");
+  });
+});
+
+test("diff concentration skips decorator lines and unreadable peers just like a full scan", () => {
+  const body = Array.from({ length: 78 }, (_, index) => `export const value${index} = 1;\n`).join("");
+  const peer = "export const small = 1;\n";
+  withProject({ "main.ts": body + "@one\n@two\nclass Row {}\n", "a.ts": peer, "b.ts": peer, "c.ts": peer }, (dir) => {
+    const options = { ...baseHookOptions([dir]), changedScope: "file" as const };
+    const diffPatch = "--- a/main.ts\n+++ b/main.ts\n@@ -1 +1 @@\n-old\n+new\n";
+    // The class makes 79 lines. Its two decorators cannot push the module past the 80-line minimum.
+    for (const scan of [options, { ...options, diffPatch }]) {
+      assert.equal(analyse(scan).findings.some((row) => row.ruleId === "design.large-module-concentration"), false);
+    }
+    writeProjectFile(dir, "main.ts", body + "class Row {}\nclass Other {}\n");
+    // At 80 of 144 lines, main.ts clears the 55% cap only if the peer's decorators are excluded too.
+    writeProjectFile(dir, "a.ts", "run();\n".repeat(61) + "@one\n@two\nclass Peer {}\n");
+    writeProjectFile(dir, "invalid.ts", "\0" + peer.repeat(100));
+    const scoped = analyse({ ...options, diffPatch });
+    assert.equal(scoped.paths.analysedFiles, 1);
+    assert.deepEqual(scoped.diagnostics, []);
+    const dominant = scoped.findings.find((row) => row.ruleId === "design.large-module-concentration");
+    assert.equal(dominant?.filePath, "main.ts");
+    assert.deepEqual(dominant, analyse(options).findings.find((row) => row.ruleId === "design.large-module-concentration"));
+  });
 });

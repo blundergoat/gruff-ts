@@ -11,7 +11,7 @@ Reference guides for the `gruff-ts` CLI, configuration, rules, and reports.
 - [Output Formats](output-formats.md) - text, JSON, HTML, Markdown, GitHub annotations, hotspot, and SARIF.
 - [CI Integration](ci-integration.md) - GitHub Actions workflows, SARIF upload, baselines, and diff scans.
 - [Dashboard](dashboard.md) - local browser dashboard options and loopback safety model.
-- [Upgrading](../UPGRADING.md) - `0.6.0` breaking changes, migration commands, and rollback steps.
+- [Upgrading](../UPGRADING.md) - breaking changes for each version, migration commands, and rollback steps.
 
 ## Maintainer Docs
 

@@ -1,7 +1,4 @@
-// Focused false-positive regressions for how `dead-code.unused-private-method` counts private-method references.
-//
-// Each test analyses a small class fixture and checks which private methods the rule reports as unused.
-// Split from the broad false-positive suite to keep each test file scannable.
+// Checks which references count as uses of named imports and private methods in a scanned file.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { analyseFixture } from "./test-fixtures.ts";
@@ -17,6 +14,49 @@ test("only JSDoc link targets keep a named import in use", () => {
 export const hint = "{@link Text}";`);
   const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import").map((row) => row.symbol).sort();
   assert.deepEqual(unused, ["Caf", "Label", "Plain", "Prefix", "Text"]);
+});
+
+test("a parameter can hide an import without hiding type references or uses in other scopes", () => {
+  // The template reads the parameter. The other two imports have independent uses outside the shadowed body.
+  const report = analyseFixture(`import { format as render, total, type Price } from "./pricing";
+import "./setup";
+import { round } from "./math";
+export interface Rounder { apply(round: number): number; }
+export function label(render: string, total: number, Price: Price) { return \`\${render} \${total}\`; }
+export const amount = total();`);
+  const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import");
+  assert.deepEqual(unused.map((row) => row.symbol).sort(), ["render", "round"]);
+  assert.match(unused[0]?.remediation ?? "", /side effects/);
+});
+
+test("computed method keys use the enclosing scope while member names do not read imports", () => {
+  // The first key reads the import before its method can bind a parameter. The second key reads the outer function's parameter.
+  const report = analyseFixture(`import { key, local, Label, field, alias, entry } from "./keys";
+export const prices = { [key](key: number) { return key; } };
+export function make(local: string) { return { [local]() { return 1; } }; }
+export type Price = Catalog.Label;
+export class Row { field() { return 1; } }
+const { entry: value } = prices;
+export { value as alias };`);
+  const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import");
+  assert.deepEqual(unused.map((row) => row.symbol).sort(), ["Label", "alias", "entry", "field", "local"]);
+});
+
+test("compound keys, decorators and type heritage use names outside method parameters", () => {
+  // The outer parameter hides the imported runtime value, and the arrow parameter hides `hidden` inside the computed key.
+  // The type references, decorators and method key still use their imports.
+  const report = analyseFixture(`import { makeKey, inject, tag, hidden, runtime, type Shape, type Base, type Models } from "./helpers";
+export function make(Shape: number, Base: number, Models: number, runtime: any) {
+  interface Derived extends Base, Models.Row {}
+  class Row extends runtime implements Shape {
+    constructor(@inject() inject: unknown) { super(); }
+    @tag() [makeKey()](tag: string, makeKey: string) {}
+    [((hidden: string) => hidden)("key")]() {}
+  }
+  return Row;
+}`);
+  const unused = report.findings.filter((row) => row.ruleId === "waste.unused-import");
+  assert.deepEqual(unused.map((row) => row.symbol).sort(), ["hidden", "runtime"]);
 });
 
 test("decorators protect only their own private methods", () => {

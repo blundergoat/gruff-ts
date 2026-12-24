@@ -8,9 +8,12 @@ import { baseComplexityMetrics, complexityMetrics as measureComplexity, type Com
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
 import { ruleDescriptors } from "./rules.ts";
-import { lineOffset, parameterNames } from "./findings-helpers.ts";
+import { parameterNames } from "./findings-helpers.ts";
 import { bandedFields, GROUP_PARAMETERS, LOWER_BAND_FUNCTION, LOWER_BAND_PARAMETER, SIMPLIFY_PATH, SPLIT_FUNCTION } from "./limit-band.ts";
-import { callableHasOwnThrow, callableMatchPoints, codeLineFlags, isCallableReturningValue, isOverloadContinuation, isPublicExportedClassMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript } from "./parsed-script.ts";
+import {
+  callableHasOwnThrow, callableMatchPoints, codeLineFlags, isCallableReturningValue, isOverloadContinuation,
+  isPublicExportedClassMethod, isTypeOnlyMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript,
+} from "./parsed-script.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
 
 // Describe one callable that block rules can locate in a developer's scan report.
@@ -284,6 +287,8 @@ function pushMissingFunctionDocFinding(context: BlockRuleContext): void {
     return;
   }
   const isExportedApi = context.block.isExported || isEveryCallablePublicMethod(context);
+  // A method in a type describes a shape. Keep abstract class methods and public overloads on their usual documentation paths.
+  if (!isExportedApi && context.block.hasBody === false && isTypeOnlyMethod(context.block.callableNode)) return;
   if (isExportedApi && isOverloadContinuation(context.block.callableNode)) return;
   const ruleId = isExportedApi ? "docs.missing-exported-function-doc" : "docs.missing-internal-function-doc";
   const severity = isExportedApi ? "warning" : "advisory";
@@ -292,7 +297,7 @@ function pushMissingFunctionDocFinding(context: BlockRuleContext): void {
 
 /**
  * Formats a missing-documentation message for a callable, requesting descriptions for non-this parameters, return values, and throws.
- * A throw in the callable's own scope triggers the failure prompt under the docs.missing-error-behavior-doc criterion.
+ * Only throws that can escape the callable trigger the same prompt as docs.missing-error-behavior-doc.
  *
  * @param block - Callable block supplying name, parameter text, masked body, and optional syntax node.
  * @param audience - Label prefix indicating whether the callable is Exported or Internal.

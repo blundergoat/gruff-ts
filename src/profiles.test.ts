@@ -3,7 +3,8 @@
 // cycle-detection proof tests live in cli.test.ts alongside the other config-loading tests; everything
 // else that exercises the profile resolver is here.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cwd } from "node:process";
@@ -12,11 +13,43 @@ import type { AnalysisReport } from "./cli.ts";
 import { resolveProfile } from "./config.ts";
 import { BUILT_IN_PROFILES, isKnownRuleId, profileSummaries } from "./profiles.ts";
 import { ruleDescriptors } from "./rules.ts";
-import { analyseProject, writeFixtureFiles } from "./test-fixtures.ts";
+import { analyseProject, REPO_ROOT, writeFixtureFiles } from "./test-fixtures.ts";
 
 // A small file carrying one naming smell, one security smell, and one maintainability smell, used to
 // prove which pillars a profile enables.
 const PROFILE_PILLAR_FIXTURE = { "bad.ts": `const xy = 1;\neval(input);\nconsole.log(xy);\n` };
+
+// Configured rules take precedence over gruff.minimal, but the family security profile replaces their selection.
+// Writes a temporary project, runs both CLI commands and removes the files afterwards.
+test("family profiles preserve default selection and isolate the security grade", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-profile-"));
+  try {
+    writeFileSync(join(root, "probe.ts"), "export function check(input: string): void { eval(input); }\n");
+    writeFileSync(join(root, ".gruff-ts.yaml"), [
+      "schemaVersion: gruff-ts.config.v0.1", "profile: gruff.minimal", "rules:",
+      "  security.eval-call:", "    enabled: false", "  docs.missing-exported-function-doc:", "    enabled: true",
+    ].join("\n"));
+    const bin = join(REPO_ROOT, "bin/gruff-ts");
+    const options = { cwd: root, encoding: "utf8" } as const;
+    for (const command of ["analyse", "report"]) {
+      const args = [command, "--format=json", "--fail-on=none", "probe.ts"];
+      const normal = JSON.parse(execFileSync(bin, args, options));
+      const configured = JSON.parse(execFileSync(bin, [...args, "--profile", "default"], options));
+      assert.deepEqual(configured.findings, normal.findings);
+      assert.deepEqual(configured.score, normal.score);
+      assert.deepEqual(normal.findings.map((item: { ruleId: string }) => item.ruleId), ["docs.missing-exported-function-doc"]);
+      const security = JSON.parse(execFileSync(bin, [...args, "--profile", "security"], options));
+      assert.deepEqual(security.findings.map((item: { ruleId: string }) => item.ruleId), ["security.eval-call"]);
+      assert.deepEqual(security.score.scoredPillars, ["security", "sensitive-data"]);
+      assert.deepEqual(security.paths.extensions.ts.paths.scanned, ["probe.ts"]);
+    }
+    const rejected = spawnSync(bin, ["analyse", "--profile", "security", "--include-rule", "docs.missing-exported-function-doc"], options);
+    assert.equal(rejected.status, 2);
+    assert.match(rejected.stderr, /--include-rule/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("profile minimal enables only the security and sensitive-data pillars", () => {
   const report = analyseProject(PROFILE_PILLAR_FIXTURE, { profile: "gruff.minimal" });

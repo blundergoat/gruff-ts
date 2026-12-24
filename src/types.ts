@@ -63,6 +63,8 @@ export interface AnalysisOptions {
   failOn: FailThreshold;
   shouldIncludeIgnored: boolean;
   diff?: string;
+  /** Commit already resolved for a working-tree comparison that also selects untracked files. */
+  workingTreeCommit?: string;
   /** True when `diff` came from `--diff-base` and names an explicit Git revision rather than a `--diff` mode keyword. */
   isDiffExplicitRef?: boolean;
   since?: string;
@@ -93,6 +95,7 @@ export interface AnalysisOptions {
  * Every list is empty when the user asked for nothing, which leaves the full catalogue running.
  */
 export interface ExecutionSelectors {
+  securityProfile?: boolean;
   includeRules: string[];
   excludeRules: string[];
   includePillars: string[];
@@ -121,6 +124,8 @@ export interface Config {
   /** The `minimumSeverity:` display floor: findings below it are hidden from the report and still scored and gated. */
   displayFloor?: Severity;
   rules: Map<string, { enabled?: boolean; threshold?: number; severity?: Severity; options: Map<string, number | boolean> }>;
+  /** True when a CLI filter hid the parameter rule that owns a private helper's combined documentation request. */
+  paramTagFiltered?: boolean;
   deepScanBudget: DeepScanBudget;
   /** Reviewed sensitive-data suppressions in declaration order; an empty list means nothing is suppressed. */
   sensitiveExclusions: SensitiveExclusion[];
@@ -303,7 +308,7 @@ export interface AnalysisReport {
     includeIgnored?: true;
   };
   summary: { advisory: number; warning: number; error: number; total: number };
-  paths: { analysedFiles: number; ignoredPaths: string[]; skipped: SkippedPath[]; missingPaths: string[] };
+  paths: { analysedFiles: number; scanned: string[]; ignoredPaths: string[]; skipped: SkippedPath[]; missingPaths: string[] };
   diagnostics: RunDiagnostic[];
   /** Missing means the scan produced no non-fatal surface notes. */
   notes?: ScanSurfaceNote[];
