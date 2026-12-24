@@ -12,6 +12,7 @@
 
 - **BREAKING:** Gruff rejects project-relative source paths starting with a drive prefix such as `C:` and, on POSIX, paths containing a literal backslash. Rename or exclude these files because normalising their paths can merge distinct files in reports.
 - **BREAKING:** `analyse` and `hook` now exit with code `2` if you use `--diff` or `--since` with a path that links to source files outside the project. They used to report no findings without checking the changes. Pass the real path instead. Links that hold only ignored or unsupported files still pass.
+- **BREAKING:** `analyse --diff`, `analyse --since` and `hook --diff` now report every finding in a file that you move or rename without editing. A gate that used to pass can now fail. If you use a baseline, regenerate it after the move to accept the old findings.
 - `gruff-ts init` now seeds `paths.ignore` with local agent-tooling globs (`.agents/**`, `.antigravitycli/**`, `.claude/**`, `.codex/**`, `.goat-flow/**`), leaving `.github/**` unignored so workflow security rules run. Existing `paths.ignore` entries stay preserved on `init --force`.
 
 ### Fixed
