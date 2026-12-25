@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- `sensitive-data.private-key` also reports private keys with a password and OpenPGP private keys.
+
 ### Fixed
 
 - `waste.useless-return` no longer asks you to delete a `return;` that the code needs. It now reports only the last statement of a function that returns nothing, not an early exit from a loop, condition or `try`.
@@ -32,7 +36,7 @@
 - `security.javascript-url` no longer reports a check such as `url.startsWith("javascript:")` or a list of blocked schemes. `security.eval-call` no longer reports a method named `eval` on another object, such as `redis.eval(script)`. The `eval` of a browser window still reports, such as `frame.contentWindow.eval(code)`.
 - `security.github-actions-unpinned-action` accepts a container image pinned by digest, and `test-quality.unused-mock` counts the uses of a mock whose name starts with `$`.
 - `security.github-actions-unpinned-action` no longer reports actions of the project's own GitHub owner. It reads the owner from `repository` in `package.json`.
-- `sensitive-data.private-key` no longer reports a block with only a mask, such as `...` or `****`, in place of the key.
+- `sensitive-data.private-key` no longer reports a block that is empty or holds only a mask, such as `...` or `****`, or a placeholder such as `<your key here>`.
 - `modernisation.ts-comment-without-rationale` now reports a bare `// @ts-nocheck`. It skips a directive that is not on the last line of its comment, because TypeScript ignores it there.
 - If you use a baseline, two kinds of reviewed findings can come back once: `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Generate the baseline again to accept them.
 - A config file, `tsconfig.json` or default baseline that is a pipe or a link to a device no longer makes gruff-ts hang or run out of memory. Scans treat such a file as missing, and `init --force` does not overwrite it.

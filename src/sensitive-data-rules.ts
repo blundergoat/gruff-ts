@@ -28,7 +28,7 @@ function analyseSensitiveData(file: SensitiveSourceFile, source: string, finding
     // ASIA is AWS's prefix for temporary session credentials, over the same fixed body; missing it left a live
     // credential unnamed.
     ["sensitive-data.aws-access-key", /(?:AKIA|ASIA)[0-9A-Z]{16}/g, "AWS access key pattern detected."],
-    ["sensitive-data.private-key", /BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY/g, "Private key block detected."],
+    ["sensitive-data.private-key", /BEGIN (?:(?:RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)/g, "Private key block detected."],
     ["sensitive-data.jwt-token", /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "JWT-looking token detected."],
     ["sensitive-data.database-url-password", /\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp|amqps|mssql):\/\/[^\/\s:@]+:[^\/\s@]+@/g, "URL appears to include embedded credentials."],
     [
@@ -60,7 +60,8 @@ function analyseSensitiveData(file: SensitiveSourceFile, source: string, finding
         && (isTypeLevelUrlCredential(matchedSensitiveText) || isStockDevelopmentUrl(matchedSensitiveText, source.slice(matchEnd, matchEnd + 256)))) {
         continue;
       }
-      if (ruleId === "sensitive-data.private-key" && isMaskedPrivateKey(source, matchedSensitiveText, matchEnd)) {
+      if (ruleId === "sensitive-data.private-key"
+        && (isMaskedPrivateKey(source, matchedSensitiveText, matchEnd) || isPrivateKeyBlockWithoutKey(source, matchedSensitiveText, matchEnd))) {
         continue;
       }
       pushSensitiveFinding({
@@ -164,6 +165,22 @@ function isMaskedPrivateKey(source: string, header: string, headerEnd: number): 
   block.lastIndex = headerEnd;
   const text = block.exec(source)?.[1]?.replace(/\\[nrt]/g, " ") ?? "";
   return /\.{3}|\*{3}|X{3}/.test(text) && !/[\\nrt]/.test(text) && source.startsWith(`-----${header.replace("BEGIN", "END")}-----`, block.lastIndex);
+}
+
+/**
+ * Checks whether nothing, or only a placeholder in angle brackets such as `<your key here>`, stands between the markers.
+ * The placeholder is at most 60 plain characters, which is shorter than any key (FAMILY-CONTRACT.md section 5).
+ *
+ * @param source - Full source text.
+ * @param header - Matched header without its dashes; the footer has the same label.
+ * @param headerEnd - Index right after that text.
+ * @returns False for any other text, and when the footer does not follow, so a bare header keeps its finding.
+ */
+function isPrivateKeyBlockWithoutKey(source: string, header: string, headerEnd: number): boolean {
+  // Around the placeholder: line breaks, real, escaped or continued with a backslash, indentation, and comment marks.
+  const body = /-----(?:[ \t\r#/]|\\(?:[nrt]|\r?\n)|\n(?:[ \t]*\*)?)*(?:<[\w .,'-]{1,60}>(?:[ \t\r#/]|\\(?:[nrt]|\r?\n)|\n(?:[ \t]*\*)?)*)?/y;
+  body.lastIndex = headerEnd;
+  return body.test(source) && source.startsWith(`-----${header.replace("BEGIN", "END")}-----`, body.lastIndex);
 }
 
 /**

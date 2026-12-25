@@ -219,7 +219,7 @@ Every sensitive-data rule skips test, fixture, and example paths (`test`, `tests
 - `sensitive-data.jwt-token` (warning; high confidence): Flags JWT-looking token literals. Off by default (ADR-021): enable it with `rules.sensitive-data.jwt-token.enabled: true`.
 - `sensitive-data.phi-pattern` (warning; high confidence): Flags PHI identifiers such as Medicare (MBI) and medical record numbers.
 - `sensitive-data.pii-pattern` (warning; high confidence): Flags PII-like identifier patterns including SSN-shaped values and Luhn-valid payment cards. A bare unseparated digit run additionally needs card vocabulary on its line (statistics can pass Luhn by coincidence); separator-grouped numbers flag without context.
-- `sensitive-data.private-key` (warning; high confidence): Flags private key block markers. A block with only a mask, such as `...` or `****`, in place of the key does not report.
+- `sensitive-data.private-key` (warning; high confidence): Flags private key block markers. A block that is empty or holds only a mask, such as `...` or `****`, or a placeholder such as `<your key here>` does not report.
 
 ## Size
 
