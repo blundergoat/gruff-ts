@@ -992,8 +992,8 @@ function analyseSource(file: SourceFile, source: string, config: Config, isWithi
   const findings: Finding[] = [];
   // Size and documentation rules share one comment scan so code-only line counts do not add a second pass.
   const needsDocLinks = ruleEnabled(config, "waste.unused-import") && (source.includes("{@link") || source.includes("@see"));
-  const needsCastComments = isWithinDeepScanBudget && ruleEnabled(config, "modernisation.double-cast");
-  const comments = file.isScript && (needsCastComments || needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
+  const needsSafetyComments = isWithinDeepScanBudget && isAnyRuleEnabled(config, ["modernisation.double-cast", "modernisation.ts-comment-without-rationale"]);
+  const comments = file.isScript && (needsSafetyComments || needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
   analyseTextRules(file, source, comments, config, findings, parsed);
   if (file.isScript && isWithinDeepScanBudget) {
     analyseTypeScriptRules(file, source, comments, config, findings, parsed);
@@ -1519,7 +1519,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
     runRulePass(config, "security.plaintext-transport-literal", () => analysePlaintextTransport(file, parsed.sourceFile, findings));
     runRulePass(config, "security.timing-safe-comparison", () => analyseTimingSafeComparison(file, parsed.sourceFile, findings));
   }
-  runRulePass(config, "waste.unreachable-code", () => analyseUnreachable(file, codeSource, findings));
+  runRulePass(config, "waste.unreachable-code", () => analyseUnreachable(file, findings, parsed));
   // Without a parse, skip docblock checks because they need reliable callable signatures.
   runRuleGroupPass(config, DOCBLOCK_RULE_IDS, () => {
     if (parsed) {

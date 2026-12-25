@@ -345,6 +345,29 @@ AWS_KEY_TWO=${partlyMasked}
   assert.deepEqual(awsFindings.map((finding) => finding.line), [2]);
 });
 
+// The fixture purpose is FAMILY-CONTRACT.md section 5: dots, asterisks or capital X in place of the key name no credential,
+// here in the forms that real config files use. Any other text, an empty body and a missing or different closing marker still might.
+test("a private key stays quiet only when a mask stands between its markers", () => {
+  const [begin, end, otherEnd] = ["BEGIN RSA", "END RSA", "END EC"].map((label) => `-----${label} ${"PRIVATE"} KEY-----`);
+  const cases: Array<[string, number]> = [
+    [`# key: |\n#   ${begin}\n#   ...\n#   ${end}\n`, 0],
+    [`key: "${begin}\\n........\\n${end}"\n`, 0],
+    [`${begin}\n****************\n${end}\n`, 0],
+    [`${begin}\nXXXXXXXXXXXXXXXX\n${end}\n`, 0],
+    [`${begin}\n..\n${end}\n`, 1],
+    [`${begin}\nMIIEvQ...\n${end}\n`, 1],
+    [`${begin}\n...nrt\n${end}\n`, 1],
+    [`${begin}\n...\nMIIEvQIBADANBg\n${end}\n`, 1],
+    [`${begin}\n${end}\n`, 1],
+    [`${begin}\n...\n`, 1],
+    [`${begin}\n...\n${otherEnd}\n`, 1],
+  ];
+  for (const [text, expected] of cases) {
+    const report = analyseFixture(text, { fileName: "config.yml" });
+    assert.equal(report.findings.filter((finding) => finding.ruleId === "sensitive-data.private-key").length, expected, text);
+  }
+});
+
 test("sensitive-data expansion scans secret dotfiles", () => {
   const report = analyseProject({
     ".npmrc": `//registry.npmjs.org/:_authToken=${NPM_AUTH_TOKEN_FIXTURE_VALUE}

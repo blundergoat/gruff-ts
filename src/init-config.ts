@@ -2,7 +2,7 @@
 //
 // Gives a new project the analyser's effective defaults and preserves existing ignore paths, gates, and exclusions on `--force`.
 // Also drives the interactive first-run init prompt before a terminal scan when no config file exists yet.
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { defaultConfigPath } from "./config.ts";
@@ -36,10 +36,10 @@ const DEFAULT_IGNORED_PATHS: readonly string[] = [
   ".goat-flow/**",
 ];
 
-// Result of an init write attempt, including the no-clobber branch for existing config files.
+// Result of an init write attempt, including the no-clobber branches for existing config files and for a device or a pipe.
 interface InitResult {
   path: string;
-  status: "written" | "overwritten" | "exists";
+  status: "written" | "overwritten" | "exists" | "not-a-file";
 }
 
 // Inputs `analyse` and `summary` pass before deciding whether to prompt the user to run `gruff-ts init`.
@@ -212,7 +212,8 @@ function renderFailOnSection(preserved: ReadonlyMap<MinimumSeverityCommand, Fail
  *
  * @param projectRoot - directory to search for the incumbent config and write the canonical file
  * @param shouldOverwrite - allows a canonical write even when a supported config already exists
- * @returns the incumbent path with exists when skipped, or the canonical path with written or overwritten after a write
+ * @returns the incumbent path with exists when skipped, or the canonical path with written or overwritten after a write,
+ * and with not-a-file when it is not a regular file
  */
 function writeDefaultConfig(projectRoot: string, shouldOverwrite: boolean): InitResult {
   const targetPath = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
@@ -221,6 +222,10 @@ function writeDefaultConfig(projectRoot: string, shouldOverwrite: boolean): Init
     return { path: existingConfigPath, status: "exists" };
   }
   const targetExists = existsSync(targetPath);
+  // A device or a pipe cannot hold the config, and opening one may never end.
+  if (targetExists && !statSync(targetPath).isFile()) {
+    return { path: targetPath, status: "not-a-file" };
+  }
   // Carry forward paths.ignore, command gates, and reviewed sensitive exclusions so a forced write preserves the selected scan policy.
   //
   // An existing alias can supply that policy when the project has no canonical file.

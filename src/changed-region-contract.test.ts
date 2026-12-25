@@ -348,6 +348,26 @@ test("hook diff keeps the project root when only one package changed", { skip: !
   }
 });
 
+// An ES module reads the type of a decorated property while it loads, so only the manifest makes this entity pair a cycle.
+// An earlier version without its manifest has no cycle, and the hook then blames the edit for the old one.
+test("hook diff keeps an old entity cycle suppressed in an ES module project", { skip: !gitAvailable() }, () => {
+  const repoDir = mkdtempSync(join(tmpdir(), "gruff-ts-esm-cycle-"));
+  try {
+    const photo = `import { User } from "./user";\nexport class Photo { @ManyToOne(() => User) user: User; }\n`;
+    const user = `import { Photo } from "./photo";\nexport class User { @OneToMany(() => Photo, (photo) => photo.user) photos: Photo[]; }\n`;
+    const files = { "package.json": JSON.stringify({ type: "module" }), "app/photo.ts": photo, "app/user.ts": user };
+    initParityRepo(repoDir, files, { "app/photo.ts": `${photo}export const photoLabel = "photo";\n` });
+    const cycleCounts = [[], ["--diff", "HEAD"]].map((selection) => {
+      const hook = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "hook", "app/photo.ts", "--no-config", ...selection], { cwd: repoDir, encoding: "utf8" });
+      const report = JSON.parse(hook.stdout) as { findings: Array<{ ruleId: string }> };
+      return report.findings.filter((finding) => finding.ruleId === "design.circular-import").length;
+    });
+    assert.deepEqual(cycleCounts, [1, 0]);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 // Exceeding the scan budget prevents a size comparison, but the user first needs to hear that a file is unreadable.
 test("a size comparison keeps the error for an unreadable file", { skip: !gitAvailable() }, () => {
   const repoDir = mkdtempSync(join(tmpdir(), "gruff-ts-unreadable-"));

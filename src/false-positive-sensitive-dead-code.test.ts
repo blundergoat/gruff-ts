@@ -16,6 +16,21 @@ export const hint = "{@link Text}";`);
   assert.deepEqual(unused, ["Caf", "Label", "Plain", "Prefix", "Text"]);
 });
 
+test("JSX uses the factories it compiles to, and only the ones it needs", () => {
+  /**
+   * Scans one component file for unused imports.
+   *
+   * @param source - component source
+   * @returns names the rule reports
+   */
+  const unused = (source: string): unknown[] => analyseFixture(source, { fileName: "view.tsx" }).findings
+    .filter((row) => row.ruleId === "waste.unused-import").map((row) => row.symbol);
+  assert.deepEqual(unused(`import { h, Fragment } from "preact";\nexport const view = () => <><p>text</p></>;`), []);
+  assert.deepEqual(unused(`import { h, Fragment, render } from "preact";\nexport const view = () => <p>text</p>;`), ["Fragment", "render"]);
+  assert.deepEqual(unused(`import { h } from "preact";\nexport const view = "text";`), ["h"]);
+  assert.deepEqual(unused(`/** @jsx jsx */\nimport { jsx, css } from "@emotion/react";\nexport const view = () => <p />;`), ["css"]);
+});
+
 test("a parameter can hide an import without hiding type references or uses in other scopes", () => {
   // The template reads the parameter. The other two imports have independent uses outside the shadowed body.
   const report = analyseFixture(`import { format as render, total, type Price } from "./pricing";

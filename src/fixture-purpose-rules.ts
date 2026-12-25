@@ -134,7 +134,7 @@ function fixturePurposeCandidates(source: string, codeSource: string, blocks: Fu
     }
   });
 
-  for (const candidate of fixtureTestBlockCandidates(blocks, occupiedLines)) {
+  for (const candidate of fixtureTestBlockCandidates(blocks, occupiedLines, angularComponentHandles(codeSource))) {
     pushUniqueFixturePurposeCandidate(candidates, seen, candidate);
   }
 
@@ -259,16 +259,17 @@ function generatedFixtureCandidate(rawLine: string, codeLine: string, lineNumber
  *
  * @param blocks - Parsed function blocks to inspect for qualifying test blocks.
  * @param occupiedLines - Line numbers already claimed by template or generated-array fixture candidates.
+ * @param componentHandles - Names in this file that hold a rendered Angular component.
  * @returns List of `test-setup` candidates for unsuppressed qualifying test blocks.
  */
-function fixtureTestBlockCandidates(blocks: FunctionBlock[], occupiedLines: Set<number>): FixturePurposeCandidate[] {
+function fixtureTestBlockCandidates(blocks: FunctionBlock[], occupiedLines: Set<number>, componentHandles: ReadonlySet<string>): FixturePurposeCandidate[] {
   const candidates: FixturePurposeCandidate[] = [];
   for (const block of blocks) {
     if (!block.isTest || fixtureLineInsideBlock(block, occupiedLines)) {
       continue;
     }
     const setupLines = setupLineCount(block.codeBody);
-    if (setupLines <= FIXTURE_PURPOSE_MIN_LINES || !hasFixtureSetupSignal(block.codeBody)) {
+    if (setupLines <= FIXTURE_PURPOSE_MIN_LINES || !hasFixtureSetupSignal(block.codeBody, componentHandles)) {
       continue;
     }
     candidates.push({
@@ -304,10 +305,26 @@ function fixtureLineInsideBlock(block: FunctionBlock, occupiedLines: Set<number>
  * Keeps the match narrow to avoid flagging ordinary test setup.
  *
  * @param source - Comment-stripped body text of a test block.
+ * @param componentHandles - Names that hold a rendered Angular component.
  * @returns `true` when a fixture-related call or case-insensitive fixture identifier is present, otherwise `false`.
  */
-function hasFixtureSetupSignal(source: string): boolean {
-  return /\b(?:analyseFixture|writeFileSync|mkdtempSync|Array\.from)\s*\(/.test(source) || hasFixtureIdentifier(source);
+function hasFixtureSetupSignal(source: string, componentHandles: ReadonlySet<string>): boolean {
+  return /\b(?:analyseFixture|writeFileSync|mkdtempSync|Array\.from)\s*\(/.test(source) || hasFixtureIdentifier(source, componentHandles);
+}
+
+// Angular calls the handle on a rendered test component a "fixture". These members, the type or a value from
+// `createComponent` identify that handle, so its name is no evidence that the test builds fixture data.
+const ANGULAR_COMPONENT_HANDLE = /(?<![\w$])([A-Za-z_$][A-Za-z0-9_$]*)[!?]?\s*(?:\.\s*(?:autoDetectChanges|changeDetectorRef|componentInstance|componentRef|debugElement|detectChanges|nativeElement|whenStable)\b|:\s*ComponentFixture\b|=\s*(?:await\s+)?[A-Za-z0-9_$.]*\bcreateComponent\b)/g;
+
+/**
+ * Collects the names a test file gives to rendered Angular components.
+ * Reads the whole file, because the handle is usually declared beside the tests and assigned in a hook or helper.
+ *
+ * @param codeSource - Comment-stripped source text of the file.
+ * @returns Names of the handles, plus Angular's own type name.
+ */
+function angularComponentHandles(codeSource: string): Set<string> {
+  return new Set(["ComponentFixture", ...[...codeSource.matchAll(ANGULAR_COMPONENT_HANDLE)].map((match) => match[1] ?? "")]);
 }
 
 /**
@@ -315,11 +332,12 @@ function hasFixtureSetupSignal(source: string): boolean {
  * Substring matching is intentional because fixture identifiers include names such as `userFixtureA` and `manyFixtureRows`.
  *
  * @param source - Source text scanned for identifier tokens.
- * @returns `true` if any identifier token contains `fixture` case-insensitively, otherwise `false`.
+ * @param componentHandles - Names to skip, because they hold a rendered component rather than fixture data.
+ * @returns `true` if any other identifier token contains `fixture` case-insensitively, otherwise `false`.
  */
-function hasFixtureIdentifier(source: string): boolean {
+function hasFixtureIdentifier(source: string, componentHandles: ReadonlySet<string>): boolean {
   for (const match of source.matchAll(/\b[A-Za-z_$][A-Za-z0-9_$]*\b/g)) {
-    if ((match[0] ?? "").toLowerCase().includes("fixture")) {
+    if (match[0].toLowerCase().includes("fixture") && !componentHandles.has(match[0])) {
       return true;
     }
   }

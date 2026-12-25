@@ -17,6 +17,8 @@ try {
   loaderPath = createRequire(resolve("package.json")).resolve("tsx");
 }
 
+// Without this, tsx reads the tsconfig.json of the scanned project, and its `paths` could make gruff-ts load files from there.
+process.env.TSX_TSCONFIG_PATH = fileURLToPath(new URL("../tsconfig.json", import.meta.url));
 await import(pathToFileURL(loaderPath).href);
 const cli = new URL("../src/cli.ts", import.meta.url);
 // The CLI uses argv[1] to distinguish direct execution from a library import.

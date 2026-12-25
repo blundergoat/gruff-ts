@@ -2,9 +2,12 @@
 //
 // Path-gated to `.github/workflows/*.yml` and `.yaml` so regular YAML config files never emit CI findings.
 // Checks unpinned third-party actions, remote-shell pipes, unsafe `pull_request_target` checkouts, and secret exposure on PR triggers.
+import { join } from "node:path";
+import { isString, objectValue } from "./config-parse.ts";
 import type { SourceFile } from "./discovery.ts";
 import { guardOwnership, guardRejectsEvents, unreachableWorkflowSecretLines, type GuardNode } from "./github-actions-event-guards.ts";
 import { makeFinding } from "./findings.ts";
+import { readManifest } from "./project-config-rules.ts";
 import type { Finding } from "./types.ts";
 
 // Normalized workflow line used by indentation-aware YAML heuristics.
@@ -370,6 +373,7 @@ function broadPermissionSignal(line: WorkflowLine): boolean {
 
 /**
  * Scans workflow lines for third-party action references whose refs fall outside the stable pinning contract of 40 hexadecimal characters.
+ * Actions of the project's own GitHub owner are not third-party.
  *
  * @param file - Workflow source file descriptor used for warning paths.
  * @param lines - Normalized workflow lines to inspect for `uses:` entries.
@@ -377,9 +381,11 @@ function broadPermissionSignal(line: WorkflowLine): boolean {
  * @returns Nothing. Appends warnings to `findings` for refs not pinned to a 40-character hexadecimal SHA.
  */
 function analyseUnpinnedActions(file: SourceFile, lines: readonly WorkflowLine[], findings: Finding[]): void {
+  const ownOwner = repositoryOwner(file);
   for (const line of lines) {
     const action = thirdPartyActionUse(line);
-    if (!action || isPinnedToFullSha(action.ref)) {
+    // GitHub ignores letter case in owner names.
+    if (!action || isPinnedToFullSha(action.ref) || action.owner.toLowerCase() === ownOwner) {
       continue;
     }
     findings.push(
@@ -393,6 +399,18 @@ function analyseUnpinnedActions(file: SourceFile, lines: readonly WorkflowLine[]
       }),
     );
   }
+}
+
+/**
+ * Reads the GitHub owner from the `repository` field of the package.json at the scan root, in any form that npm accepts.
+ *
+ * @param file - Workflow file, which always lies in `.github/workflows` under the scan root.
+ * @returns Owner in lower case, such as `acme` for `https://github.com/acme/tool` or `acme/tool`, or `undefined` when none is named.
+ */
+function repositoryOwner(file: SourceFile): string | undefined {
+  const repository = readManifest(join(file.absolutePath, "../../.."))?.repository;
+  const address = isString(repository) ? repository : String(objectValue(repository)?.url);
+  return /(?:\bgithub\.com[/:]|^github:|^(?=[\w-]+\/[\w.-]+$))([\w-]+)/i.exec(address)?.[1]?.toLowerCase();
 }
 
 /**
@@ -410,6 +428,10 @@ function thirdPartyActionUse(line: WorkflowLine): { action: string; owner: strin
   const action = match?.[1] ?? "";
   const ref = match?.[2] ?? "";
   if (!action.includes("/") || action.startsWith("./")) {
+    return undefined;
+  }
+  // A digest fixes a container image the way a commit SHA fixes an action.
+  if (action.startsWith("docker://") && /^sha256:[0-9a-f]{64}$/i.test(ref)) {
     return undefined;
   }
   const owner = action.split("/")[0] ?? "";

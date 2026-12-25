@@ -683,6 +683,18 @@ function testBuildsLibraryValue(): void {
   assert.deepEqual(report.findings.filter((finding) => finding.pillar === "test-quality" && finding.symbol === "testBuildsLibraryValue"), []);
 });
 
+// A digest fixes a container image the way a commit SHA fixes an action, so only the tagged action below is unpinned.
+test("a container image pinned by digest counts as pinned", () => {
+  const report = analyseProject({ ".github/workflows/lint.yml": `on: push
+jobs:
+  lint:
+    steps:
+      - uses: docker://ghcr.io/danger/danger-js@sha256:${"ab".repeat(32)}
+      - uses: danger/danger-js@v12
+` });
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.github-actions-unpinned-action").map((finding) => finding.line), [6]);
+});
+
 test("configured severity overrides reach scanner families that hardcode literals", () => {
   // Three families that never consulted ruleSeverity before the central pass: comment, safety, class rules.
   const report = analyseFixture(`// File overview: severity override fixture.
@@ -747,6 +759,67 @@ export const loaded: number = loadValue();
 export const loaded: number = loadValue();
 `);
   assert.equal(bare.findings.filter((finding) => finding.ruleId === "modernisation.ts-comment-without-rationale").length, 1);
+});
+
+// Contract: any reason counts on the directive's own line, as in typescript-eslint's ban-ts-comment. A compiler error code alone does not.
+test("a @ts- directive accepts a short reason and stays unread inside a string", () => {
+  const directive = `${"@"}ts-expect-error`;
+  const report = analyseFixture([
+    `// ${directive} -- untyped`,
+    "load();",
+    `// ${directive} TS6133`,
+    "load();",
+    `// ${directive} TODO: explain`,
+    "load();",
+    `/* ${directive} */ load();`,
+    "const generated = `",
+    `  // ${directive}`,
+    "`;",
+  ].join("\n"));
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "modernisation.ts-comment-without-rationale").map((finding) => finding.line), [3, 5, 7]);
+});
+
+// TypeScript reads a directive on a comment's last line only, and one that switches off a whole file needs a reason as well.
+test("a @ts- directive counts only where TypeScript reads it", () => {
+  const report = analyseFixture([
+    `// ${"@"}ts-nocheck`,
+    "/*",
+    ` * ${"@"}ts-ignore`,
+    " */",
+    "load();",
+    "/* The loader has no types.",
+    ` * ${"@"}ts-ignore */`,
+    "load();",
+  ].join("\n"));
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "modernisation.ts-comment-without-rationale").map((finding) => finding.line), [1, 7]);
+});
+
+// Someone who repairs one rule scans with that rule alone, so it must not depend on data that only other rules ask for.
+test("ts-comment-without-rationale reports when it is the only rule that runs", () => {
+  const execution = { includeRules: ["modernisation.ts-comment-without-rationale"], excludeRules: [], includePillars: [], excludePillars: [] };
+  const report = analyseProject({ "load.ts": `// ${TS_IGNORE_DIRECTIVE}\nload();\n// ${TS_IGNORE_DIRECTIVE} -- untyped\nload();\n` }, { execution });
+  assert.deepEqual(report.findings.map((finding) => finding.line), [1]);
+});
+
+// Each quiet line only reads, checks or cleans what the rule looks for; each reported line is the closest risky form.
+test("security line rules stay quiet on reads, checks and sanitized markup", () => {
+  // Pairs of lines: a harmless use first, then the form of it that still has to report.
+  const report = analyseFixture(`import DOMPurify from "dompurify"; import type { Redis } from "ioredis";
+export const isSafe = (url: string) => !url.startsWith("javascript:");
+export const link = (input: string) => "javascript:" + input;
+export const run = (redis: Redis, script: string) => redis.eval(script);
+export const runHere = (script: string) => globalThis.eval(script);
+export const hasMarkup = (props: { dangerouslySetInnerHTML?: unknown }) => Boolean(props.dangerouslySetInnerHTML);
+export const Clean = ({ html }: { html: string }) => <p dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html) }} />;
+export const Fixed = () => <p dangerouslySetInnerHTML={{ __html: "<b>Hi</b>" }} />;
+export const Raw = ({ html }: { html: string }) => <p dangerouslySetInnerHTML={{ __html: html }} />;
+export function show(target: HTMLElement, html: string, cleaner: { sanitize(html: string): string }): void {
+  target.innerHTML = DOMPurify.sanitize(html);
+  target.innerHTML = cleaner.sanitize(html);
+}
+`, { fileName: "markup.tsx" });
+  const reported = report.findings.filter((finding) => /^security\.(?:javascript-url|eval-call|inner-html)$/.test(finding.ruleId)).map((finding) => `${finding.ruleId}:${finding.line}`);
+  assert.deepEqual(reported.sort(), ["security.eval-call:5", "security.inner-html:12", "security.inner-html:9", "security.javascript-url:3"]);
 });
 
 // The `return;` that is a catch block's only statement is that catch's handling, so it must not report as a useless return.
@@ -970,9 +1043,36 @@ test("eval-call keeps dynamic inputs and excludes fixed code strings", () => {
     "  eval(\"fixed\"); eval(input);",
     "  const text = \"fixed\";",
     "  eval(text);",
+    "  page.$eval(\"h1\", (heading) => heading.textContent);",
     "}",
   ].join("\n"));
   assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.line), [2, 4, 7, 8, 10]);
+});
+
+test("new-function excludes a constructor whose every argument is fixed text", () => {
+  const report = analyseFixture([
+    "new Function(\"modulePath\", `return import(modulePath);`)(modulePath);",
+    "new Function(\"value\", body);",
+    "new Function(`return ${input};`);",
+    "new Function(\"return this\")(); new Function(input);",
+  ].join("\n"));
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.new-function").map((finding) => finding.line), [2, 3, 4]);
+});
+
+// A driver cannot bind a table name. The exemption must not hide text joined to the template, or a value on the same line or a later one.
+test("sql-concatenation excludes statements that insert only quoted identifiers", () => {
+  const report = analyseFixture([
+    "db.query(`DELETE FROM ${this.escapePath(schema)}.${mysql.escapeId(table)}`);",
+    "db.query(`SELECT * FROM ${mysql.escapeId(table)} WHERE id = ${id}`);",
+    "db.query(`DELETE FROM ${this.escapePath(table)}",
+    "  WHERE id = ${id}`);",
+    "db.query(`SELECT * FROM users WHERE name = ${mysql.escape(name)}`);",
+    "db.query(`SELECT * FROM ${table}`);",
+    "db.query(`DELETE FROM ${this.escapePath(table)}` + where);",
+    "db.query(\"SELECT * FROM \" + table + ` ORDER BY ${mysql.escapeId(column)}`);",
+    "db.query(`DELETE FROM ${this.escapePath(table)} WHERE id = ?`, [id]);",
+  ].join("\n"));
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.sql-concatenation").map((finding) => finding.line), [2, 3, 5, 6, 7, 8]);
 });
 
 test("eval-call retains text fallback when parsing fails", () => {

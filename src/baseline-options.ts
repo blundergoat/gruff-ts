@@ -3,7 +3,7 @@
 //
 // The matching rules live in `baseline-file.ts`; this module is the part a user's flags reach, so it owns which
 // action a run takes and what the report says about it.
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { applyBaseline, BaselineFileError, migrateBaseline, requireOverwritableDefaultPath, sensitiveCountOf, writeBaseline, type BaselineCollision } from "./baseline-file.ts";
 import { type DeclarationPositionResolver, declarationPositionFromSpans, type DeclarationSpan } from "./baseline-identity.ts";
@@ -195,7 +195,8 @@ function collisionDiagnostic(collision: BaselineCollision): RunDiagnostic {
 
 /**
  * Selects the baseline path, source, and display label from options, resolving relative paths against projectRoot.
- * Without an explicit path, selects gruff-baseline.json only if it exists at projectRoot; the no-baseline contract keeps all findings visible.
+ * Without an explicit path, selects gruff-baseline.json only if it is a regular file at projectRoot, because Git can store a link to a device
+ * and reading one may never end. The no-baseline contract keeps all findings visible.
  *
  * @param projectRoot - Base directory used to resolve explicit relative paths or locate the default baseline file.
  * @param options - Supplies an optional explicit baseline path.
@@ -206,7 +207,8 @@ function selectedBaseline(projectRoot: string, options: AnalysisOptions): Baseli
     return { path: absolutize(projectRoot, options.baseline), source: "explicit", label: options.baseline };
   }
   const defaultBaseline = join(projectRoot, DEFAULT_BASELINE);
-  return existsSync(defaultBaseline) ? { path: defaultBaseline, source: "default", label: DEFAULT_BASELINE } : undefined;
+  const isRegularFile = existsSync(defaultBaseline) && statSync(defaultBaseline).isFile();
+  return isRegularFile ? { path: defaultBaseline, source: "default", label: DEFAULT_BASELINE } : undefined;
 }
 
 /**

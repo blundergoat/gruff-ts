@@ -698,6 +698,7 @@ test("the launcher finds a hoisted tsx for a scoped install run from another dir
     mkdirSync(join(packageDir, "src"), { recursive: true });
     copyFileSync(join(REPO_ROOT, "bin/gruff-ts"), join(packageDir, "bin", "gruff-ts"));
     copyFileSync(join(REPO_ROOT, "bin/gruff-ts.mjs"), join(packageDir, "bin", "gruff-ts.mjs"));
+    copyFileSync(join(REPO_ROOT, "tsconfig.json"), join(packageDir, "tsconfig.json"));
     writeFileSync(join(packageDir, "src", "cli.ts"), "const marker: string = \"scoped-launch-ok\";\nconsole.log(marker);\n");
     symlinkSync(join(REPO_ROOT, "node_modules", "tsx"), join(root, "node_modules", "tsx"));
 

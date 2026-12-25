@@ -3,7 +3,7 @@
 // They also protect parser round-trips and the command's no-clobber contract for existing projects.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -150,6 +150,20 @@ test("gruff-ts init writes the default config, refuses to overwrite, and respect
     const overwritten = execFileSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot, encoding: "utf8" });
     assert.match(overwritten, new RegExp(`^Overwrote .*${DEFAULT_CONFIG_FILE_NAME}\\n\\nNext: generate an adoption baseline with:`));
     assert.equal(readFileSync(configPath, "utf8"), renderDefaultConfig());
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+// Reading a device may never end, and a config written to it would be lost. The null device stands in for an endless one.
+test("gruff-ts init --force refuses a .gruff-ts.yaml that links to a device", { skip: process.platform === "win32" }, () => {
+  const projectRoot = mkdtempSync(join(tmpdir(), "gruff-init-device-"));
+  try {
+    symlinkSync("/dev/null", join(projectRoot, DEFAULT_CONFIG_FILE_NAME));
+    const refused = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot, encoding: "utf8" });
+    assert.equal(refused.status, 1);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, /Refusing to overwrite .*\.gruff-ts\.yaml: it is not a regular file/);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
   }

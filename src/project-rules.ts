@@ -2,13 +2,15 @@
 // It works from extracted imports and line counts so the analyser can release each file's source text after scanning it.
 //
 // Path classification here lets the project rules agree on which files count as production code, tests or fixtures.
+import { readFileSync } from "node:fs";
 import { dirname as dirnamePath, extname, join } from "node:path";
 import { isString } from "./config-parse.ts";
 import { optionNumber, ruleEnabled, ruleSeverity, threshold } from "./config.ts";
 import { SCRIPT_FILE_EXTENSIONS, type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
 import { fileBaseName } from "./findings-helpers.ts";
-import { codeLineFlags, type ParsedScript } from "./parsed-script.ts";
+import { codeLineFlags, importUses, parseScript, type ImportUse, type ParsedScript } from "./parsed-script.ts";
+import { isEsModule } from "./project-config-rules.ts";
 import { maskTemplateLiteralBodies } from "./source-text.ts";
 import type { Config, Finding, Severity } from "./types.ts";
 
@@ -33,11 +35,12 @@ export interface ProjectIndex {
 }
 
 // One import statement in the graph. `targetPath` is set only when the specifier resolves to a file
-// gruff has actually discovered.
+// gruff has actually discovered. `isCallbackOnly` marks an import that only decorator callbacks read.
 interface ImportEdge {
   specifier: string;
   line: number;
   isTypeOnly: boolean;
+  isCallbackOnly?: boolean;
   targetPath?: string;
 }
 
@@ -170,18 +173,59 @@ export const LARGE_MODULE_CONCENTRATION_RULE_ID = "design.large-module-concentra
 
 /**
  * Records one finding for each cyclic runtime-import component in deterministic `importCycles` order, skipping components without an anchor.
+ * A cycle whose every import serves decorator callbacks, as between ORM entities, stays quiet: all its files load before one reads another.
  *
  * @param index - project index supplying script sources and import edges
  * @param findings - destination array for qualifying circular-import findings
  * @returns Nothing. Appends one finding to `findings` for each anchored component.
  */
 export function analyseCircularImportRule(index: ProjectIndex, findings: Finding[]): void {
-  for (const cycle of importCycles(index)) {
-    const finding = circularImportFinding(index, cycle);
+  const usedIndex = withImportUses(index);
+  for (const cycle of importCycles(usedIndex)) {
+    const isCallbackOnly = cycle.files.every((path) => cycleEdges(usedIndex, path, cycle).every((edge) => edge.isCallbackOnly));
+    const finding = isCallbackOnly ? undefined : circularImportFinding(usedIndex, cycle);
     if (finding) {
       findings.push(finding);
     }
   }
+}
+
+/**
+ * Adds how the files of a cycle use their imports. Full and narrow scans both come through here, so both judge a cycle the same way.
+ * Only files already in a cycle are read again, so the scan keeps no syntax trees and most projects parse nothing twice.
+ *
+ * @param index - project index whose edges come from import text alone
+ * @returns Copy of the index that marks imports used only as types or only by decorator callbacks. A file that cannot be read or parsed keeps its edges.
+ */
+function withImportUses(index: ProjectIndex): ProjectIndex {
+  const importsByFile = new Map(index.importsByFile);
+  const cyclicPaths = new Set(stronglyConnectedImportComponents(index).flat());
+  const manifests = new Map<string, Record<string, unknown> | undefined>();
+  for (const { file } of index.scriptSources.filter((source) => cyclicPaths.has(source.file.displayPath))) {
+    try {
+      const parsed = parseScript(file, readFileSync(file.absolutePath, "utf8"));
+      const uses = parsed?.diagnostics.length === 0 ? importUses(parsed, isEsModule(file, manifests)) : new Map<string, ImportUse>();
+      importsByFile.set(file.displayPath, (index.importsByFile.get(file.displayPath) ?? []).map((edge) => {
+        const use = uses.get(edge.specifier);
+        return { ...edge, isTypeOnly: edge.isTypeOnly || use === "type", isCallbackOnly: use === "callback" };
+      }));
+    } catch {
+      // The file changed or disappeared after the scan read it. Its imports stay in the graph.
+    }
+  }
+  return { ...index, importsByFile };
+}
+
+/**
+ * Lists the runtime imports that lead from one file of a cycle to another.
+ *
+ * @param index - project index mapping files to extracted import edges
+ * @param path - display path of the importing cycle member
+ * @param cycle - cycle record listing member file paths
+ * @returns Edges in line order, without type-only imports and imports of files outside the cycle.
+ */
+function cycleEdges(index: ProjectIndex, path: string, cycle: ImportCycle): ImportEdge[] {
+  return (index.importsByFile.get(path) ?? []).filter((edge) => !edge.isTypeOnly && edge.targetPath && cycle.files.includes(edge.targetPath));
 }
 
 /**
@@ -220,8 +264,7 @@ function circularImportFinding(index: ProjectIndex, cycle: ImportCycle): Finding
  * @returns Line number of the first matching runtime import edge, or 1 when no qualifying edge exists.
  */
 function circularImportLine(index: ProjectIndex, anchorPath: string, cycle: ImportCycle): number {
-  const anchorEdges = index.importsByFile.get(anchorPath) ?? [];
-  return anchorEdges.find((edge) => !edge.isTypeOnly && edge.targetPath && cycle.files.includes(edge.targetPath))?.line ?? 1;
+  return cycleEdges(index, anchorPath, cycle)[0]?.line ?? 1;
 }
 
 /**
@@ -392,7 +435,7 @@ export function extractImportStatements(lines: string[]): ImportStatement[] {
  * @returns True once `statement` contains a quoted specifier, otherwise false.
  */
 function isImportStatementComplete(statement: string): boolean {
-  return /\b(?:from\s*)?["'][^"']+["']/.test(statement);
+  return /\b(?:(?:from|import)\s*)?["'][^"']+["']/.test(statement);
 }
 
 /**

@@ -137,6 +137,19 @@ test("FP-#4 waste.unreachable-code respects braceless if-return guard clauses", 
   assert.deepEqual(findings, []);
 });
 
+test("waste.unreachable-code keeps a braceless guard open across a comment", () => {
+  const report = analyseFixture(`export function start(isReady: boolean): void {
+  if (!isReady)
+    // The caller retries later.
+    return;
+  launch();
+  return;
+  launch();
+}
+`);
+  assert.deepEqual(report.findings.filter((entry) => entry.ruleId === "waste.unreachable-code").map((entry) => entry.line), [7]);
+});
+
 test("FP-#12 waste.unreachable-code recognises multi-line if predicate", () => {
   // Verbatim repro from the 2026-05-25 goat-flow feedback §1: when an if-predicate spans several
   // lines and ends in a braceless consequent, the consequent is the conditional body. The next
@@ -201,6 +214,44 @@ test("FP-#15 waste.unreachable-code still flags genuine unreachable code", () =>
   const findings = report.findings.filter((entry) => entry.ruleId === "waste.unreachable-code");
   assert.equal(findings.length, 1);
   assert.equal(findings[0]?.line, expectedUnreachableLine);
+});
+
+// Contract: a statement is unreachable only when an earlier one in the same list always leaves it, whatever the layout.
+test("waste.unreachable-code reads statements, not lines", () => {
+  // Only the lines after the `if`/`else` and after the last `return` can never run; every other pair is a layout that once misled the rule.
+  const report = analyseFixture(`const originalExit = process.exit;
+export function pick(rows: string[], fallback: string): string {
+  if (
+    rows.some((row) => {
+      if (row === "") return false;
+      return row === fallback;
+    })
+  )
+    return fallback;
+  if (rows.length === 0) {
+    rows.push(fallback);
+  } else if (
+    rows.includes("last")
+  )
+    return "last";
+  const [first] = rows;
+  process.exit = originalExit;
+  return describe(first);
+  function describe(row = ""): string {
+    return row;
+  }
+}
+export function drain(rows: string[]): number {
+  for (const row of rows) {
+    if (row) { continue; } else { break; }
+    console.log(row);
+  }
+  return rows.length
+
+  console.log("never")
+}
+`);
+  assert.deepEqual(report.findings.filter((entry) => entry.ruleId === "waste.unreachable-code").map((entry) => entry.line), [26, 30]);
 });
 
 test("FP-#16 waste.swallowed-catch accepts /* ignore */ rationale", () => {
@@ -741,6 +792,88 @@ export class OrderController {
 }
 `);
   assert.equal(undocumentedReport.findings.some((entry) => missingDocRules.includes(entry.ruleId)), true);
+});
+
+test("a declaration's JSDoc survives a multi-line decorator or a line comment below it", () => {
+  // Fixture covers comments that used to lose their declaration, beside two classes whose comments really are missing.
+  const report = analyseFixture(`// File overview: decorated declarations.
+/** Shows one tab. */
+@Component({
+  selector: "tab",
+})
+export class Tab {}
+
+/** Stores a real number. */
+// The base type is shared with Decimal.
+export class Real {}
+
+// Describes one row.
+/** @internal */
+export interface Row { key: string }
+
+@Component({
+  selector: "bare",
+})
+export class Bare {}
+
+/** Describes the constant, not the class. */
+const width = 1;
+@Component({ selector: "plain" })
+export class Plain {}
+`);
+  const undocumented = report.findings.filter((entry) => ["docs.missing-public-doc", "docs.missing-interface-doc"].includes(entry.ruleId));
+  assert.deepEqual(undocumented.map((entry) => entry.symbol), ["Bare", "Plain"]);
+});
+
+// The upward search for decorators used to climb over neighbouring class fields and report a constructor on an earlier member's line.
+test("a class member without a comment reports on its own first line", () => {
+  const report = analyseFixture(`// File overview: decorated members.
+/** Shows a panel. */
+export class Panel {
+  @Input() title = "";
+  @Output() closed = new EventEmitter();
+
+  constructor(private readonly host: Host) { host.attach(this); }
+
+  @HostListener("click")
+  handleClick(event: Event): void { this.closed.emit(event); }
+}
+`);
+  const members = report.findings.filter((entry) => /^docs\.missing-(?:internal|exported)-function-doc$/.test(entry.ruleId));
+  assert.deepEqual(members.map((entry) => [entry.symbol, entry.line]), [["constructor", 7], ["handleClick", 9]]);
+});
+
+test("names and ambient globals that must be written that way stay quiet", () => {
+  const report = analyseFixture(`// File overview: schema helpers.
+declare global {
+  var cachedClient: Client | undefined;
+}
+var legacy = 1;
+/** Accepts every value. @returns the schema */
+export function any(): Schema { return new Schema(legacy); }
+/** Reads a value. @param input - raw value @returns the value */
+export function read(input: any): Schema { return input; }
+`);
+  const reported = report.findings.filter((entry) => ["modernisation.var-declaration", "waste.exported-any"].includes(entry.ruleId));
+  assert.deepEqual(reported.map((entry) => [entry.ruleId, entry.line]).sort(), [["modernisation.var-declaration", 5], ["waste.exported-any", 9]]);
+});
+
+// TypeScript ends a line at a lone CR, LS or PS and findings do not. An exemption by line would then hide the `var` or class below the exempt one.
+test("exemptions by line stay off in a file with other line breaks", () => {
+  const reported = ["\r", "\u2028", "\u2029"].map((separator) => {
+    const report = analyseFixture(`// File overview: sample.${separator}// More.
+declare global {
+  var ambient: number;
+}
+var real = 1;
+/** Described. */
+// More.
+export class Described {}
+export class Bare {}
+`);
+    return report.findings.filter((entry) => ["modernisation.var-declaration", "docs.missing-public-doc"].includes(entry.ruleId)).map((entry) => entry.line);
+  });
+  assert.deepEqual(reported, [[3, 5, 8, 9], [3, 5, 8, 9], [3, 5, 8, 9]]);
 });
 
 // Fixture purpose: the local-callable exemption reads the binding line, so an exported arrow was

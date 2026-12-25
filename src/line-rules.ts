@@ -11,7 +11,7 @@ import { finding } from "./findings-helpers.ts";
 import { pushIdentifierQualityAt, pushShortVariableAt } from "./naming-pushers.ts";
 import { codeLineFlags, type ParsedScript } from "./parsed-script.ts";
 import { ruleDescriptors } from "./rules.ts";
-import { analyseReliabilityLine, analyseSwallowedCatches, analyseDoubleCasts, analyseTypeSafetyLine, analyseUselessCatches } from "./safety-rules.ts";
+import { analyseReliabilityLine, analyseSwallowedCatches, analyseDoubleCasts, analyseTsDirectives, analyseTypeSafetyLine, analyseUselessCatches } from "./safety-rules.ts";
 import { analyseSecurityFlowLine, fixedRedirectLines, isImportedCalleeShadowed } from "./security-flow-rules.ts";
 import { codeLineForMatching } from "./source-text.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
@@ -48,8 +48,6 @@ interface LineRuleContext {
   // forward look-ahead (for-of body brace-balancing in `pushVariableNameFindings`) can scan beyond
   // the current line without re-splitting the source.
   codeLines: readonly string[];
-  // The raw source lines, so a directive's rationale can be read from the comment lines above it.
-  sourceLines: readonly string[];
   // One flag per line, true where it carries code; the for-of body span counts only these lines.
   isCodeLine: readonly boolean[];
   lineNumber: number;
@@ -58,8 +56,10 @@ interface LineRuleContext {
   // 1-based lines whose only `.innerHTML =` assignments have local evidence for safe markup.
   fixedInnerHtmlLines: ReadonlySet<number>;
   localRedirectLines: ReadonlySet<number> | undefined;
-  // 1-based lines whose eval calls all take one fixed string or substitution-free template.
+  // 1-based lines whose eval and Function-constructor calls all take fixed strings or substitution-free templates.
   fixedEvalLines: ReadonlySet<number>;
+  // 1-based lines inside `declare global { ... }`.
+  globalDeclarationLines: ReadonlySet<number>;
   // Facts from one syntax walk: weak-crypto hashes to exempt, and the document.write and string-timer lines that replace those line patterns.
   sinkFacts: SecuritySinkFacts;
   codeChecks: LineRuleCheck[];
@@ -86,7 +86,6 @@ interface LineRuleGates {
 const TYPE_SAFETY_RULE_IDS = [
   "modernisation.double-cast",
   "modernisation.non-null-assertion",
-  "modernisation.ts-comment-without-rationale",
   "waste.exported-any",
 ] as const;
 
@@ -138,7 +137,6 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
     line: "",
     codeLine: "",
     codeLines,
-    sourceLines,
     isCodeLine: gates.shouldRunVariableNaming ? codeLineFlags(source, parsed) : [],
     lineNumber: 0,
     config,
@@ -146,7 +144,8 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
     fixedInnerHtmlLines: ruleEnabled(config, "security.inner-html") ? fixedInnerHtmlAssignmentLines(sourceLines, syntax) : new Set(),
     localRedirectLines: syntax && ruleEnabled(config, "security.open-redirect-candidate") && /\.(?:redirect|assign|replace|href)\b/.test(source)
       && !/\r(?!\n)|[\u2028\u2029]/.test(source) ? fixedRedirectLines(syntax) : undefined,
-    fixedEvalLines: ruleEnabled(config, "security.eval-call") ? fixedEvalCallLines(syntax) : new Set(),
+    fixedEvalLines: ruleEnabled(config, "security.eval-call") || ruleEnabled(config, "security.new-function") ? fixedEvalCallLines(syntax) : new Set(),
+    globalDeclarationLines: ruleEnabled(config, "modernisation.var-declaration") ? globalAugmentationLines(syntax) : new Set(),
     sinkFacts: securitySinkFacts(syntax, config),
     codeChecks: CODE_LINE_CHECKS.filter((check) => ruleEnabled(config, check.ruleId)),
     literalChecks: LITERAL_LINE_CHECKS.filter((check) => ruleEnabled(config, check.ruleId)),
@@ -161,6 +160,9 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
     analyseLineRuleContext(context);
   });
 
+  if (ruleEnabled(config, "modernisation.ts-comment-without-rationale")) {
+    analyseTsDirectives({ file, source, sourceLines, comments }, findings, config.trackingTokens);
+  }
   if (ruleEnabled(config, "modernisation.double-cast")) {
     analyseDoubleCasts(file, comments, codeLines, syntax, findings);
   }
@@ -180,7 +182,7 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
  */
 function analyseLineRuleContext(context: LineRuleContext): void {
   if (context.gates.shouldRunTypeSafety) {
-    analyseTypeSafetyLine(context.file, context.line, context.codeLine, context.lineNumber, context.findings, context.sourceLines, context.config.trackingTokens);
+    analyseTypeSafetyLine(context.file, context.codeLine, context.lineNumber, context.findings);
   }
   if (context.gates.shouldRunReliability) {
     analyseReliabilityLine(context.file, context.codeLine, context.lineNumber, context.findings);
@@ -207,9 +209,9 @@ const PATTERN_CHECK_REMEDIATION = new Map(ruleDescriptors().map((descriptor) => 
  */
 function codeLineChecks(): LineRuleCheck[] {
   return [
-    { ruleId: "security.eval-call", pattern: /\beval\s*\(/, message: "eval() executes dynamic code.", severity: "error", pillar: "security" },
+    { ruleId: "security.eval-call", pattern: /(?<![\w$]|(?<!\.\.)\.)eval\s*\((?!\s*\))|(?:[Ww]indow|\b(?:globalThis|global|self|top|parent|win|defaultView))[!?]?\.eval\s*\(/, message: "eval() executes dynamic code.", severity: "error", pillar: "security" },
     { ruleId: "security.new-function", pattern: /\bnew\s+Function\s*\(|(?:^|[=(:,])\s*Function\s*\(/, message: "Function constructor executes dynamic code.", severity: "error", pillar: "security" },
-    { ruleId: "security.inner-html", pattern: /\.innerHTML\s*=(?!=)(?!\s*(?:""|''))|\bdangerouslySetInnerHTML\b/, message: "HTML injection sink can introduce XSS.", severity: "warning", pillar: "security" },
+    { ruleId: "security.inner-html", pattern: /\.innerHTML\s*=(?!=)(?!\s*(?:""|''))|\bdangerouslySetInnerHTML\s*=(?!=)|(?<!\.)\bdangerouslySetInnerHTML\s*:/, message: "HTML injection sink can introduce XSS.", severity: "warning", pillar: "security" },
     { ruleId: "security.document-write", pattern: /\bdocument\.write\s*\(/, message: "document.write() can introduce injection risks.", severity: "warning", pillar: "security" },
   ];
 }
@@ -224,7 +226,7 @@ function literalLineChecks(): LineRuleCheck[] {
   const checks: LineRuleCheck[] = [
     { ruleId: "security.weak-crypto", pattern: /\bcreateHash\s*\(\s*["'](?:md5|sha1)["']|\bcreateHmac\s*\(\s*["']md5["']|\bcreateCipher\s*\(|\b(?:secureProtocol|minVersion|maxVersion)\s*:\s*["'](?:SSLv2_method|SSLv3_method|TLSv1(?:_method)?|TLSv1\.1)["']/i, message: "Weak cryptographic primitive is used.", severity: "warning", pillar: "security" },
     { ruleId: "security.disabled-tls-verification", pattern: /\b(?:process\.env\.)?NODE_TLS_REJECT_UNAUTHORIZED\b\s*=\s*["']0["']|\brejectUnauthorized\s*:\s*false\b/i, message: "TLS certificate verification is disabled.", severity: "error", pillar: "security" },
-    { ruleId: "security.javascript-url", pattern: /["'`]\s*javascript\s*:(?!\s+URL\b)/i, message: "javascript: URL literal can execute script.", severity: "error", pillar: "security" },
+    { ruleId: "security.javascript-url", pattern: /(["'`])\s*javascript\s*:(?!\s+URLs?\b)(?!\s*\1(?!\s*(?:\+|\.\s*concat\s*\()))/i, message: "javascript: URL literal can execute script.", severity: "error", pillar: "security" },
     { ruleId: "security.sql-concatenation", pattern: /\b(?:query|execute|raw|prepare)\s*\(\s*(?:`[^`]*(?:SELECT|INSERT|UPDATE|DELETE)[^`]*\$\{|["'][^"']*(?:SELECT|INSERT|UPDATE|DELETE)[^"']*["']\s*\+)/i, message: "SQL text is composed with runtime string interpolation.", severity: "warning", pillar: "security" },
     { ruleId: "modernisation.date-now-candidate", pattern: /\bnew\s+Date\s*\(\s*\)\s*\.getTime\s*\(\s*\)|\bNumber\s*\(\s*new\s+Date\s*\(\s*\)\s*\)/, message: "Current-time expression can use Date.now().", severity: "advisory", pillar: "modernisation" },
     { ruleId: "waste.any-type", pattern: /:\s*any\b|as\s+any\b/, message: "any weakens TypeScript's type guarantees.", severity: "warning", pillar: "maintainability" },
@@ -269,7 +271,7 @@ function pushStringTimerFinding(context: LineRuleContext): void {
  */
 function pushPatternCheckFindings(context: LineRuleContext): void {
   for (const check of context.codeChecks) {
-    if (check.ruleId === "security.eval-call" && context.fixedEvalLines.has(context.lineNumber)) {
+    if ((check.ruleId === "security.eval-call" || check.ruleId === "security.new-function") && context.fixedEvalLines.has(context.lineNumber)) {
       continue;
     }
     if (check.ruleId === "security.inner-html" && isFixedInnerHtmlLine(context)) {
@@ -291,6 +293,7 @@ function pushPatternCheckFindings(context: LineRuleContext): void {
 /**
  * Selects a match-index exemption predicate for the current line when the rule supports exemptions.
  * TLS matches are exempt inside recognized deep-equality assertions; JavaScript URL literals next to equality operators are exempt.
+ * SQL is exempt when it inserts only quoted identifiers, and `var` is exempt inside `declare global`.
  *
  * @param ruleId - Rule identifier being evaluated on the current line.
  * @param context - Per-line state supplying masked lines, raw line text, and line number.
@@ -309,7 +312,50 @@ function literalCheckExemption(ruleId: string, context: LineRuleContext): ((inde
   if (ruleId === "security.weak-crypto") {
     return (index: number) => context.sinkFacts.nonSecurityWeakHashStarts.has(`${context.lineNumber}:${index}`);
   }
+  if (ruleId === "security.sql-concatenation") {
+    return (index: number) => insertsOnlyQuotedIdentifiers(context.line.slice(index));
+  }
+  // Only `var` puts a declared name on `globalThis`, so `let` or `const` would break the typing.
+  if (ruleId === "modernisation.var-declaration") {
+    return () => context.globalDeclarationLines.has(context.lineNumber);
+  }
   return undefined;
+}
+
+/**
+ * Checks for SQL whose only runtime parts are quoted table or column names, such as `DELETE FROM ${mysql.escapeId(table)}`.
+ * A driver cannot bind a name as a parameter, so quoting is the safe way to insert one.
+ *
+ * @param call - source line from the start of the query call
+ * @returns True when one template on this line is the whole statement and every insertion is one call to an identifier-quoting helper.
+ */
+function insertsOnlyQuotedIdentifiers(call: string): boolean {
+  const template = /^\w+\s*\(\s*`([^`]*)`\s*[,)]/.exec(call)?.[1] ?? "";
+  const insertions = [...template.matchAll(/\$\{([^}]*)\}/g)].map((match) => match[1] ?? "");
+  return insertions.length > 0 && insertions.every((insertion) => /^\s*(?:[\w$]+\.)*(?:escape|quote)(?:Path|Identifiers?|Id|Name|Table(?:Name)?|Column(?:Name)?)\([^()]*\)\s*$/.test(insertion));
+}
+
+/**
+ * Collects the lines of top-level `declare global { ... }` blocks.
+ *
+ * @param syntax - Clean TypeScript syntax tree, or undefined when the file did not parse.
+ * @returns 1-based line numbers, or empty when the file has no such block or uses non-LF line breaks.
+ */
+function globalAugmentationLines(syntax: TsSourceFile | undefined): Set<number> {
+  const lines = new Set<number>();
+  if (!syntax?.text.includes("declare global") || /\r(?!\n)|[\u2028\u2029]/.test(syntax.text)) {
+    return lines;
+  }
+  for (const statement of syntax.statements) {
+    if ((statement.flags & typescriptSyntax.NodeFlags.GlobalAugmentation) === 0) {
+      continue;
+    }
+    const lastLine = syntax.getLineAndCharacterOfPosition(statement.getEnd()).line + 1;
+    for (let line = syntax.getLineAndCharacterOfPosition(statement.getStart()).line + 1; line <= lastLine; line += 1) {
+      lines.add(line);
+    }
+  }
+  return lines;
 }
 
 /**
@@ -334,35 +380,34 @@ function isComparisonOperandLiteral(rawLine: string, index: number): boolean {
 }
 
 /**
- * Collects 1-based lines where every identifier or dot-property eval call has one string or substitution-free template argument.
- * A recognized eval call with any other argument shape prevents the line exemption even when a fixed call shares that line.
+ * Collects 1-based lines where every eval call and Function constructor takes only strings or substitution-free templates.
+ * Any other argument prevents the line exemption even when a fixed call shares that line.
  *
  * @param syntax - Clean TypeScript syntax tree, or undefined to preserve text-based checks on missing or incompatible parses.
- * @returns 1-based line numbers eligible for eval exemption, or empty when syntax is undefined or uses non-LF line breaks.
+ * @returns 1-based line numbers eligible for the exemption, or empty when syntax is undefined or uses non-LF line breaks.
  */
 function fixedEvalCallLines(syntax: TsSourceFile | undefined): Set<number> {
   const fixed = new Set<number>();
   const dynamic = new Set<number>();
   // Keep text fallback when parser line boundaries differ from the LF-based finding locations.
-  if (syntax === undefined || /\r(?!\n)|[\u2028\u2029]/.test(syntax.text)) {
+  if (syntax === undefined || !/\b(?:eval|Function)\s*\(/.test(syntax.text) || /\r(?!\n)|[\u2028\u2029]/.test(syntax.text)) {
     return fixed;
   }
   /**
-   * Records fixed and dynamic eval calls in the supplied syntax subtree so a literal call cannot hide a dynamic call on the same line.
+   * Records fixed and dynamic calls in the supplied syntax subtree so a literal call cannot hide a dynamic call on the same line.
    *
    * @param node - AST node to inspect and traverse recursively.
    * @returns Nothing. Adds each matching line number to the applicable enclosing `fixed` or `dynamic` set.
    */
   const visit = (node: TsNode): void => {
-    if (typescriptSyntax.isCallExpression(node)) {
+    if (typescriptSyntax.isCallExpression(node) || typescriptSyntax.isNewExpression(node)) {
       const callee = node.expression;
       const name = typescriptSyntax.isIdentifier(callee) ? callee
         : typescriptSyntax.isPropertyAccessExpression(callee) ? callee.name : undefined;
-      if (name?.text === "eval") {
+      if (name?.text === "eval" || name?.text === "Function") {
         const line = syntax.getLineAndCharacterOfPosition(name.getStart(syntax)).line + 1;
-        const argument = node.arguments[0];
-        const isFixed = node.arguments.length === 1 && argument !== undefined
-          && (typescriptSyntax.isStringLiteral(argument) || typescriptSyntax.isNoSubstitutionTemplateLiteral(argument));
+        const codeStrings = node.arguments ?? [];
+        const isFixed = codeStrings.length > 0 && codeStrings.every(typescriptSyntax.isStringLiteralLike);
         (isFixed ? fixed : dynamic).add(line);
       }
     }
@@ -374,22 +419,22 @@ function fixedEvalCallLines(syntax: TsSourceFile | undefined): Set<number> {
 
 /**
  * Determines whether the current line in context can skip security.inner-html.
- * The line must be in the fixed-assignment set, and any `dangerouslySetInnerHTML` in the masked line keeps the rule active.
+ * The line must be in the fixed-assignment set, which leaves out any line that also writes unknown markup.
  *
  * @param context - Per-line state supplying the line number, masked code line, and precomputed fixed innerHTML lines.
- * @returns True when the line is in `fixedInnerHtmlLines` and does not mention `dangerouslySetInnerHTML`.
+ * @returns True when the line is in `fixedInnerHtmlLines`.
  */
 function isFixedInnerHtmlLine(context: LineRuleContext): boolean {
-  return context.fixedInnerHtmlLines.has(context.lineNumber) && !context.codeLine.includes("dangerouslySetInnerHTML");
+  return context.fixedInnerHtmlLines.has(context.lineNumber);
 }
 
 /**
- * Finds 1-based lines whose innerHTML assignments have local evidence for fixed or reviewed markup.
+ * Finds 1-based lines whose innerHTML or dangerouslySetInnerHTML writes have local evidence for fixed or sanitized markup.
  * Compound writes prevent the exemption; without syntax, falls back to sourceLines because masking would hide the literal text.
  *
  * @param sourceLines - Raw source lines inspected when no clean syntax tree is available.
  * @param syntax - Clean TypeScript syntax tree, or undefined when falling back to single-line literal matching.
- * @returns 1-based line numbers whose only recognized innerHTML writes qualify for an exemption.
+ * @returns 1-based line numbers whose only recognized writes qualify for an exemption.
  */
 function fixedInnerHtmlAssignmentLines(sourceLines: readonly string[], syntax: TsSourceFile | undefined): Set<number> {
   const fixed = new Set<number>();
@@ -404,28 +449,52 @@ function fixedInnerHtmlAssignmentLines(sourceLines: readonly string[], syntax: T
     return fixed;
   }
   const dynamic = new Set<number>();
-  const { EqualsToken, FirstCompoundAssignment, LastCompoundAssignment } = typescriptSyntax.SyntaxKind;
   /**
-   * Visits a syntax node and its descendants to record innerHTML assignment lines in the shared fixed or dynamic sets.
-   * Compound assignments remain dynamic because they depend on existing markup or an unmodelled operation.
+   * Visits a syntax node and its descendants to record markup writes in the shared fixed or dynamic sets.
    *
    * @param node - AST node to inspect and traverse recursively.
-   * @returns Nothing. Adds each innerHTML assignment line number to `fixed` or `dynamic`.
+   * @returns Nothing. Adds the line number of each markup write to `fixed` or `dynamic`.
    */
   const visit = (node: TsNode): void => {
-    const operator = typescriptSyntax.isBinaryExpression(node) ? node.operatorToken.kind : undefined;
-    const isAssignment = operator === EqualsToken
-      || (operator !== undefined && operator >= FirstCompoundAssignment && operator <= LastCompoundAssignment);
-    if (isAssignment && typescriptSyntax.isBinaryExpression(node)
-      && typescriptSyntax.isPropertyAccessExpression(node.left) && node.left.name.text === "innerHTML") {
-      const line = syntax.getLineAndCharacterOfPosition(node.left.name.getStart(syntax)).line + 1;
-      const isFixed = operator === EqualsToken && (isFixedMarkup(node.right, 3) || returnsInertTemplate(node, node.left));
-      (isFixed ? fixed : dynamic).add(line);
-    }
+    const write = innerHtmlWrite(node) ?? reactHtmlWrite(node);
+    if (write) (write.isFixed ? fixed : dynamic).add(syntax.getLineAndCharacterOfPosition(write.name.getStart(syntax)).line + 1);
     node.forEachChild(visit);
   };
   syntax.forEachChild(visit);
   return new Set([...fixed].filter((line) => !dynamic.has(line)));
+}
+
+// One write of markup: the property name that anchors its line, and whether local evidence shows the markup is safe.
+interface MarkupWrite {
+  name: TsNode;
+  isFixed: boolean;
+}
+
+/**
+ * Read an assignment to an element's innerHTML.
+ * Compound assignments remain dynamic because they depend on existing markup or an unmodelled operation.
+ * @param node - Syntax node to inspect.
+ * @returns The write, or undefined when the node is not one.
+ */
+function innerHtmlWrite(node: TsNode): MarkupWrite | undefined {
+  const { FirstAssignment, LastAssignment, EqualsToken } = typescriptSyntax.SyntaxKind;
+  if (!typescriptSyntax.isBinaryExpression(node) || node.operatorToken.kind < FirstAssignment || node.operatorToken.kind > LastAssignment
+    || !typescriptSyntax.isPropertyAccessExpression(node.left) || node.left.name.text !== "innerHTML") return undefined;
+  const isFixed = node.operatorToken.kind === EqualsToken && (isFixedMarkup(node.right, 3) || returnsInertTemplate(node, node.left));
+  return { name: node.left.name, isFixed };
+}
+
+/**
+ * Read the HTML given to React in `dangerouslySetInnerHTML={{ __html: markup }}` or in the same pair of a props object.
+ * @param node - Syntax node to inspect.
+ * @returns The write, or undefined when the node is not one. Only an object written in place with that one key can be fixed.
+ */
+function reactHtmlWrite(node: TsNode): MarkupWrite | undefined {
+  if (!typescriptSyntax.isJsxAttribute(node) && !typescriptSyntax.isPropertyAssignment(node) || node.name.getText() !== "dangerouslySetInnerHTML") return undefined;
+  const props = node.initializer && typescriptSyntax.isJsxExpression(node.initializer) ? node.initializer.expression : node.initializer;
+  const html = props && typescriptSyntax.isObjectLiteralExpression(props) && props.properties.length === 1 ? props.properties[0] : undefined;
+  const isFixed = html !== undefined && typescriptSyntax.isPropertyAssignment(html) && html.name.getText() === "__html" && isFixedMarkup(html.initializer, 3);
+  return { name: node.name, isFixed };
 }
 
 /**
@@ -549,7 +618,48 @@ function isFixedMarkup(expression: TsExpression, depth: number): boolean {
       ? /^HTML[A-Z][a-zA-Z]*Element$/.test(definition.type?.getText() ?? "")
       : typescriptSyntax.isVariableDeclaration(definition) && isElementCreation(definition.initializer));
   }
-  return isLocalAngularSanitizerResult(expression);
+  return isSanitizedMarkup(expression);
+}
+
+// Packages whose default export removes scripts and event handlers from HTML.
+const HTML_SANITIZER_PACKAGE = /^(?:(?:isomorphic-)?dompurify|sanitize-html)$/;
+// Options that name what a sanitizer lets through. Others, such as `FORBID_TAGS` and `nonTextTags`, only remove more.
+const SANITIZER_ALLOW_OPTION = /^["']?(?:(?:ADD|ALLOWED)_(?:TAGS|ATTR)|allowed(?:Tags|Attributes))["']?$/;
+
+/**
+ * Check for markup that a published HTML sanitizer or Angular's own has cleaned.
+ * @param expression - Expression that produces the markup.
+ * @returns True when a supported sanitizer returns it.
+ */
+function isSanitizedMarkup(expression: TsExpression): boolean {
+  return isSanitizerCall(expression) || isLocalAngularSanitizerResult(expression);
+}
+
+/**
+ * Check for a call to a published HTML sanitizer that this file imports under the called name.
+ * @param expression - Expression that produces the markup.
+ * @returns True for `DOMPurify.sanitize(html)` and `sanitizeHtml(html)` when the import is visible at the call and no option lets scripts through.
+ */
+function isSanitizerCall(expression: TsExpression): boolean {
+  if (!typescriptSyntax.isCallExpression(expression) || allowsScripts(expression.arguments[1])) return false;
+  const callee = expression.expression;
+  const binding = typescriptSyntax.isPropertyAccessExpression(callee) && callee.name.text === "sanitize" ? callee.expression : callee;
+  if (!typescriptSyntax.isIdentifier(binding)) return false;
+  const syntax = expression.getSourceFile();
+  return !isImportedCalleeShadowed(expression, binding.text, syntax) && syntax.statements.some((statement) =>
+    typescriptSyntax.isImportDeclaration(statement) && typescriptSyntax.isStringLiteral(statement.moduleSpecifier)
+    && HTML_SANITIZER_PACKAGE.test(statement.moduleSpecifier.text) && statement.importClause?.name?.text === binding.text);
+}
+
+/**
+ * Check sanitizer options for one that lets every tag, a script or an event handler through.
+ * @param options - Second argument of the sanitizer call, if any.
+ * @returns True for `{ allowedTags: false }` or `{ ADD_TAGS: ["script"] }`. Options that the call only names count as safe.
+ */
+function allowsScripts(options: TsExpression | undefined): boolean {
+  return options !== undefined && typescriptSyntax.isObjectLiteralExpression(options) && options.properties.some((option) =>
+    typescriptSyntax.isPropertyAssignment(option) && SANITIZER_ALLOW_OPTION.test(option.name.getText())
+    && /^false$|["'](?:script|on[a-z]+)["']/i.test(option.initializer.getText()));
 }
 
 /**

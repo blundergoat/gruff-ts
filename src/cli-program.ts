@@ -613,6 +613,11 @@ function registerInitCommand(program: Command): void {
         process.exitCode = 1;
         return;
       }
+      if (result.status === "not-a-file") {
+        process.stderr.write(`Refusing to overwrite ${result.path}: it is not a regular file.\n`);
+        process.exitCode = 1;
+        return;
+      }
       const verb = result.status === "overwritten" ? "Overwrote" : "Wrote";
       writeCommandOutput(program, initSuccessMessage(verb, result.path));
     });

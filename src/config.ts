@@ -2,7 +2,7 @@
 //
 // Starts with built-in defaults and layers on settings from the user's project, profile, and command flags.
 // Invalid settings produce a startup error before the user relies on the requested scan or exit gate.
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { arrayValue, isString, objectValue, parseConfigFile, SUGGEST_EDIT_CONFIG, SUGGEST_INIT_FORCE } from "./config-parse.ts";
 import { ConfigLoadError } from "./config-load-error.ts";
@@ -986,18 +986,19 @@ function ruleOptionValue(ruleId: string, name: string, option: unknown): number 
 }
 
 /**
- * Finds the first existing candidate path under `projectRoot` for zero-argument config discovery.
- * Returns `undefined` when no candidate exists, so loading starts from built-in defaults.
+ * Finds the first candidate under `projectRoot` that is a regular file, for zero-argument config discovery.
+ * Returns `undefined` when there is none, so loading starts from built-in defaults.
  *
  * @param projectRoot - workspace directory checked in deterministic priority order for default config files
- * @returns Path to the first existing candidate config file, or `undefined` when none exists.
+ * @returns Path to the first regular candidate config file, or `undefined` when there is none.
  */
 function defaultConfigPath(projectRoot: string): string | undefined {
   // Config names are checked in documented priority order so users get a deterministic selection.
   for (const fileName of DEFAULT_CONFIG_FILES) {
     const candidate = join(projectRoot, fileName);
     // Discovery selects one path. The loader handles reading and validation.
-    if (existsSync(candidate)) {
+    // Git can store a link to a device under this name, and reading one may never end.
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
       return candidate;
     }
   }

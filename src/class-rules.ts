@@ -6,7 +6,8 @@ import { exportedDeclarations, pushMissingPublicDocFinding } from "./doc-rules.t
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
 import { fileBaseName, normalizedIdentifier } from "./findings-helpers.ts";
-import { type ParsedScript } from "./parsed-script.ts";
+import { documentedExportLines, type ParsedScript } from "./parsed-script.ts";
+import { isTestPath } from "./project-rules.ts";
 import { publicExportDeclarations, type PublicExportDeclaration } from "./public-exports.ts";
 import { byteLine } from "./text-scans.ts";
 import type { Config, Finding } from "./types.ts";
@@ -53,9 +54,10 @@ export function analyseClassRules(file: SourceFile, source: string, codeSource: 
  */
 function analyseExportedDeclarations(file: SourceFile, source: string, codeSource: string, config: Config, findings: Finding[], parsed?: ParsedScript): void {
   const directlyExportedDeclarations = exportedDeclarations(source, codeSource);
+  const documentedLines = parsed ? documentedExportLines(parsed) : new Set<number>();
   // Public-doc findings retain their existing direct-export policy and deterministic source order.
   for (const declaration of directlyExportedDeclarations) {
-    pushMissingPublicDocFinding(file, source, declaration, findings);
+    pushMissingPublicDocFinding(file, source, declaration, findings, documentedLines);
   }
   // Direct internal callers without a parse retain the legacy five-kind inventory; normal scans use syntax.
   const modulePublicDeclarations = parsed
@@ -89,11 +91,14 @@ function pushClassFileMismatchFinding(file: SourceFile, publicDeclarations: Publ
   if (config.acceptedClassFilePairs.has(acceptedPair)) {
     return;
   }
-  // A normalized name match already lets a report user locate the class from the file name. An
-  // alias counts too: `export { Foo as Bar }` in `bar.ts` already advertises the matching name, so
-  // telling the reader to rename would undo an alignment they have made.
+  // A loader finds `index` and `main` by name, and a test file takes the name of its subject, so neither can follow the class.
+  if (isTestPath(file.displayPath) || /^(?:index|main)$|[._-](?:spec|test)$/.test(fileName)) {
+    return;
+  }
+  // A matching path already lets a report user locate the class. An alias counts too: `export { Foo as Bar }`
+  // in `bar.ts` already advertises the matching name, so telling the reader to rename would undo an alignment they have made.
   const publicNames = declaration.exportedName === undefined ? [declaration.name] : [declaration.name, declaration.exportedName];
-  if (publicNames.some((publicName) => normalizedIdentifier(publicName) === normalizedIdentifier(fileName))) {
+  if (publicNames.some((publicName) => pathNamesClass(file.displayPath, publicName))) {
     return;
   }
   findings.push(
@@ -115,6 +120,37 @@ function pushClassFileMismatchFinding(file: SourceFile, publicDeclarations: Publ
       },
     }),
   );
+}
+
+/**
+ * Decides whether a file's path already leads a reader to the class.
+ * The file may name it whole, name it before a role as `photo.entity.ts` does, or leave one word to a folder as `db2/src/query.ts` does for `Db2Query`.
+ *
+ * @param path - display path of the file that exports the class
+ * @param className - public class name to find in the path
+ * @returns True when the file name, alone or with one folder name, spells the class name in any case style.
+ */
+function pathNamesClass(path: string, className: string): boolean {
+  const target = classNameKey(className);
+  // A number between dots, as in `highlight.directive.1.ts`, tells copies of one file apart.
+  const segments = fileBaseName(path).split(".").filter((segment) => !/^\d+$/.test(segment));
+  const fileKeys = [classNameKey(segments[0] ?? ""), classNameKey(segments.join(""))].filter((key) => key !== "" && target.includes(key));
+  const folders = path.split("/").slice(0, -1).map(normalizedIdentifier);
+  return fileKeys.some((key) => {
+    const missingPart = target.replace(key, "");
+    return missingPart === "" || folders.some((folder) => folder === missingPart || folder === `${missingPart}s`);
+  });
+}
+
+/**
+ * Normalizes a class or file name for comparison.
+ * TypeORM writes a migration's timestamp before the file name and after the class name, so the timestamp is dropped from both.
+ *
+ * @param name - class name or part of a file name
+ * @returns lowercase letters and digits of the name without a timestamp of ten or more digits
+ */
+function classNameKey(name: string): string {
+  return normalizedIdentifier(name.replace(/\d{10,}/, ""));
 }
 
 /**

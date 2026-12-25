@@ -949,14 +949,17 @@ function retainSizeCrossings(covered: Map<string, number>, before: Finding[], af
  * Select replay paths so that the base scan can reconstruct the complete import cycle for stable matching.
  *
  * @param finding - current occurrence whose file and recorded member paths identify the replay inputs
- * @returns the finding's file path plus string paths in metadata.files, or just its file path when no members qualify
+ * @returns the finding's file path, its member paths from metadata.files and every package.json path above them, or just the file path when it has no members
  */
 function findingBasePaths(finding: Finding): string[] {
   const memberFiles = finding.metadata.files;
   if (!Array.isArray(memberFiles)) {
     return [finding.filePath];
   }
-  return [finding.filePath, ...memberFiles.filter((file): file is string => typeof file === "string")];
+  const members = memberFiles.filter((file): file is string => typeof file === "string");
+  // The manifests decide whether a member is an ES module, and that decides which cycles are reported.
+  const manifests = members.flatMap((file) => file.split("/").map((_part, index, parts) => [...parts.slice(0, index), "package.json"].join("/")));
+  return [finding.filePath, ...members, ...manifests];
 }
 
 /**

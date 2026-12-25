@@ -354,6 +354,32 @@ test("test-quality findings carry actionable advice in report JSON", () => {
   }
 });
 
+test("global-state-mutation accepts a restore that runs even when an assertion fails", () => {
+  /**
+   * Checks one test body for unrestored global state.
+   *
+   * @param body - statements of the test
+   * @param hooks - code before the test in the same file
+   * @returns True when the rule reports the test
+   */
+  const isReported = (body: string, hooks = ""): boolean => ruleIds(analyseTestCallback(body, SOURCE_FILE.displayPath, "fixture", hooks)).includes("test-quality.global-state-mutation");
+  const setMode = "process.env.MODE = 'test'; ";
+  assert.deepEqual([
+    isReported(`${setMode}try { assert.ok(run()); } finally { process.env.MODE = saved; }`),
+    isReported(`${setMode}try { assert.ok(run()); } finally { for (const key of keys) { process.env[key] = saved[key]; } }`),
+    isReported(`${setMode}assert.ok(run());`, "afterEach(() => { delete process.env.MODE; });\n"),
+    isReported(`${setMode}assert.ok(run());`, "afterEach(async ({ page }) => { await page.close(); delete process.env.MODE; });\n"),
+    isReported("assert.ok(process.env.MODE === 'test');"),
+  ], [false, false, false, false, false]);
+  // A last statement is skipped by a failed assertion, the next two restore something else, and a hook passed by name shows no restore.
+  assert.deepEqual([
+    isReported(`${setMode}assert.ok(run()); process.env.MODE = saved;`),
+    isReported(`${setMode}try { assert.ok(run()); } finally { delete process.env.MODE_NAME; }`),
+    isReported("Date.now = () => 0; assert.ok(run());", "afterEach(() => { process.env = saved; });\n"),
+    isReported(`${setMode}assert.ok(run());`, "afterEach(stopServer)\n"),
+  ], [true, true, true, true]);
+});
+
 test("an unlabeled loop with a should.be assertion still reports loop-in-test", () => {
   // An assertion inside a loop can still hide which item failed, even though the test is not assertion-free.
   const findings = analyseTestCallback(`
@@ -608,4 +634,16 @@ test("assertion detection rejects comparisons with expect and loop-in-test catch
   const report = analyseFixture(testFile, { fileName: "src/sample.test.ts" });
   const loopFindings = report.findings.filter((finding) => finding.ruleId === "test-quality.loop-in-test");
   assert.equal(loopFindings.length, 2);
+});
+
+// A dollar sign is not a word character, so a plain word boundary never matched before one and every such mock looked unused.
+test("uses of a mock whose name starts with a dollar sign are counted", () => {
+  const report = analyseFixture(`it("loads once", () => {
+  const $fetch = vi.fn();
+  const $spare = vi.fn();
+  load($fetch);
+  expect($fetch).toHaveBeenCalledTimes(1);
+});
+`, { fileName: "load.test.ts" });
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "test-quality.unused-mock").map((finding) => /\$\w+/.exec(finding.message)?.[0]), ["$spare"]);
 });

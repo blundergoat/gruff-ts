@@ -1,6 +1,6 @@
 ---
 category: schema-and-cli
-last_reviewed: 2026-12-20
+last_reviewed: 2026-12-25
 ---
 
 # Schema + CLI surface footguns
@@ -233,4 +233,9 @@ The interactive-init prompt originally tested only stdin and stderr, so `gruff-t
 **Status:** resolved | **Created:** 2026-06-11 | **Evidence:** ACTUAL_MEASURED
 **Evidence context:** runtime reproduction plus regression test.
 
-`keysFromDiffBase` (`src/hook-contract.ts`, search: `function keysFromDiffBase`), reached through `hookDiffBaseIdentities`, replays the base ref inside a temp tree built only from materialized paths. It originally materialized just current finding anchor paths, so a multi-file finding (`design.circular-import` anchors one SCC member) could not be reconstructed at the base whenever the other members anchored no findings: the base scan saw a partial import graph, the cycle identity never entered the base set, and a pre-existing cycle was reported as new - false blame in the agent hook. Resolved 2026-06-11 by materializing `metadata.files` members alongside anchors (search: `findingBasePaths`); regression pinned in `src/hook-contract.test.ts` (search: `materializes SCC members`). When adding any finding whose stable identity depends on files beyond its anchor, extend `findingBasePaths` - a partial replay silently breaks the new-only comparison, and a member missing at the base ref is the correct "this cycle is new" signal, not an error.
+`keysFromDiffBase` (`src/hook-contract.ts`, search: `function keysFromDiffBase`), reached through `hookDiffBaseIdentities`, replays the base ref inside a temp tree built only from materialized paths. When a finding depends on a file outside that tree, the base scan misses it, and the hook blames the edit for a pre-existing finding. `design.circular-import` has hit this twice:
+
+- **Members, 2026-06-11.** The tree held only finding anchors, so the base scan saw a partial import graph. Resolved by materializing the `metadata.files` members too; pinned in `src/hook-contract.test.ts` (search: `materializes SCC members`).
+- **Manifest, 2026-12-25.** The tree held no `package.json`, which decides whether a member is an ES module. In an ES module, a decorated property can close a cycle that CommonJS leaves open, so the base scan found none. Resolved by materializing every `package.json` above the members; pinned in `src/changed-region-contract.test.ts` (search: `keeps an old entity cycle suppressed in an ES module project`).
+
+When a rule starts to read any file beyond its anchor, add that file to `findingBasePaths` (search: `function findingBasePaths`). A member missing at the base ref is the correct "this cycle is new" signal, not an error.

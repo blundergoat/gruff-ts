@@ -1,6 +1,6 @@
 ---
 category: parser
-last_reviewed: 2026-12-13
+last_reviewed: 2026-12-25
 hallucination-risk: high
 ---
 
@@ -72,12 +72,6 @@ Implication: keep a valid TSX false-positive fixture and a broken TSX counter-fi
 
 The rule is intentionally `confidence: "low"` and `severity: "advisory"` for that reason. Do not promote severity without first replacing the substring scan with a cross-file symbol index.
 
-## Footgun: `analyseUnreachable` requires the terminating statement to end in `;`
-
-**Status:** active | **Created:** 2026-05-10 | **Evidence:** OBSERVED
-
-`analyseUnreachable` only marks the previous line as terminating when `isTerminatingStatement` (`src/dead-code-rules.ts`, search: `function isTerminatingStatement`) sees its trimmed form start with `return`, `throw`, or `process.exit` AND end with `;`. ASI-style code (no trailing semicolon) silently bypasses the check. If you adjust this rule, consider that the project's own style writes most returns with `;`, so a fix that emits more findings will mostly trip the project itself.
-
 ## Footgun: retaining parsed ASTs or full line arrays across all scanned files causes 4 GB OOM on large monorepos
 
 **Status:** active | **Created:** 2026-11-25 | **Evidence:** ACTUAL_MEASURED
@@ -105,3 +99,12 @@ TypeScript 6.0 also changed the `types` default to `[]`. Without `"types": ["nod
 **Evidence:** `npm view typescript@7.0.2 exports dependencies` lists `./lib/version.cjs`, the `./unstable/*` entries, and `@typescript/typescript-<platform>` packages; `src/parsed-script.ts` (search: `require("typescript")`); `tsconfig.json` (search: `"types": ["node"]`). Moving from 5.9.3 to 6.0.3 produced identical findings and diagnostics on gruff-ts, zod, nest, sequelize, juice-shop, express, and angular (88,738 findings, 518 diagnostics).
 
 **Prevention:** Before bumping `typescript`, confirm the target version still exports the compiler API at its main entry, then diff a corpus scan before and after. Identical finding and diagnostic tuples are the bar; a passing test suite alone is not.
+
+## Resolved Entries
+
+## Footgun: `analyseUnreachable` requires the terminating statement to end in `;`
+
+**Status:** resolved | **Created:** 2026-05-10 | **Evidence:** OBSERVED
+**Resolved:** 2026-12-25 - the rule now reads parsed statements (`src/dead-code-rules.ts`, search: `function alwaysLeaves`), so a missing semicolon hides nothing.
+
+`analyseUnreachable` used to read lines. It treated a line as the end of a path only when the line began with `return`, `throw` or `process.exit` and ended with `;`, so it never reported code after a `return` written without a semicolon. That case is now part of the test `waste.unreachable-code reads statements, not lines` in `src/false-positive-fixes.test.ts`.

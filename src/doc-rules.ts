@@ -35,6 +35,7 @@ interface DocumentedCallableBlock {
   hasJsDoc: boolean;
   name: string;
   params: string[];
+  overloadParams: string[];
   destructuredParameters: DestructuredParameterSlot[];
   paramTags: string[];
   parsedParamTags: ParsedDocParamTag[];
@@ -88,13 +89,14 @@ export function exportedDeclarations(source: string, codeSource: string): Export
  * @param source - Text searched above the exported declaration for a docblock marker.
  * @param declaration - Exported item to check. Functions and interfaces are skipped.
  * @param findings - Collector for the advisory finding.
+ * @param documentedLines - Lines of `export` keywords whose declaration has JSDoc in the syntax tree.
  * @returns Nothing. Appends a finding only when an in-scope declaration lacks a leading docblock.
  */
-export function pushMissingPublicDocFinding(file: SourceFile, source: string, declaration: ExportedDeclaration, findings: Finding[]): void {
+export function pushMissingPublicDocFinding(file: SourceFile, source: string, declaration: ExportedDeclaration, findings: Finding[], documentedLines: ReadonlySet<number>): void {
   if (declaration.kind === "function" || declaration.kind === "interface") {
     return;
   }
-  if (hasDocCommentBeforeLine(source, declaration.line)) {
+  if (documentedLines.has(declaration.line) || hasDocCommentBeforeLine(source, declaration.line)) {
     return;
   }
   findings.push(
@@ -273,7 +275,9 @@ function documentedBlocks(documentedCallables: DocumentedExportFunction[], priva
       privateHelper,
       hasJsDoc: documented.hasJsDoc,
       name: documented.name,
-      params: documented.parameterNames,
+      // TypeScript's `this` parameter types the receiver. Callers never pass it, so it needs no tag.
+      params: documented.parameterNames.filter((name) => name !== "this"),
+      overloadParams: documented.overloadParameterNames,
       destructuredParameters: documented.destructuredParameters,
       paramTags: parsedParamTags.map((tag) => tag.name),
       parsedParamTags,
@@ -304,20 +308,21 @@ function pushStaleParamFindings(file: SourceFile, block: DocumentedCallableBlock
 }
 
 /**
- * Evaluates all `@param` tags on one callable against named parameters and destructured parameter slots.
+ * Evaluates all `@param` tags on one callable against its overloads' named parameters and its destructured parameter slots.
  * Each destructured slot binds to at most one non-declared JSDoc object name, preferring names whose dotted keys match that slot.
+ * A tag may also name a destructured key directly, or the `this` parameter that no tag is required for.
  *
  * @param block - callable signature, destructured parameter slots, and parsed `@param` tags
  * @returns Stale tag names (or dotted `obj.key` paths) in docblock order; empty when every tag matches the signature.
  */
 function staleParamTagNames(block: DocumentedCallableBlock): string[] {
-  const declaredNames = new Set(block.params);
-  const boundSlots = bindDestructuredParamTags(block.parsedParamTags, declaredNames, block.destructuredParameters);
+  const declaredNames = new Set([...block.params, ...block.overloadParams, "this"]);
+  const destructuredKeys = new Set(block.destructuredParameters.flatMap((slot) => slot.keys));
+  // A tag for one key is settled first, so it cannot claim the slot that a tag for the whole object needs.
+  const tags = block.parsedParamTags.filter((tag) => !declaredNames.has(tag.name) && !destructuredKeys.has(tag.fullName));
+  const boundSlots = bindDestructuredParamTags(tags, declaredNames, block.destructuredParameters);
   const stale: string[] = [];
-  for (const tag of block.parsedParamTags) {
-    if (declaredNames.has(tag.name)) {
-      continue;
-    }
+  for (const tag of tags) {
     const slot = boundSlots.get(tag.name);
     if (slot && (tag.propertyKey === undefined || slot.hasOpenKeys || slot.keys.includes(tag.propertyKey))) {
       continue;

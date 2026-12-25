@@ -77,6 +77,28 @@ test("plain suppression rationale needs three words after the separator", () => 
   assert.deepEqual(lines, [3, 5]);
 });
 
+// Biome and Istanbul read a reason after a colon. A comment above explains the suppression only when it is about the tool or the rule.
+test("suppressions accept a colon reason and a comment above that names the tool", () => {
+  const findings = ruleFindings([
+    "// biome-ignore lint/suspicious/noExplicitAny: upstream types lag behind",
+    "const accepted = input as any;",
+    "// biome-ignore lint/suspicious/noExplicitAny: <explanation>",
+    "const placeholder = input as any;",
+    "/* Prettier would split this table across lines. */",
+    "// prettier-ignore",
+    "const table = [1, 2, 3, 4];",
+    "// TODO: extend the coverage table.",
+    "// prettier-ignore",
+    "const rows = [1, 2, 3, 4];",
+    "/* eslint-enable no-console, no-alert, no-eval */",
+    "// eslint-disable-next-line no-alert",
+    "const other = input;",
+    "// A later pass removes every eslint-disable comment.",
+    "const prose = input;",
+  ].join("\n"), "docs.suppression-without-rationale");
+  assert.deepEqual(findings.map((entry) => entry.line), [3, 9, 12]);
+});
+
 // Scans source as fileName and returns only findings for ruleId, or an empty array when none match.
 // Missing or empty fileName selects bad.ts; scanning creates and removes a temporary project and restores the working directory.
 function ruleFindings(source: string, ruleId: string, fileName?: string) {
@@ -162,6 +184,46 @@ export function withComplexTypes(
   assert.deepEqual(findings, []);
 });
 
+test("parameter tags follow every overload and never ask for the this pseudo-parameter", () => {
+  const source = `/**
+ * Reads a query value.
+ *
+ * @param property - name of the value
+ * @param pipes - transforms to apply
+ * @param removed - no signature declares this
+ * @returns the value
+ */
+export function query(property: string): string;
+export function query(property: string, ...pipes: string[]): string;
+export function query(...rest: string[]): string { return rest.join(); }
+
+/**
+ * Lists the rows of a model.
+ *
+ * @returns the rows
+ */
+export function rows(this: Model): string[] { return this.rows; }
+
+/**
+ * Finds one row of a model.
+ *
+ * @returns the row
+ */
+export function row(this: Model, key: string): string { return this.rows[key]; }
+
+/**
+ * Waits before the next poll.
+ *
+ * @param timeout - delay in milliseconds
+ * @param polling - settings that hold the delay
+ * @param retries - no signature declares this
+ */
+export function wait({ timeout }: Polling): void { sleep(timeout); }
+`;
+  assert.deepEqual(ruleFindings(source, "docs.stale-param-tag").map((entry) => entry.metadata.parameter), ["removed", "retries"]);
+  assert.deepEqual(ruleFindings(source, "docs.missing-param-tag").map((entry) => [entry.symbol, entry.metadata.parameter]), [["row", "key"]]);
+});
+
 test("stale-param-tag still fires when a tag names a removed parameter", () => {
   // Covers detection preservation beside a parenthesised type: the stale tag must still report.
   const findings = ruleFindings(`/**
@@ -225,16 +287,43 @@ export function renderTasks(): string {
 });
 
 test("todo-without-tracking still reports real leading markers", () => {
-  // Covers the detection-preservation contract: every conventional marker form keeps firing.
+  // Covers the detection-preservation contract: every conventional marker form keeps firing, and a remark in parentheses is not an owner.
   const findings = ruleFindings(`// TODO: replace the retry shim once the upstream fix ships
 // FIXME - overflow when the queue exceeds 32k entries
-// HACK(matt) fall back to the slow path on Windows
+// HACK (falls back to the slow path on Windows)
 // XXX
 // todo: lowercase markers still count
 export const retryEnabled = true;
 `, "docs.todo-without-tracking");
   assert.deepEqual(findings.map((entry) => entry.metadata.marker), ["TODO", "FIXME", "HACK", "XXX", "TODO"]);
   assert.deepEqual(findings.map((entry) => entry.line), [1, 2, 3, 4, 5]);
+});
+
+test("todo-without-tracking accepts an owner on the marker and a link on another line of the comment", () => {
+  const findings = ruleFindings(`// HACK(matt) fall back to the slow path on Windows
+// TODO(#27607): remove the shim
+export const slowPath = true;
+
+// TODO: remove this flag once the runner supports it.
+// See https://example.test/runner/42
+export const flag = true;
+
+// Workaround for https://example.test/runner/43
+// TODO: drop it.
+export const workaround = true;
+
+// TODO(alex): this task has an owner
+// TODO: this one does not, so line 14 reports
+export const owned = true;
+
+// https://example.test/runner/44
+
+// TODO: a gap separates this from the link, so line 19 reports
+export const unrelated = true;
+export const beside = true; // TODO: the next line is another comment, so line 21 reports
+// https://example.test/runner/45
+`, "docs.todo-without-tracking");
+  assert.deepEqual(findings.map((entry) => entry.line), [14, 19, 21]);
 });
 
 test("todo-without-tracking keeps space-delimited markers and tracked exemptions", () => {
@@ -312,6 +401,25 @@ test("fixture-purpose-missing names the setup shape and the accepted comment pos
   assert.match(findings[0]?.message ?? "", /builds a large fixture setup without a purpose comment/);
   assert.match(findings[0]?.remediation ?? "", /directly above the test declaration/);
   assert.equal(findings[0]?.metadata.targetKind, "test-setup");
+});
+
+test("fixture-purpose-missing does not mistake Angular's component handle for test data", () => {
+  const setup = Array.from({ length: 12 }, (_, index) => `  const row${index} = readRow(${index});`).join("\n");
+  /**
+   * Builds a test whose setup is long enough for the rule.
+   *
+   * @param firstLine - statement that names something `fixture`
+   * @returns source of one test block
+   */
+  const testUsing = (firstLine: string): string => `it("renders the rows", () => {\n${firstLine}\n${setup}\n  expect(row0).toBe(row1);\n});\n`;
+  const reported = [
+    "  const fixture: ComponentFixture<Rows> = TestBed.createComponent(Rows);",
+    "  fixture.detectChanges();",
+    "  const fixture = readFixture();",
+  ].map((firstLine) => ruleFindings(testUsing(firstLine), "docs.fixture-purpose-missing", "rows.spec.ts").length);
+  assert.deepEqual(reported, [0, 0, 1]);
+  const sharedHandle = `let fixture: ComponentFixture<Rows>;\n${testUsing("  fixture = createTestComponent(template);")}`;
+  assert.deepEqual(ruleFindings(sharedHandle, "docs.fixture-purpose-missing", "rows.spec.ts"), []);
 });
 
 test("fixture-purpose-missing is cleared by the remediation vocabulary above the test", () => {

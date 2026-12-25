@@ -4,7 +4,7 @@
 // Retired secret-preview values must always stop safely without echoing user-provided content.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -44,6 +44,18 @@ test("ConfigLoadError stores message and suggestion verbatim", () => {
   assert.equal(error.suggestion, "run init --force");
   assert.equal(error.name, "ConfigLoadError");
   assert.equal(error instanceof Error, true);
+});
+
+// Git can store a link to a device under these names, and reading one may never end. The null device stands in for an endless one.
+test("config discovery skips a link to a device and takes the next config file", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-device-config-"));
+  try {
+    symlinkSync("/dev/null", join(root, ".gruff-ts.yaml"));
+    writeFileSync(join(root, ".gruff.yaml"), "schemaVersion: gruff-ts.config.v0.1\npaths:\n  ignore: [generated/**]\n");
+    assert.deepEqual(loadConfig(root, CONFIG_LOAD_OPTIONS).ignoredPaths, ["generated/**"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 // A config error reaches the analysis envelope, which may not publish a host path, so a missing `--config` file is named

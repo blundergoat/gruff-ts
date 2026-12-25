@@ -60,6 +60,9 @@ function analyseSensitiveData(file: SensitiveSourceFile, source: string, finding
         && (isTypeLevelUrlCredential(matchedSensitiveText) || isStockDevelopmentUrl(matchedSensitiveText, source.slice(matchEnd, matchEnd + 256)))) {
         continue;
       }
+      if (ruleId === "sensitive-data.private-key" && isMaskedPrivateKey(source, matchedSensitiveText, matchEnd)) {
+        continue;
+      }
       pushSensitiveFinding({
         findings,
         file,
@@ -145,6 +148,22 @@ function isExplicitExampleCredential(matchedSensitiveText: string): boolean {
  */
 function isMaskedAwsAccessKey(matchedSensitiveText: string): boolean {
   return /^(?:AKIA|ASIA)X{16}$/.test(matchedSensitiveText);
+}
+
+/**
+ * Checks whether a mask stands where a private key should be: three or more dots, asterisks or capital `X` in a row.
+ * Line breaks, written as `\n` or not, indentation and comment marks may stand beside it (FAMILY-CONTRACT.md section 5).
+ *
+ * @param source - Full source text.
+ * @param header - Matched header without its dashes; the footer has the same label.
+ * @param headerEnd - Index right after that text.
+ * @returns False for an empty body, for other text such as the first letters of a key, and when the footer does not follow.
+ */
+function isMaskedPrivateKey(source: string, header: string, headerEnd: number): boolean {
+  const block = /-----([ \t\r\n#/*.X\\nrt]*)/y;
+  block.lastIndex = headerEnd;
+  const text = block.exec(source)?.[1]?.replace(/\\[nrt]/g, " ") ?? "";
+  return /\.{3}|\*{3}|X{3}/.test(text) && !/[\\nrt]/.test(text) && source.startsWith(`-----${header.replace("BEGIN", "END")}-----`, block.lastIndex);
 }
 
 /**

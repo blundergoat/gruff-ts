@@ -10,6 +10,33 @@
 - `docs.missing-side-effect-doc` now accepts a comment that names the change in ordinary words, such as "Saves the report" or "Runs the build". It no longer reports type declarations, or a function whose name is the only thing that looks like a change.
 - `docs.missing-invariant-doc` now reports only a function that returns a sorted list or uses a `schemaVersion` or `fingerprint` field, or an interface that declares one. Everyday words such as `baseline` and `finding` no longer trigger it, and a comment that mentions the order passes.
 - Comment checks no longer judge a function by a comment that belongs to the code before it. A comment above a test, class, outer function or variable used to count as the comment of a function on the next line, which mostly led to wrong `docs.missing-error-behavior-doc` findings. A comment above the function's own decorator, modifier or overload signature still counts.
+- `design.circular-import` no longer reports a cycle that exists only in type annotations, or between ORM entities that name each other in decorator callbacks such as `@ManyToOne(() => User)`. It still reports entity pairs that can crash when they load: a class that extends the other, or a plain `user: User` property in an ES module.
+- `design.circular-import` now follows imports without names, such as `import "./register"`.
+- `docs.fixture-purpose-missing` no longer mistakes Angular's `ComponentFixture` for test data.
+- `docs.todo-without-tracking` now accepts an owner or ticket in the marker, such as `TODO(alex)`, and a link on another line of the same comment.
+- `docs.suppression-without-rationale` now reads a reason after a colon, as Biome and Istanbul write it, and a comment above the directive that mentions the tool, such as "Prettier would drop these parentheses". Prose that only mentions a directive no longer counts as one.
+- `modernisation.ts-comment-without-rationale` now accepts a short reason such as `-- untyped`, and no longer reads directives inside strings. It also finds a bare `/* @ts-ignore */` that shares its line with code.
+- `naming.class-file-mismatch` now accepts a path that already names the class, such as `photo.entity.ts` for `Photo` or `db2/src/query.ts` for `Db2Query`. It skips `index`, `main` and test files.
+- Missing-comment checks now find a comment above a multi-line decorator or above a block that holds only tags, such as `/** @internal */`.
+- `docs.stale-param-tag` now accepts a tag for another overload's parameter, for a destructured key or for TypeScript's `this`. `docs.missing-param-tag` no longer asks for a tag on `this`.
+- Findings on a class method now point at the method. A decorated field directly above it, such as `@Input() data = [];`, used to pull the line up. Line-based fingerprints of these findings change.
+- `waste.unused-import` no longer reports `h`, `Fragment` or an `@jsx` function that JSX in the file uses.
+- `test-quality.global-state-mutation` now accepts a value that the test restores in `finally` or an after-hook.
+- `modernisation.tsconfig-strict-disabled` knows that TypeScript 6 turns `strict` on by default. The three `tsconfig` checks skip solution files, which only list other projects.
+- `security.url-dependency` no longer reports a `file:` folder inside the project. Archives and folders outside it still report.
+- `security.new-function` no longer reports fixed text, `security.eval-call` no longer reports `page.$eval`, and `security.sql-concatenation` accepts a statement that inserts only names quoted by a helper such as `escapeId(table)`.
+- `modernisation.var-declaration` accepts `var` inside `declare global`, and `waste.exported-any` ignores an export that is only named `any`.
+- `waste.unreachable-code` now reads whole statements. It no longer reports code after an `if` without braces, however its condition is laid out, after `process.exit = value`, or a function declared below a `return`. It now also finds code after `break`, `continue`, an empty line, or an `if` whose two branches both leave.
+- A `.gitignore` class with a reversed range, such as `[z-a]`, or with a dash after `!`, such as `[!-.]`, no longer stops the scan. Gruff now reads dashes in a class as Git does, including the escaped dash in `[a\-z]`.
+- `security.inner-html` no longer reports a plain read such as `props.dangerouslySetInnerHTML`, or HTML that is fixed text or cleaned by `dompurify`, `isomorphic-dompurify` or `sanitize-html`. A sanitizer whose options let scripts through, such as `allowedTags: false`, still reports.
+- `security.javascript-url` no longer reports a check such as `url.startsWith("javascript:")` or a list of blocked schemes. `security.eval-call` no longer reports a method named `eval` on another object, such as `redis.eval(script)`. The `eval` of a browser window still reports, such as `frame.contentWindow.eval(code)`.
+- `security.github-actions-unpinned-action` accepts a container image pinned by digest, and `test-quality.unused-mock` counts the uses of a mock whose name starts with `$`.
+- `security.github-actions-unpinned-action` no longer reports actions of the project's own GitHub owner. It reads the owner from `repository` in `package.json`.
+- `sensitive-data.private-key` no longer reports a block with only a mask, such as `...` or `****`, in place of the key.
+- `modernisation.ts-comment-without-rationale` now reports a bare `// @ts-nocheck`. It skips a directive that is not on the last line of its comment, because TypeScript ignores it there.
+- If you use a baseline, two kinds of reviewed findings can come back once: `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Generate the baseline again to accept them.
+- A config file, `tsconfig.json` or default baseline that is a pipe or a link to a device no longer makes gruff-ts hang or run out of memory. Scans treat such a file as missing, and `init --force` does not overwrite it.
+- gruff-ts no longer loads its own code with the settings of the scanned project's `tsconfig.json`. When you ran it from a checkout of its repository, a `paths` entry there could make it run a file of that project. The installed package was not affected.
 
 ## v0.8.0 - 2026-12-24
 

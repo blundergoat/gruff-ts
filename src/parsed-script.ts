@@ -293,6 +293,9 @@ export interface CallableMatchPoint {
   lineIndex: number;
   // Zero-based first line of the declaration (modifiers included, docs excluded) so split headers keep doc lookup intact.
   declarationLineIndex: number;
+  // Zero-based first line after the previous code, where this declaration's docs and decorators can begin.
+  // Zero when the callable is a value inside an expression, whose docs sit above the whole expression.
+  leadingLineIndex: number;
   // Zero-based line of the callable's final token, preferred over brace walking so `{}` in defaults cannot truncate bodies.
   endLineIndex: number;
   name: string;
@@ -602,9 +605,11 @@ function declarationPoint(sourceFile: TsSourceFile, position: number, callableNo
   // getStart skips leading documentation, so this finds the start of the declaration syntax.
   // Clamp the declaration anchor because a callable expression can start on a later line than its reported label.
   const declarationStartLine = sourceFile.getLineAndCharacterOfPosition(visibilityNode.getStart(sourceFile)).line;
+  const hasOwnLeadingLines = visibilityNode.pos > 0 && !isFunctionValue(visibilityNode);
   return {
     lineIndex,
     declarationLineIndex: Math.min(declarationStartLine, lineIndex),
+    leadingLineIndex: hasOwnLeadingLines ? sourceFile.getLineAndCharacterOfPosition(visibilityNode.pos).line + 1 : 0,
     endLineIndex: sourceFile.getLineAndCharacterOfPosition(callableNode.getEnd()).line,
     name,
     params: parametersText(sourceFile, parameters),
@@ -706,6 +711,7 @@ function testCallbackPoint(sourceFile: TsSourceFile, node: import("typescript").
     lineIndex,
     // Keep the declaration anchor at the call start when the callback begins on a later line.
     declarationLineIndex: lineIndex,
+    leadingLineIndex: 0,
     endLineIndex: sourceFile.getLineAndCharacterOfPosition(node.getEnd()).line,
     name: title.text,
     params: parametersText(sourceFile, callback.parameters),
@@ -772,6 +778,131 @@ export function namedImportBindings(parsed: ParsedScript): NamedImportBinding[] 
 }
 
 /**
+ * Strongest way a file uses a module it imports. TypeScript leaves out an import used only as a `type`.
+ * A `callback` belongs to a decorator and runs after loading. A `value` may be read while the file loads.
+ */
+export type ImportUse = "type" | "callback" | "value";
+
+/**
+ * Reads how a TypeScript file uses each module it imports, which the import text alone cannot show.
+ * `@ManyToOne(() => User)` names the other entity in a function that runs after both files have loaded, so that is a `callback` use.
+ *
+ * @param parsed - syntax tree of the importing file
+ * @param isEsModule - whether Node loads the file as an ES module
+ * @returns strongest use for each specifier as written; empty for JavaScript, which keeps every import
+ */
+export function importUses({ sourceFile }: ParsedScript, isEsModule: boolean): Map<string, ImportUse> {
+  const uses = new Map<string, ImportUse>();
+  if (!/\.[cm]?tsx?$/i.test(sourceFile.fileName)) return uses;
+  const moduleByName = new Map<string, string>();
+  for (const statement of sourceFile.statements) {
+    if (!typescriptSyntax.isImportDeclaration(statement) && !typescriptSyntax.isExportDeclaration(statement)) continue;
+    if (!statement.moduleSpecifier || !typescriptSyntax.isStringLiteral(statement.moduleSpecifier)) continue;
+    const specifier = statement.moduleSpecifier.text;
+    const names = typescriptSyntax.isImportDeclaration(statement) ? importedNames(statement) : undefined;
+    names?.forEach((name) => moduleByName.set(name, specifier));
+    uses.set(specifier, names ? uses.get(specifier) ?? "type" : "value");
+  }
+  /**
+   * Records the modules whose names a syntax subtree reads.
+   *
+   * @param node - syntax node to check
+   * @param use - `callback` inside a decorator callback, otherwise `value`
+   * @returns Nothing. Raises entries of `uses`.
+   */
+  const visit = (node: import("typescript").Node, use: ImportUse): void => {
+    if (typescriptSyntax.isImportDeclaration(node) || isTypeOnlySyntax(node, isEsModule)) return;
+    const specifier = typescriptSyntax.isIdentifier(node) && !namesMemberOrParameter(node) ? moduleByName.get(node.text) : undefined;
+    if (specifier !== undefined && uses.get(specifier) !== "value") uses.set(specifier, use);
+    node.forEachChild((child) => visit(child, isDecoratorCallback(child) ? "callback" : use));
+  };
+  if (!sourceFile.isDeclarationFile) visit(sourceFile, "value");
+  return uses;
+}
+
+/**
+ * Collects the local names one import introduces for use as values.
+ *
+ * @param statement - import declaration to read
+ * @returns local names without inline `type` specifiers, or `undefined` for an import that names nothing and so runs the module for its effects
+ */
+function importedNames(statement: import("typescript").ImportDeclaration): string[] | undefined {
+  const clause = statement.importClause;
+  const bindings = clause?.namedBindings;
+  if (!clause || (bindings && typescriptSyntax.isNamedImports(bindings) && bindings.elements.length === 0)) return undefined;
+  if (clause.isTypeOnly) return [];
+  const named = bindings && typescriptSyntax.isNamedImports(bindings) ? bindings.elements.filter((element) => !element.isTypeOnly) : bindings ? [bindings] : [];
+  return [...(clause.name ? [clause.name] : []), ...named.map((binding) => binding.name)].map((name) => name.text);
+}
+
+/**
+ * Recognises a name that a member or parameter introduces, which never reads an outer binding.
+ *
+ * @param node - identifier with the same name as a named import
+ * @returns True for a property, method or parameter name, including one in a method signature of an interface.
+ */
+export function namesMemberOrParameter(node: import("typescript").Identifier): boolean {
+  const parent = node.parent;
+  return (typescriptSyntax.isPropertyAccessExpression(parent) || typescriptSyntax.isPropertyAssignment(parent) || typescriptSyntax.isClassElement(parent)
+    || typescriptSyntax.isTypeElement(parent) || typescriptSyntax.isMethodDeclaration(parent) || typescriptSyntax.isParameter(parent)) && parent.name === node;
+}
+
+/**
+ * Recognises syntax TypeScript leaves out of its output.
+ * An annotation a decorator reads stays in, because dependency injection looks the class up at runtime.
+ *
+ * @param node - syntax node to classify
+ * @param isEsModule - whether Node loads the file as an ES module
+ * @returns True for interfaces, type aliases, `implements` clauses and annotations that no decorator reads.
+ */
+function isTypeOnlySyntax(node: import("typescript").Node, isEsModule: boolean): boolean {
+  if (typescriptSyntax.isHeritageClause(node)) return node.token === typescriptSyntax.SyntaxKind.ImplementsKeyword;
+  if (typescriptSyntax.isInterfaceDeclaration(node) || typescriptSyntax.isTypeAliasDeclaration(node)) return true;
+  return typescriptSyntax.isTypeNode(node) && !typescriptSyntax.isExpressionWithTypeArguments(node) && !isReadByDecorator(node, isEsModule);
+}
+
+/**
+ * Checks whether dependency injection or decorator metadata reads an annotation, as in `@Injectable() class Cart { constructor(users: Users) {} }`.
+ * In CommonJS, a callback on the same property replaces that lookup: `@ManyToOne(() => User) user: User`.
+ *
+ * @param annotation - outermost type written on a property, parameter or method
+ * @param isEsModule - whether Node loads the file as an ES module
+ * @returns True when a decorator on the declaration, or for a parameter on its class, method or a sibling parameter, reads the type.
+ */
+function isReadByDecorator(annotation: import("typescript").Node, isEsModule: boolean): boolean {
+  let declaration = annotation.parent;
+  while (typescriptSyntax.isUnionTypeNode(declaration)) declaration = declaration.parent;
+  const ownDecorators = decoratorsOf(declaration);
+  // CommonJS reads a class that has not loaded yet as `undefined`, and the callback supplies it later. An ES module throws a ReferenceError instead.
+  if (!isEsModule && ownDecorators.some(({ expression }) => typescriptSyntax.isCallExpression(expression) && expression.arguments.some(isDecoratorCallback))) return false;
+  if (!typescriptSyntax.isParameter(declaration)) return ownDecorators.length > 0;
+  const callable = declaration.parent;
+  const owner = typescriptSyntax.isConstructorDeclaration(callable) ? callable.parent : callable;
+  return [owner, ...callable.parameters].some((node) => decoratorsOf(node).length > 0);
+}
+
+/**
+ * Reads the decorators a syntax node carries.
+ *
+ * @param node - any syntax node
+ * @returns its decorators, or an empty list for undecorated nodes and nodes that cannot take one
+ */
+function decoratorsOf(node: import("typescript").Node): readonly import("typescript").Decorator[] {
+  return typescriptSyntax.canHaveDecorators(node) ? typescriptSyntax.getDecorators(node) ?? [] : [];
+}
+
+/**
+ * Recognises a function passed straight to a decorator. Nest's `forwardRef(() => Users)` wraps its function in another call and does not match.
+ *
+ * @param node - syntax node to classify
+ * @returns True for `() => User` in `@ManyToOne(() => User)`.
+ */
+function isDecoratorCallback(node: import("typescript").Node): boolean {
+  return (typescriptSyntax.isArrowFunction(node) || typescriptSyntax.isFunctionExpression(node))
+    && typescriptSyntax.isCallExpression(node.parent) && typescriptSyntax.isDecorator(node.parent.parent);
+}
+
+/**
  * Metadata for one destructured parameter slot so `docs.stale-param-tag` can validate JSDoc object and dotted property tags.
  */
 export interface DestructuredParameterSlot {
@@ -787,6 +918,7 @@ export interface DestructuredParameterSlot {
  * Covers exported declarations plus constants, methods, and private callables when `everyCallable` is enabled:
  * - `docText` holds the JSDoc body or the original plain comment, including its delimiters.
  * - `parameterNames` lists identifier parameters while `destructuredParameters` tracks object/array binding patterns separately;
+ * - `overloadParameterNames` lists what the callable's other overloads declare, because one docblock often describes them all;
  * - `line` anchors findings on the comment's one-based start line for stable fingerprints.
  */
 export interface DocumentedExportFunction {
@@ -794,8 +926,45 @@ export interface DocumentedExportFunction {
   hasJsDoc: boolean;
   name: string;
   parameterNames: string[];
+  overloadParameterNames: string[];
   destructuredParameters: DestructuredParameterSlot[];
   line: number;
+}
+
+/**
+ * Lists the lines of `export` keywords whose class, type or enum has its own JSDoc.
+ * The parser attaches the block above a multi-line decorator or a `//` line, where climbing the lines above `export` stops early.
+ *
+ * @param parsed - shared syntax tree whose top-level and namespaced declarations are checked
+ * @returns One-based lines of documented exports, or empty when the file uses non-LF line breaks; file overviews and section dividers document no declaration.
+ */
+export function documentedExportLines(parsed: ParsedScript): Set<number> {
+  const { sourceFile } = parsed;
+  const lines = new Set<number>();
+  // The parser counts these characters as line breaks and findings do not, so a line could name the next declaration.
+  if (/\r(?!\n)|[\u2028\u2029]/.test(sourceFile.text)) {
+    return lines;
+  }
+  /**
+   * Records one statement's `export` line and continues into the statements of a namespace.
+   *
+   * @param node - statement or namespace body to check
+   * @returns Nothing. Adds to `lines` when the statement is a documented export.
+   */
+  const visit = (node: TsNode): void => {
+    if (typescriptSyntax.isModuleDeclaration(node) || typescriptSyntax.isModuleBlock(node)) {
+      node.forEachChild(visit);
+      return;
+    }
+    const exportKeyword = typescriptSyntax.canHaveModifiers(node)
+      ? typescriptSyntax.getModifiers(node)?.find((modifier) => modifier.kind === typescriptSyntax.SyntaxKind.ExportKeyword) : undefined;
+    const jsDoc = (node as { jsDoc?: readonly import("typescript").JSDoc[] }).jsDoc?.at(-1);
+    if (exportKeyword && jsDoc && !isOverviewOrDividerJsDoc(sourceFile, node, jsDoc)) {
+      lines.add(sourceFile.getLineAndCharacterOfPosition(exportKeyword.getStart(sourceFile)).line + 1);
+    }
+  };
+  sourceFile.statements.forEach(visit);
+  return lines;
 }
 
 /**
@@ -1153,14 +1322,47 @@ function buildDocumentedCallableRecord(
     docText,
     hasJsDoc,
     name,
-    parameterNames: callable.parameters
-      .map((parameter) => (typescriptSyntax.isIdentifier(parameter.name) ? parameter.name.text : undefined))
-      .filter((parameterName): parameterName is string => parameterName !== undefined),
+    parameterNames: identifierParameterNames(callable),
+    overloadParameterNames: hasJsDoc && docText.includes("@param") ? siblingOverloadParameterNames(callable) : [],
     destructuredParameters: callable.parameters
       .map((parameter) => destructuredParameterSlot(parameter.name))
       .filter((slot): slot is DestructuredParameterSlot => slot !== undefined),
     line: sourceFile.getLineAndCharacterOfPosition(commentStartPos).line + 1,
   };
+}
+
+/**
+ * Lists the parameters a signature names directly, leaving out destructured ones.
+ *
+ * @param callable - signature whose parameters are read
+ * @returns Parameter names in signature order, including TypeScript's `this` when it is declared.
+ */
+function identifierParameterNames(callable: import("typescript").SignatureDeclarationBase): string[] {
+  return callable.parameters.flatMap((parameter) => (typescriptSyntax.isIdentifier(parameter.name) ? [parameter.name.text] : []));
+}
+
+/**
+ * Lists the parameters named by the overloads written directly before and after a function or method.
+ *
+ * @param callable - documented signature whose neighbours are checked
+ * @returns Parameter names from adjacent declarations of the same kind and name, or an empty array when it has no overloads.
+ */
+function siblingOverloadParameterNames(callable: import("typescript").SignatureDeclarationBase): string[] {
+  const container = callable.parent;
+  const siblings: readonly TsNode[] = typescriptSyntax.isClassLike(container) ? container.members
+    : typescriptSyntax.isSourceFile(container) || typescriptSyntax.isBlock(container) || typescriptSyntax.isModuleBlock(container) ? container.statements : [];
+  const position = siblings.indexOf(callable);
+  const names: string[] = [];
+  for (const step of [-1, 1]) {
+    for (let index = position + step; ; index += step) {
+      const sibling = siblings[index] as import("typescript").SignatureDeclarationBase | undefined;
+      if (!sibling || sibling.kind !== callable.kind || sibling.name?.getText() !== callable.name?.getText()) {
+        break;
+      }
+      names.push(...identifierParameterNames(sibling));
+    }
+  }
+  return names;
 }
 
 /**

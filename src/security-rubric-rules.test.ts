@@ -1,5 +1,6 @@
 // Default-on behaviour of `security.path-traversal-candidate` and `security.unsafe-deserialization`, and positive and
-// quiet controls for the timing-safe comparison, JWT verify-bypass and plaintext-transport rules.
+// quiet controls for the timing-safe comparison, JWT verify-bypass and plaintext-transport rules, and for pinned actions,
+// `eval`, script URLs and HTML sanitizers.
 //
 // Each rule fixture ends every line that must report with `// fires`; every other line must stay quiet.
 import assert from "node:assert/strict";
@@ -699,4 +700,62 @@ test("the repaired security rules keep their findings whether the new rules are 
   ]);
   assert.deepEqual(scan(undefined), off);
   assert.deepEqual(scan(true), off);
+});
+
+// GitHub ignores letter case in owner names, and npm accepts every form of repository address below.
+test("unpinned-action skips the owner that package.json names and still reports other owners", () => {
+  const cases: Array<[unknown, string[]]> = [
+    ["https://github.com/acme/tool", ["acme-tools/setup"]],
+    [{ type: "git", url: "git+ssh://git@github.com/acme/tool.git" }, ["acme-tools/setup"]],
+    ["github:acme/tool", ["acme-tools/setup"]],
+    ["acme/tool", ["acme-tools/setup"]],
+    ["https://gitlab.com/acme/tool", ["Acme/shared", "acme-tools/setup"]],
+    ["gitlab:acme/tool", ["Acme/shared", "acme-tools/setup"]],
+    [undefined, ["Acme/shared", "acme-tools/setup"]],
+  ];
+  for (const [repository, thirdParty] of cases) {
+    const report = analyseProject({
+      "package.json": JSON.stringify({ name: "tool", repository }),
+      ".github/workflows/ci.yml": "on: push\njobs:\n  build:\n    steps:\n      - uses: Acme/shared@v1\n      - uses: acme-tools/setup@v1\n",
+    });
+    const reported = report.findings.filter((finding) => finding.ruleId === "security.github-actions-unpinned-action");
+    assert.deepEqual(reported.map((finding) => finding.metadata.action), thirdParty, JSON.stringify(repository));
+  }
+});
+
+// Another window's `eval` runs code as well. Only the receiver's name tells it from a method such as `redis.eval(script)`.
+test("eval-call reports eval on a window but not on other objects", () => {
+  const source = `chrome.devtools.inspectedWindow.eval(script); // fires
+frame.contentWindow?.eval(script); // fires
+document.defaultView!.eval(script); // fires
+win.eval(script); // fires
+run(...eval(script)); // fires
+redis.eval(script);
+this.eval(script);
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), "security.eval-call"), firingLines(source));
+});
+
+// The scheme alone is a check. Text behind it is a script, also when it starts with another quote or is joined by `concat`.
+test("javascript-url reports a script behind the scheme however it is written", () => {
+  const source = `link.href = 'javascript:"use strict";run()'; // fires
+link.href = "javascript:".concat(input); // fires
+link.href = "javascript:" + input; // fires
+const isBlocked = ['javascript:', "data:"].includes(link.protocol);
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), "security.javascript-url"), firingLines(source));
+});
+
+// A sanitizer that lets scripts through cleans nothing. Options that only remove more keep the call safe.
+test("inner-html reports a sanitizer whose options let scripts through", () => {
+  const source = `import DOMPurify from "dompurify"; import sanitizeHtml from "sanitize-html";
+export function show(target: HTMLElement, html: string): void {
+  target.innerHTML = sanitizeHtml(html, { allowedTags: false }); // fires
+  target.innerHTML = sanitizeHtml(html, { allowedAttributes: { a: ["href", "onclick"] } }); // fires
+  target.innerHTML = DOMPurify.sanitize(html, { ADD_TAGS: ["script"] }); // fires
+  target.innerHTML = DOMPurify.sanitize(html, { ADD_TAGS: ["iframe"], FORBID_TAGS: ["script"] });
+  target.innerHTML = sanitizeHtml(html, { allowedTags: ["b"], nonTextTags: ["style", "script"] });
+}
+`;
+  assert.deepEqual(ruleLines(analyseFixture(source), "security.inner-html"), firingLines(source));
 });

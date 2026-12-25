@@ -547,6 +547,8 @@ interface BlockMatchPoint {
   lineIndex: number;
   // AST-known first line of the declaration; regex points leave it absent and keep the name line.
   declarationLineIndex?: number;
+  // AST-known first line that can hold the declaration's docs; regex points leave it absent and search to the top of the file.
+  leadingLineIndex?: number;
   // AST-known end line; regex points keep the legacy brace walk instead.
   endLineIndex?: number;
   name: string;
@@ -597,6 +599,7 @@ function blockMatchPoint(point: CallableMatchPoint): BlockMatchPoint {
   return {
     lineIndex: point.lineIndex,
     declarationLineIndex: point.declarationLineIndex,
+    leadingLineIndex: point.leadingLineIndex,
     endLineIndex: point.endLineIndex,
     name: point.name,
     params: point.params,
@@ -709,7 +712,7 @@ function functionBlockFromPoint(scan: FunctionBlockScan, point: BlockMatchPoint,
   const index = point.lineIndex;
   // Keep `startLine` anchored at the name line (plus attached JSDoc/decorators) for fingerprint stability,
   // while counting split modifier lines (`export\nasync function`) in `codeLineCount`.
-  const start = functionStartIndex(scan.lines, index);
+  const start = functionStartIndex(scan.lines, index, point.leadingLineIndex);
   const codeStart = Math.min(start, point.declarationLineIndex ?? start);
   const end = point.endLineIndex ?? functionEndIndex(scan, index);
   const body = scan.lines.slice(start, end + 1).join("\n");
@@ -873,11 +876,12 @@ function isControlBlockName(name: string): boolean {
  *
  * @param lines - Raw source lines of the file.
  * @param index - Zero-based line index of the callable declaration header.
+ * @param firstLeadingIndex - First line after the previous code. A decorated field directly above, such as `@Input() data = [];`, looks like a prefix line.
  * @returns Zero-based index of the first attached prefix line, or index when no docblock or decorator precedes it.
  */
-export function functionStartIndex(lines: string[], index: number): number {
+export function functionStartIndex(lines: string[], index: number, firstLeadingIndex = 0): number {
   let start = index;
-  while (start > 0) {
+  while (start > firstLeadingIndex) {
     const previous = lines[start - 1]?.trim() ?? "";
     if (isFunctionPrefixLine(previous)) {
       start -= 1;

@@ -13,19 +13,15 @@ const typescriptSyntax = createRequire(import.meta.url)("typescript") as typeof 
 const DOUBLE_CAST = /\bas\s+(unknown|any)\s+as\s+([^;,\n]+)/g;
 
 /**
- * Check a TypeScript line for directive rationale, non-null assertions, and exported any in that stable order.
+ * Check a TypeScript line for non-null assertions and exported any in that stable order.
  *
  * @param file - Source file supplying the location path for emitted findings.
- * @param line - Raw source line inspected for directive rationale comments.
  * @param codeLine - Stripped code text checked for non-null assertions and exported any.
- * @param lineNumber - One-based line number used for finding locations and preceding comment lookup.
+ * @param lineNumber - One-based line number used for finding locations.
  * @param findings - Caller-owned array that receives appended findings.
- * @param sourceLines - Raw file lines used to inspect preceding comments when supplied.
- * @param trackingTokens - Extra patterns that add accepted rationale tokens.
  * @returns Nothing. Appends matching findings to the supplied findings array.
  */
-export function analyseTypeSafetyLine(file: SourceFile, line: string, codeLine: string, lineNumber: number, findings: Finding[], sourceLines: readonly string[] = [], trackingTokens: readonly RegExp[] = []): void {
-  pushTsDirectiveFinding(file, line, lineNumber, findings, sourceLines, trackingTokens);
+export function analyseTypeSafetyLine(file: SourceFile, codeLine: string, lineNumber: number, findings: Finding[]): void {
   pushNonNullAssertionFindings(file, codeLine, lineNumber, findings);
   pushExportedAnyFinding(file, codeLine, lineNumber, findings);
 }
@@ -137,28 +133,55 @@ function hasIntentionalCatchRationale(body: string, trackingTokens: readonly Reg
   return hasSuppressionRationale(commentText, trackingTokens) || words.length >= 2 || /\b(?:ignored?|no-?op|cleanup|teardown|best[- ]effort|non[- ]fatal|optional)\b/i.test(commentText);
 }
 
+/** Comments and text of one file, for checks that read directives where TypeScript reads them. */
+type DirectiveSource = {
+  file: SourceFile;
+  source: string;
+  sourceLines: readonly string[];
+  comments: readonly CommentRecord[];
+};
+
 /**
- * Flag @ts-ignore and @ts-expect-error without a recognised reason on the line or in the line comments directly above it.
+ * Flag @ts-ignore and @ts-expect-error without a recognised reason after them or in the line comments directly above.
+ * Reads comments only, because the same text inside a string or template, such as generated code in a test, suppresses nothing.
  *
- * @param file - Source file supplying the display path for the finding.
- * @param line - Raw source line to check for a directive and its suffix rationale.
- * @param lineNumber - Source line used to locate the directive and look up preceding comments.
+ * @param input - File, text and comment records to check.
  * @param findings - Caller-owned array that receives the stable modernisation.ts-comment-without-rationale finding.
- * @param sourceLines - Raw file lines used to check comments immediately above the directive.
  * @param trackingTokens - Additional patterns accepted as tracking references in the rationale.
- * @returns Nothing. Appends a finding only when a directive lacks a recognised rationale.
+ * @returns Nothing. Appends one finding for each directive that lacks a recognised rationale.
  */
-function pushTsDirectiveFinding(file: SourceFile, line: string, lineNumber: number, findings: Finding[], sourceLines: readonly string[], trackingTokens: readonly RegExp[]): void {
+export function analyseTsDirectives(input: DirectiveSource, findings: Finding[], trackingTokens: readonly RegExp[]): void {
+  for (const comment of input.comments) {
+    if (!comment.text.includes("@ts-")) {
+      continue;
+    }
+    // TypeScript reads a directive only on the last line of a comment, so one above it suppresses nothing.
+    const commentLines = input.source.slice(comment.startIndex, comment.endIndex + 1).trimEnd().split(/\r?\n/);
+    pushTsDirectiveFinding(input, commentLines.at(-1) ?? "", comment.line + commentLines.length - 1, findings, trackingTokens);
+  }
+}
+
+/**
+ * Report one comment line that opens with a TypeScript suppression and gives no reason for it.
+ *
+ * @param input - File identity and raw lines, used to check the comments immediately above the directive.
+ * @param line - One line of a comment, with its delimiters.
+ * @param lineNumber - One-based source line that anchors the finding.
+ * @param findings - Caller-owned array that receives the finding.
+ * @param trackingTokens - Additional patterns accepted as tracking references in the rationale.
+ * @returns Nothing. Appends at most one stable modernisation.ts-comment-without-rationale finding.
+ */
+function pushTsDirectiveFinding(input: DirectiveSource, line: string, lineNumber: number, findings: Finding[], trackingTokens: readonly RegExp[]): void {
   const directive = tsDirectiveWithoutRationale(line, trackingTokens);
   // A recognised rationale in the contiguous line comments above the directive suppresses this finding.
-  if (!directive || hasDirectiveRationale(lineCommentsAbove(sourceLines, lineNumber - 1), trackingTokens)) {
+  if (!directive || hasDirectiveRationale(lineCommentsAbove(input.sourceLines, lineNumber - 1), trackingTokens)) {
     return;
   }
   findings.push(
     makeFinding({
       ruleId: "modernisation.ts-comment-without-rationale",
       message: `${directive.directive} suppresses TypeScript without a nearby rationale.`,
-      filePath: file.displayPath,
+      filePath: input.file.displayPath,
       line: lineNumber,
       severity: "warning",
       pillar: "modernisation",
@@ -419,19 +442,22 @@ function pushNonErrorThrowFinding(file: SourceFile, codeLine: string, lineNumber
 }
 
 /**
- * Detect @ts-ignore or @ts-expect-error in line without an accepted suffix rationale.
+ * Detect @ts-ignore or @ts-expect-error at the start of a comment line without an accepted suffix rationale.
+ * Any description after the directive counts, as it does for typescript-eslint's `ban-ts-comment`.
  *
- * @param line - Raw source line checked for a TypeScript suppression directive and trailing rationale.
+ * @param line - Comment line checked for a TypeScript suppression directive and trailing rationale.
  * @param trackingTokens - Extra accepted rationale patterns; testing a stateful pattern may change its lastIndex.
  * @returns Directive-name object when a directive lacks an accepted suffix rationale, or undefined otherwise.
  */
 function tsDirectiveWithoutRationale(line: string, trackingTokens: readonly RegExp[]): { directive: string } | undefined {
-  const match = line.match(/@ts-(ignore|expect-error)\b(.*)$/);
+  const match = line.match(/^[\s/*]*@ts-(ignore|expect-error|nocheck)\b(.*)$/);
   if (!match?.[1]) {
     return undefined;
   }
   const rationale = match[2] ?? "";
-  if (hasDirectiveRationale(rationale, trackingTokens)) {
+  // An error code such as TS2345 has no word in it, and a bare task marker says only that the work is unfinished.
+  const hasDescription = /\p{L}{3}/u.test(rationale) && !/^[-:\s]*(?:TODO|FIXME|HACK|XXX)\b/i.test(rationale);
+  if (hasDescription || hasDirectiveRationale(rationale, trackingTokens)) {
     return undefined;
   }
   return { directive: `@ts-${match[1]}` };
@@ -479,14 +505,14 @@ function lineCommentsAbove(lines: readonly string[], index: number): string {
  * Extract an export declaration's name from codeLine only when it also contains any; does not establish whether any is in the public type.
  *
  * @param codeLine - Stripped code line checked for both an export declaration and an any token.
- * @returns Exported symbol name when both match, or undefined when no such match exists.
+ * @returns Exported symbol name when both match, or undefined when no such match exists or `any` is only the declared name.
  */
 function exportedAnySymbol(codeLine: string): string | undefined {
   if (!/\bexport\b/.test(codeLine) || !/\bany\b/.test(codeLine)) {
     return undefined;
   }
   const match = codeLine.match(/\bexport\s+(?:async\s+)?(?:function|const|let|var|class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)/);
-  return match?.[1];
+  return match && /\bany\b/.test(codeLine.replace(match[0], "")) ? match[1] : undefined;
 }
 
 /**

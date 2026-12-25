@@ -718,6 +718,21 @@ test("a malformed gitignore rule that no path reaches does not stop the scan", (
   assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.filePath), ["run.ts"]);
 });
 
+// Git reads the reversed range [z-a] as its first character, where JavaScript refuses to compile it and once ended the scan.
+test("a reversed gitignore range matches its first character", () => {
+  const source = "export function run(input: string): unknown {\n  return eval(input);\n}\n";
+  const report = analyseProject({ ".gitignore": "[z-a]w.ts\n[!z-a]x.ts\n[c-a-z]y.ts\n", "zw.ts": source, "aw.ts": source, "zx.ts": source, "ax.ts": source, "cy.ts": source, "dy.ts": source });
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.eval-call").map((finding) => finding.filePath), ["aw.ts", "dy.ts", "zx.ts"]);
+});
+
+// Git reads `\-` as a plain dash and never matches a slash with a class. The kept files are the ones `git check-ignore` keeps.
+test("a gitignore class reads a dash and a slash as Git does", () => {
+  const source = "export function run(input: string): unknown {\n  return eval(input);\n}\n";
+  const names = ["av.ts", "-v.ts", "aw.ts", "-w.ts", "0w.ts", "bw.ts", "ax.ts", "-x.ts", "bx.ts", "n/y.ts", "n+y.ts"];
+  const report = analyseProject({ ".gitignore": "[!-.]v.ts\n[a\\-0]w.ts\n[a\\-c]x.ts\n/n[+-9]y.ts\n", ...Object.fromEntries(names.map((name) => [name, source])) });
+  assert.deepEqual([...evalFindingFiles(report)].sort(), ["-v.ts", "bw.ts", "bx.ts", "n/y.ts"]);
+});
+
 // Fixture purpose: gitignore parser edge cases where git treats escaped `!`, escaped spaces,
 // character classes, and non-special `**` differently from a plain glob parser.
 const GITIGNORE_EDGE_CASE_FIXTURE = {

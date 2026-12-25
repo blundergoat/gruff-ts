@@ -269,7 +269,7 @@ export function analyseTestBlock(file: SourceFile, block: FunctionBlock, finding
   const sourceContext = staticContext ?? { source: block.body, codeSource: block.codeBody, startLine: block.startLine };
   analyseAssertionQuality(file, block, body, sourceContext, findings, assertions?.selfComparison);
   analyseMockQuality(file, block, body, findings);
-  analyseGlobalStateMutation(file, block, body, findings);
+  analyseGlobalStateMutation(file, block, sourceContext.codeSource, findings);
   analyseTestStructureChecks(file, block, assertions?.structureBody ?? body, findings);
 }
 
@@ -339,13 +339,13 @@ function analyseMockQuality(file: SourceFile, block: FunctionBlock, body: string
  * Checks the test body for changes to process or runtime state that other tests may share.
  *
  * @param file - source file used to locate the warning
- * @param block - test block used to anchor and name the warning
- * @param body - masked test body checked for shared-state assignments
+ * @param block - test block used to anchor and name the warning, and whose masked body is checked for assignments
+ * @param fileCode - masked source of the whole file, whose after-hooks may restore the state
  * @param findings - caller's list that receives the warning when a mutation matches
  * @returns Nothing. On a match, appends a stable test-quality.global-state-mutation warning for the supplied file and block to findings.
  */
-function analyseGlobalStateMutation(file: SourceFile, block: FunctionBlock, body: string, findings: Finding[]): void {
-  if (hasGlobalStateMutation(body)) {
+function analyseGlobalStateMutation(file: SourceFile, block: FunctionBlock, fileCode: string, findings: Finding[]): void {
+  if (hasGlobalStateMutation(block.codeBody, fileCode)) {
     findings.push(blockFinding({ ruleId: "test-quality.global-state-mutation", message: `Test \`${block.name}\` mutates global process or runtime state.`, file, block, severity: "warning", pillar: "test-quality" }));
   }
 }
@@ -577,7 +577,7 @@ function hasLoopCaseLabel(statement: string, boundNames: string[]): boolean {
   const message = argumentsList[isBinaryAssert ? 2 : 1] ?? "";
   const matcher = isExpect ? statement.slice((matchingCloseParen(statement, statement.indexOf("(")) ?? statement.length) + 1) : "";
   const expected = isBinaryAssert ? argumentsList[1] ?? "" : isExpect ? assertionArguments(matcher)[0] ?? "" : "";
-  return boundNames.some((name) => new RegExp(`\\b${escapeRegex(name)}\\b`).test(message) || expected.trim() === name);
+  return boundNames.some((name) => new RegExp(`(?<![\\w$])${escapeRegex(name)}(?![\\w$])`).test(message) || expected.trim() === name);
 }
 
 /**
@@ -920,7 +920,7 @@ function unusedMockVariables(source: string): string[] {
     const name = match[1] ?? "";
     if (name) {
       const escaped = escapeRegex(name);
-      if (countMatches(source, new RegExp(`\\b${escaped}\\b`, "g")) <= 1) {
+      if (countMatches(source, new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`, "g")) <= 1) {
         names.push(name);
       }
     }
@@ -928,13 +928,39 @@ function unusedMockVariables(source: string): string[] {
   return names;
 }
 
+// Shared state a test can replace, written as a name so a write and its restore can be compared.
+const GLOBAL_STATE_NAME = /\b(?:process\.env\.\w+|globalThis\.[\w$]+|Date\.now|Math\.random)(?![\w$])/g;
+
 /**
- * Check whether source matches the supported process.env, globalThis, Date.now or Math.random assignment patterns.
- * This textual check does not establish whether state is restored.
+ * Checks whether a test assigns to process.env, globalThis, Date.now or Math.random without putting the value back.
+ * A restore counts in a `finally` block of the test or an after-hook of its file, because both run when an assertion fails. A plain last statement does not.
  *
- * @param source - masked test body scanned for shared-state assignments
- * @returns True when a supported shared-state assignment pattern matches, used to report possible mutation; false otherwise.
+ * @param body - masked test body scanned for shared-state assignments
+ * @param fileCode - masked source of the whole file, read for after-hooks
+ * @returns True when no cleanup names one of the assigned targets, or the whole environment for a `process.env` target.
  */
-function hasGlobalStateMutation(source: string): boolean {
-  return /\bprocess\.env\.[A-Za-z0-9_]+\s*=/.test(source) || /\bglobalThis\.[A-Za-z0-9_$]+\s*=/.test(source) || /\b(?:Date\.now|Math\.random)\s*=/.test(source);
+function hasGlobalStateMutation(body: string, fileCode: string): boolean {
+  const assigned = [...body.matchAll(GLOBAL_STATE_NAME)].filter((match) => /^\s*=(?!=)/.test(body.slice(match.index + match[0].length))).map((match) => match[0]);
+  if (assigned.length === 0) {
+    return false;
+  }
+  const cleanup = cleanupCode(body, /\bfinally\s*\{/g, matchingCloseBrace) + cleanupCode(fileCode, /\bafter(?:Each|All)?\s*\(/g, matchingCloseParen);
+  const restored = new Set<string>(cleanup.match(GLOBAL_STATE_NAME));
+  const restoresEnvironment = /\bprocess\.env(?![\w$]|\s*\.)/.test(cleanup);
+  return assigned.some((name) => !restored.has(name) && !(restoresEnvironment && name.startsWith("process.env.")));
+}
+
+/**
+ * Joins the text inside every bracket a pattern opens, such as the block of a `finally` or the arguments of an `afterEach`.
+ *
+ * @param source - masked source to search
+ * @param opener - global pattern that ends on the opening bracket
+ * @param closingIndex - finds the bracket that closes the one at an index
+ * @returns Text of those parts, without any whose bracket never closes.
+ */
+function cleanupCode(source: string, opener: RegExp, closingIndex: (source: string, open: number) => number | undefined): string {
+  return [...source.matchAll(opener)].map((match) => {
+    const open = match.index + match[0].length - 1;
+    return source.slice(open, closingIndex(source, open) ?? open);
+  }).join("\n");
 }

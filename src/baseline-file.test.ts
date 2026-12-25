@@ -5,14 +5,15 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { applyBaseline, migrateBaseline, requireOverwritableDefaultPath, writeBaseline } from "./baseline-file.ts";
 import { baselineSubject, computeIdentityFor, declarationPositionFromSpans, findingIdentities, normaliseMeasuredValues } from "./baseline-identity.ts";
+import { applyBaselineOptions } from "./baseline-options.ts";
 import { analyseProject } from "./test-fixtures.ts";
-import type { Finding } from "./types.ts";
+import type { AnalysisOptions, Finding } from "./types.ts";
 
 // The digests the family case file pins for other ports; reproducing them is the only proof the rule is one rule.
 const ORACLE_PINS = [
@@ -211,6 +212,18 @@ test("an unreadable default baseline is refused without force", () => {
     assert.throws(() => requireOverwritableDefaultPath(path, false), /destroy the retreat path/u);
     assert.equal(readFileSync(path, "utf8"), original);
     assert.doesNotThrow(() => requireOverwritableDefaultPath(path, true));
+  });
+});
+
+// Git can store a link to a device under this name, and reading one may never end. The null device stands in for an endless one.
+test("a default baseline that links to a device counts as missing", { skip: process.platform === "win32" }, () => {
+  withProject((dir) => {
+    symlinkSync("/dev/null", join(dir, "gruff-baseline.json"));
+    const findings = [finding()];
+    const options: AnalysisOptions = {
+      paths: ["."], shouldSkipConfig: true, format: "json", failOn: "none", shouldIncludeIgnored: false, changedScope: "symbol", shouldSkipBaseline: false,
+    };
+    assert.deepEqual(applyBaselineOptions(dir, options, findings), { findings, diagnostics: [] });
   });
 });
 

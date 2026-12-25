@@ -61,10 +61,10 @@ export function analyseCommentQualityRules(input: CommentQualityRuleInput): void
  */
 function analyseStandaloneCommentQuality(file: SourceFile, source: string, comments: CommentRecord[], findings: Finding[], trackingTokens: readonly RegExp[]): void {
   const attachedRationale = directivesWithAttachedRationale(source, comments, trackingTokens);
-  for (const comment of comments) {
-    pushTodoWithoutTrackingFinding(file, source, comment, findings, trackingTokens);
+  comments.forEach((comment, index) => {
+    pushTodoWithoutTrackingFinding(file, { source, comments, index }, findings, trackingTokens);
     pushSuppressionWithoutRationaleFinding(file, comment, attachedRationale.has(comment), findings, trackingTokens);
-  }
+  });
 }
 
 /**
@@ -124,34 +124,77 @@ function commentedDeclarations(blocks: FunctionBlock[], interfaces: ExportedDecl
   ];
 }
 
+/** One comment among the file's others, so a check can read the lines written around it. */
+type CommentPosition = {
+  source: string;
+  comments: readonly CommentRecord[];
+  index: number;
+};
+
+/** A task marker and whether its own parentheses name an owner or task, as in `TODO(alex)`. */
+type TodoMarker = {
+  name: string;
+  hasLabel: boolean;
+};
+
 /**
  * Flags task comments without tracking and keeps the marker keyword in stable metadata so consumers can group by marker kind.
  *
  * @param file - source file whose display path anchors the finding
- * @param source - original source used to identify the task marker
- * @param comment - candidate comment whose text is checked for tracking and whose line anchors the finding
+ * @param position - candidate comment and its neighbours; its line anchors the finding
  * @param findings - collector for docs.todo-without-tracking findings
  * @param trackingTokens - project patterns used alongside built-in forms. Testing a global or sticky pattern can change its lastIndex.
  * @returns Nothing. It appends one finding for a comment with a recognized marker and no accepted tracking.
  */
-function pushTodoWithoutTrackingFinding(file: SourceFile, source: string, comment: CommentRecord, findings: Finding[], trackingTokens: readonly RegExp[]): void {
-  const marker = todoMarker(source, comment);
-  if (!marker || hasTodoTracking(comment.text, trackingTokens)) {
+function pushTodoWithoutTrackingFinding(file: SourceFile, position: CommentPosition, findings: Finding[], trackingTokens: readonly RegExp[]): void {
+  const comment = position.comments[position.index];
+  const marker = comment && todoMarker(position.source, comment);
+  if (!marker || marker.hasLabel || hasTodoTracking(taskCommentText(position), trackingTokens)) {
     return;
   }
   findings.push(
     makeFinding({
       ruleId: "docs.todo-without-tracking",
-      message: `${marker} comment is missing an issue, owner, date, ADR, or task reference.`,
+      message: `${marker.name} comment is missing an issue, owner, date, ADR, or task reference.`,
       filePath: file.displayPath,
       line: comment.line,
       severity: "advisory",
       pillar: "documentation",
       confidence: "high",
       remediation: "Attach a tracking URL, issue id, owner, date, ADR, or .goat-flow task reference.",
-      metadata: { marker },
+      metadata: { marker: marker.name },
     }),
   );
+}
+
+/**
+ * Joins a task marker's `//` line with the lines written around it, because the link often sits on another line of the comment.
+ * A block comment is already one record.
+ *
+ * @param position - The marker's comment and its neighbours in source order.
+ * @returns Text of the whole comment, or the marker's own text when no neighbour continues it.
+ */
+function taskCommentText({ source, comments, index }: CommentPosition): string {
+  let first = index;
+  let last = index;
+  while (continuesTaskComment(source, comments[first], comments[first - 1])) first -= 1;
+  while (continuesTaskComment(source, comments[last], comments[last + 1])) last += 1;
+  return comments.slice(first, last + 1).map((comment) => comment.text).join("\n");
+}
+
+/**
+ * Checks whether two `//` lines belong to one comment about one task.
+ * A blank comment line, a second task marker, code or a gap separates them.
+ *
+ * @param source - Full file text used to confirm that both comments stand on their own lines.
+ * @param current - Comment already known to belong to the task.
+ * @param neighbour - Comment before or after it, or `undefined` at either end of the file.
+ * @returns True when the neighbour is an adjacent line of the same comment.
+ */
+function continuesTaskComment(source: string, current: CommentRecord | undefined, neighbour: CommentRecord | undefined): boolean {
+  return current?.kind === "line" && neighbour?.kind === "line" && Math.abs(neighbour.line - current.line) === 1
+    && startsItsLine(source, current.startIndex) && startsItsLine(source, neighbour.startIndex)
+    && neighbour.text !== "" && leadingTodoMarker(neighbour.text) === undefined;
 }
 
 /**
@@ -160,9 +203,9 @@ function pushTodoWithoutTrackingFinding(file: SourceFile, source: string, commen
  *
  * @param source - Full file text used to slice block comment contents.
  * @param comment - Comment record whose body lines are inspected for a leading marker.
- * @returns Uppercase marker spelling for a consistent finding message, or `undefined` when no body line introduces a task.
+ * @returns The marker in uppercase for a consistent finding message, or `undefined` when no body line introduces a task.
  */
-function todoMarker(source: string, comment: CommentRecord): string | undefined {
+function todoMarker(source: string, comment: CommentRecord): TodoMarker | undefined {
   for (const line of commentBodyLines(source, comment)) {
     const marker = leadingTodoMarker(line);
     if (marker) {
@@ -205,21 +248,22 @@ function commentBodyLines(source: string, comment: CommentRecord): string[] {
  * The marker must end the line or be followed by a colon, opening parenthesis, hyphen, or whitespace.
  *
  * @param line - Single stripped comment body line to inspect.
- * @returns Uppercase marker name when present with an allowed separator, or `undefined` otherwise.
+ * @returns Uppercase marker and whether one owner or task is named in its parentheses, or `undefined` without an allowed separator.
  */
-function leadingTodoMarker(line: string): string | undefined {
+function leadingTodoMarker(line: string): TodoMarker | undefined {
   const match = line.match(/^(?:(?:[-*>]|\d+[.)])\s+)?(TODO|FIXME|HACK|XXX)\b(.*)$/i);
   const marker = match?.[1];
   if (!marker) {
     return undefined;
   }
   const rest = match?.[2] ?? "";
-  return rest === "" || /^[\s:(-]/.test(rest) ? marker.toUpperCase() : undefined;
+  // One word in the marker's parentheses names who or what tracks the task. Several words are part of the sentence.
+  return rest === "" || /^[\s:(-]/.test(rest) ? { name: marker.toUpperCase(), hasLabel: /^\s*\([@#]?\w[^\s()]*\)/.test(rest) } : undefined;
 }
 
 const TODO_TRACKING_PATTERNS = [
   /https?:\/\//i,
-  /(?:^|\s)#\d+\b/,
+  /(?:^|[\s(:,#])#\d+\b/,
   /\bGH-\d+\b/i,
   /\b\d{4}-\d{2}-\d{2}\b/,
   /\bowner\s*:/i,
@@ -268,20 +312,47 @@ function pushSuppressionWithoutRationaleFinding(file: SourceFile, comment: Comme
 }
 
 /**
- * Checks whether a suppression directive carries its own rationale in a description after a standalone `--` separator.
+ * Checks whether a suppression directive carries its own rationale after the separator its tool reads: `--` for ESLint, a colon for Biome and Istanbul.
  * Three or more words there count as a maintainer rationale, so the directive gets no docs.suppression-without-rationale finding.
  *
  * @param text - Recognized suppression directive and any trailing description.
  * @returns True when the description contains at least three words.
  */
 function hasProseAfterSuppressionSeparator(text: string): boolean {
-  const description = text.match(/\s--\s+([\s\S]*)/)?.[1];
-  return description !== undefined && (description.match(/\p{L}+(?:[-'’]\p{L}+)*/gu)?.length ?? 0) >= 3;
+  const description = text.match(/(?:\s--|:)\s+([\s\S]*)/)?.[1];
+  return description !== undefined && hasThreeWords(description);
 }
 
 /**
- * Collects standalone non-TypeScript suppressions explained by adjacent preceding line comments.
- * Blank lines, code, block or trailing comments, and recognized suppressions break the run so rationale stays local.
+ * Applies the family's bar for a written reason. A shorter text, such as Biome's `<explanation>` placeholder, explains nothing.
+ *
+ * @param text - Prose to measure; a hyphenated or apostrophised word counts once.
+ * @returns True when the text contains at least three words.
+ */
+function hasThreeWords(text: string): boolean {
+  return (text.match(/\p{L}+(?:[-'’]\p{L}+)*/gu)?.length ?? 0) >= 3;
+}
+
+/** Matches a comment about the tool or its rule, such as "Prettier would drop these parentheses". */
+const SUPPRESSION_SUBJECT = /\b(?:eslint|oxlint|biome|prettier|lint(?:er|ing)?)\b|\b(?:disabl|ignor|suppress)\w* (?:this|the) rule\b/i;
+
+/**
+ * Decides whether a comment above a suppression explains the suppression rather than the code below it.
+ * A block comment usually documents the declaration, so its general rationale words are not enough on their own.
+ *
+ * @param comment - Standalone comment that is not itself a recognized suppression.
+ * @param trackingTokens - Extra rationale patterns; testing global or sticky regexes can change their `lastIndex`.
+ * @returns True when a line comment holds a rationale cue, or any comment discusses the tool or rule in at least three words.
+ */
+function explainsSuppression(comment: CommentRecord, trackingTokens: readonly RegExp[]): boolean {
+  // Another ESLint setting, such as `eslint-enable no-console`, names the tool and explains nothing.
+  return (SUPPRESSION_SUBJECT.test(comment.text) && !/^eslint-/i.test(comment.text) && hasThreeWords(comment.text))
+    || (comment.kind === "line" && hasSuppressionRationale(comment.text, trackingTokens));
+}
+
+/**
+ * Collects standalone non-TypeScript suppressions explained by the comments directly above them.
+ * Blank lines, code, trailing comments, and recognized suppressions break the run so rationale stays local.
  *
  * @param source - Full file text used to verify whether each comment starts on its own line.
  * @param comments - Parsed comments in source order.
@@ -293,15 +364,15 @@ function directivesWithAttachedRationale(source: string, comments: readonly Comm
   let blockEndLine = -1;
   let hasBlockRationale = false;
   for (const comment of comments) {
-    const isStandalone = comment.kind === "line" && startsItsLine(source, comment.startIndex);
+    const isStandalone = startsItsLine(source, comment.startIndex);
     const isDirective = suppressionDirective(comment.text) !== undefined;
     const continuesBlock = isStandalone && comment.line === blockEndLine + 1;
     if (isDirective && continuesBlock && hasBlockRationale) {
       attached.add(comment);
     }
     if (isStandalone && !isDirective) {
-      hasBlockRationale = (continuesBlock && hasBlockRationale) || hasSuppressionRationale(comment.text, trackingTokens);
-      blockEndLine = comment.line;
+      hasBlockRationale = (continuesBlock && hasBlockRationale) || explainsSuppression(comment, trackingTokens);
+      blockEndLine = comment.endLine;
     } else {
       blockEndLine = -1;
       hasBlockRationale = false;
@@ -324,17 +395,17 @@ function startsItsLine(source: string, commentStart: number): boolean {
 }
 
 /**
- * Identifies a supported linter or coverage suppression keyword in comment text, excluding TypeScript directives.
- * TypeScript ignore, expect-error, nocheck, and check directives yield `undefined` so the TypeScript-specific check handles them.
+ * Identifies a supported linter or coverage suppression keyword at the start of comment text, excluding TypeScript directives.
+ * The tools read a directive only there, so prose that mentions one and a directive inside commented-out code suppress nothing.
  *
- * @param text - Comment text to scan for a supported suppression directive.
+ * @param text - Comment text to check for a supported suppression directive.
  * @returns Matched suppression keyword, or `undefined` when absent or handled as a TypeScript directive.
  */
 function suppressionDirective(text: string): string | undefined {
   if (/@ts-(?:ignore|expect-error|nocheck|check)\b/.test(text)) {
     return undefined;
   }
-  const match = text.match(/\b(eslint-disable(?:-next-line|-line)?|biome-ignore|oxlint-disable|istanbul ignore|c8 ignore|v8 ignore|prettier-ignore)\b/i);
+  const match = text.match(/^(eslint-disable(?:-next-line|-line)?|biome-ignore|oxlint-disable|istanbul ignore|c8 ignore|v8 ignore|prettier-ignore)\b/i);
   return match?.[1];
 }
 
