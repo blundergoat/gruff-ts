@@ -14,6 +14,7 @@
 - **BREAKING** Changed-line runs can no longer save a baseline, even with `--force`. Run `--generate-baseline` separately without a diff or line filter.
 - `sensitive-data.private-key` also reports private keys with a password and OpenPGP private keys.
 - `init` suggests `analyse . --generate-baseline` and then a plain `analyse .`, because `analyse` finds `gruff-baseline.json` on its own.
+- `hook --diff -` now reports whole-file findings, such as `size.file-length`, for files that the patch adds, renames or copies, so `--fail-on` can stop on them. For files that the patch only edits, they stay hidden.
 
 ### Fixed
 
@@ -50,6 +51,8 @@
 - If you use a baseline, two kinds of reviewed findings can come back once: `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Generate the baseline again to accept them.
 - A config file, `tsconfig.json` or default baseline that is a pipe or a link to a device no longer makes gruff-ts hang or run out of memory. Scans treat such a file as missing, and `init --force` does not overwrite it.
 - gruff-ts no longer loads its own code with the settings of the scanned project's `tsconfig.json`. When you ran it from a checkout of its repository, a `paths` entry there could make it run a file of that project. The installed package was not affected.
+- `analyse` and `hook` no longer skip a file with merge conflicts or stop with an unrelated error. `--diff unstaged` checks the whole file, and `--diff staged` exits `2` and names the file.
+- `hook --report-size-crossings` now compares functions that share a name in the order they appear, and only if both versions have the same number of them.
 
 ## v0.8.0 - 2026-12-24
 

@@ -546,3 +546,91 @@ test("every diff mode reports staged and unstaged edits at working-tree line num
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Builds a class with the given name and a run method of the requested length, so two of them share a function name.
+function classWithRun(name: string, lines: number): string {
+  return `class ${name} {\n  run() {\n${"    work();\n".repeat(lines - 2)}  }\n}\n`;
+}
+
+// Runs one command in repoDir without project settings and returns its exit status and parsed JSON report.
+// Spawns the CLI with stdin set to input, or empty when it is omitted.
+function runInRepo(repoDir: string, args: string[], input = ""): { status: number | null; findings: MachineFinding[]; diagnostics: Array<{ message: string }> } {
+  const result = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), ...args, "--no-config", "--format", "json"], { cwd: repoDir, input, encoding: "utf8" });
+  return { ...JSON.parse(result.stdout) as { findings: MachineFinding[]; diagnostics: Array<{ message: string }> }, status: result.status };
+}
+
+// Short namesakes have no finding of their own, so this also proves that the comparison counts them.
+// Writes a temporary Git repository and removes it.
+test("a same-named function crossing its limit is reported only when both versions hold as many of them", { skip: !gitAvailable() }, () => {
+  const repoDir = mkdtempSync(join(tmpdir(), "gruff-ts-namesakes-"));
+  try {
+    initParityRepo(repoDir, { "tasks.ts": classWithRun("First", 5) + classWithRun("Second", 240) }, {});
+    const grown = classWithRun("Second", 350);
+    const versions: Array<[string, number[]]> = [
+      [classWithRun("First", 5) + grown, [9]],
+      [grown, []],
+      [classWithRun("First", 5) + grown + classWithRun("Third", 5), []],
+    ];
+    for (const [source, expected] of versions) {
+      writeFixtureFiles(repoDir, { "tasks.ts": source });
+      const report = runInRepo(repoDir, ["hook", "--diff", "working-tree", "--report-size-crossings"]);
+      assert.deepEqual(report.findings.filter((row) => row.ruleId === "size.function-length").map((row) => row.line), expected);
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+// Both sides of the merge match the committed file, so Git's own patch for it says nothing about the new problem.
+// Writes a temporary Git repository and removes it.
+test("a conflicted file is checked whole when unstaged and refused by name when staged", { skip: !gitAvailable() }, () => {
+  const repoDir = mkdtempSync(join(tmpdir(), "gruff-ts-conflict-"));
+  try {
+    const settled = "/** Settled. */\nexport const settled = 1;\n";
+    initParityRepo(repoDir, { "app.ts": settled, "other.ts": settled }, { "app.ts": `${settled}eval(settled);\n` });
+    const blob = execFileSync("git", ["rev-parse", "HEAD:app.ts"], { cwd: repoDir, encoding: "utf8" }).trim();
+    const stages = [1, 2, 3].map((stage) => `100644 ${blob} ${stage}\tapp.ts\n`).join("");
+    execFileSync("git", ["update-index", "--index-info"], { cwd: repoDir, input: `0 ${"0".repeat(blob.length)}\tapp.ts\n${stages}` });
+    for (const command of ["hook", "analyse"]) {
+      const unstaged = runInRepo(repoDir, [command, "--diff", "unstaged", "--fail-on", "none"]);
+      assert.deepEqual([unstaged.status, unstaged.findings.some((row) => row.ruleId === "security.eval-call")], [0, true], command);
+      const staged = runInRepo(repoDir, [command, "--diff", "staged"]);
+      assert.deepEqual([staged.status, staged.findings, staged.diagnostics.length], [2, [], 1], command);
+      assert.match(staged.diagnostics[0]?.message ?? "", /merge conflicts remain in app\.ts;/, command);
+    }
+    // A conflict in a file that was not requested must not stop the check.
+    writeFixtureFiles(repoDir, { "other.ts": `${settled}eval(settled);\n` });
+    execFileSync("git", ["add", "other.ts"], { cwd: repoDir });
+    for (const command of ["hook", "analyse"]) {
+      const other = runInRepo(repoDir, [command, "--diff", "staged", "other.ts", "--fail-on", "none"]);
+      assert.deepEqual([other.status, other.findings.some((row) => row.ruleId === "security.eval-call")], [0, true], command);
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+// A piped patch has no earlier version to compare. An edited file may have been long already, so its length stays hidden.
+// Writes a temporary directory outside Git and removes it.
+test("hook stdin diff reports the length of a file only when the patch adds or renames it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-ts-piped-"));
+  try {
+    const lines = Array.from({ length: 1006 }, (_, index) => `export const value${index} = ${index};`);
+    writeFixtureFiles(dir, { "long.ts": `${lines.join("\n")}\n` });
+    const rename = "diff --git a/old.ts b/long.ts\nsimilarity index 90%\nrename from old.ts\nrename to long.ts\n";
+    const edit = `@@ -500 +500 @@\n-export const before = 1;\n+${lines[499]}\n`;
+    const patches: Array<[string, string, number]> = [
+      ["added", `diff --git a/long.ts b/long.ts\nnew file mode 100644\n--- /dev/null\n+++ b/long.ts\n@@ -0,0 +1,1006 @@\n+${lines.join("\n+")}\n`, 1],
+      ["added by diff -u, which dates each path", `--- /dev/null\t2026-12-27 10:00:00\n+++ long.ts\t2026-12-27 10:00:00\n@@ -0,0 +1,1006 @@\n+${lines.join("\n+")}\n`, 1],
+      ["renamed", rename.replace("90%", "100%"), 1],
+      ["renamed and edited", `${rename}--- a/old.ts\n+++ b/long.ts\n${edit}`, 1],
+      ["edited", `diff --git a/long.ts b/long.ts\n--- a/long.ts\n+++ b/long.ts\n${edit}`, 0],
+    ];
+    for (const [name, patch, expected] of patches) {
+      const report = runInRepo(dir, ["hook", "--diff", "-"], patch);
+      assert.deepEqual([report.status, report.findings.filter((row) => row.ruleId === "size.file-length").length], [0, expected], name);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

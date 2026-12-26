@@ -1041,6 +1041,20 @@ export function linkedFileNames(projectRoot: string, paths: string[], realNames:
 }
 
 /**
+ * Keeps the files that a scan of the requested paths would read, so a conflict elsewhere does not stop it.
+ *
+ * @param files - Paths relative to the scan root.
+ * @param paths - Requested files and folders, which may be links. Empty requests the whole project.
+ * @param projectRoot - Scan root that every path is relative to.
+ * @returns The requested files, in their original order.
+ */
+export function requestedFiles(files: Set<string>, paths: string[], projectRoot: string): string[] {
+  const names = paths.map((path) => displayPath(projectRoot, absolutize(projectRoot, path)));
+  const linked = new Set(linkedFileNames(projectRoot, paths, [...files]).values());
+  return [...files].filter((file) => !names.length || linked.has(file) || names.some((name) => name === "." || file === name || file.startsWith(`${name}/`)));
+}
+
+/**
  * Finds the first requested path that is named inside the project but leads to a scanned file outside it.
  *
  * @param projectRoot - run root that separates inside from outside

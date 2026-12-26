@@ -45,16 +45,7 @@ import { isExecutionRequested } from "./selectors.ts";
 import { analyseSensitiveData } from "./sensitive-data-rules.ts";
 import { maskDecorators, parseScript, type ParsedScript } from "./parsed-script.ts";
 import { maskNonCode } from "./source-text.ts";
-import type { AnalysisOptions, AnalysisReport, Config, Finding, OutputFormat, Pillar, RunDiagnostic, ScanSurfaceNote, SkippedPath, SuppressedFinding, SuppressionSummary } from "./types.ts";
-
-// Both reports must use the same primary scan so the hook can match each finding in the edit to its review status.
-// The comparison report can also include project findings on unchanged files.
-export interface HookAnalysisReports {
-  currentReport: AnalysisReport;
-  scopedReport: AnalysisReport;
-  /** Production paths needed to reconstruct a concentration finding in the prior Git tree. */
-  concentrationPaths?: string[];
-}
+import type { AnalysisOptions, AnalysisReport, Config, Finding, HookAnalysisReports, OutputFormat, Pillar, RunDiagnostic, ScanSurfaceNote, SkippedPath, SuppressedFinding, SuppressionSummary } from "./types.ts";
 
 /**
  * Build a report for an `analyse`, `summary`, or `report` request.
@@ -163,7 +154,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   const currentReport = reportFromRun(run, currentOptions, run.baselineResult);
   // An unscoped hook presents the same findings it uses for baseline comparison.
   if (!hasChangedRegion) {
-    return { currentReport, scopedReport: currentReport };
+    return { currentReport, scopedReport: currentReport, declarationSpans: run.scanned.declarationSpans };
   }
   const scopedChangedResult = filterChangedFindings(run.baselineResult.findings, changedScope, run.scanned.sources);
   const scopedSuppressedFindings = filterChangedSuppressedFindings(run.suppressedFindings, changedScope, run.scanned.sources);
@@ -179,7 +170,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
     { ...run.baselineResult, findings: scopedChangedResult.findings },
     scopedChangedResult.suppressedCount,
   );
-  const views: HookAnalysisReports = { currentReport, scopedReport };
+  const views: HookAnalysisReports = { currentReport, scopedReport, declarationSpans: run.scanned.declarationSpans, introducedFiles: changedScope?.introducedFiles };
   if (hasPriorBase && currentReport.findings.some((finding) => finding.ruleId === LARGE_MODULE_CONCENTRATION_RULE_ID)) {
     // Reconstructing a module's prior share requires the line counts of its peers, including files with no findings.
     const projectDiscovery = diffScoped.narrowed && currentOptions.paths.length

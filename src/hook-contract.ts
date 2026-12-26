@@ -8,15 +8,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { chdir, cwd } from "node:process";
 import { tmpdir } from "node:os";
-import type { analyseHookReports, HookAnalysisReports as HookAnalysisViews } from "./analyser.ts";
+import type { analyseHookReports } from "./analyser.ts";
 import { applyBaseline, BASELINE_SCHEMA_VERSION } from "./baseline-file.ts";
+import type { DeclarationSpan } from "./baseline-identity.ts";
 import { ChangedRegionError } from "./changed-regions.ts";
 import { defaultConfigPath } from "./config.ts";
 import { absolutize, displayPath, linkTargetPath } from "./discovery.ts";
 import { VERSION } from "./constants.ts";
+import { conflictedFiles } from "./findings-helpers.ts";
 import { BUILT_IN_PROFILES } from "./profiles.ts";
 import { ruleDescriptors } from "./rules.ts";
-import type { AnalysisOptions, AnalysisReport, Confidence, Finding, RunDiagnostic, Severity, SkippedPath, SuppressionSummary } from "./types.ts";
+import type { AnalysisOptions, AnalysisReport, Confidence, Finding, HookAnalysisReports as HookAnalysisViews, RunDiagnostic, Severity, SkippedPath, SuppressionSummary } from "./types.ts";
 
 type HookScope = "line" | "symbol" | "file" | "project";
 type FlagOrder = "any" | "flags-before-path";
@@ -200,10 +202,10 @@ export function renderHookCapabilities(): string {
  */
 export function renderHookReport(runAnalyse: HookAnalysisRunner, input: HookReportInput): string {
   const views = hookAnalysisViews(runAnalyse, input);
-  const { currentReport, scopedReport } = views;
+  const { scopedReport } = views;
   const statuses = hookBaselineStatuses(views, input.baselinePath);
   const coveredOccurrences = hookDiffBaseIdentities(runAnalyse, input, views);
-  const kept = hookFindings(currentReport, scopedReport, input, coveredOccurrences, statuses);
+  const kept = hookFindings(views, input, coveredOccurrences, statuses);
   const suppressedCount = hookSuppressedCount(scopedReport, kept, input.hasChangedRegion);
   // A finding with no matching status stays new when the user supplied a baseline. Otherwise it has no review status.
   const findings = kept.map((finding) => toHookFinding(finding, statuses.get(hookOccurrenceKey(finding)) ?? (input.baselinePath === undefined ? null : "new")));
@@ -478,29 +480,29 @@ function analyzerInfo(): { name: "gruff-ts"; version: string } {
  * Build the findings to publish, using prior coverage to distinguish inherited issues from findings the hook can attribute to this edit.
  * Invariant: each prior occurrence covers at most one current finding. A qualifying size crossing stays visible once.
  *
- * @param currentReport - comparison report that can also supply file and project findings outside the changed lines
- * @param scopedReport - report containing the initial findings selected by the edit
+ * @param views - current report with every finding, scoped report with those selected by the edit, and the files a patch introduced
  * @param input - hook request that supplies changed-region mode and whether a baseline was named
  * @param coveredOccurrences - Counts of current occurrences matched to the Git base. Undefined skips Git filtering.
  * @param statuses - baseline classifications. An empty map leaves the published list unfiltered by review.
  * @returns the findings shown to the user after scope and review filtering. An empty list means none remain to publish.
  */
 function hookFindings(
-  currentReport: AnalysisReport,
-  scopedReport: AnalysisReport,
+  views: HookAnalysisViews,
   input: HookReportInput,
   coveredOccurrences: Map<string, number> | undefined,
   statuses: HookBaselineStatuses,
 ): Finding[] {
+  const { currentReport, scopedReport, introducedFiles } = views;
   const hasChangedRegion = input.hasChangedRegion;
   // In changed-region mode, a whole-file issue needs a prior base before the hook can attribute it to the edit.
   // A named baseline or a replayed diff base lets the hook reconsider whole-file findings.
   const hasPriorBase = coveredOccurrences !== undefined || input.baselinePath !== undefined;
   const scopedFindings = scopedReport.findings.filter((finding) => !hasChangedRegion || scopeForFinding(finding) !== "file");
   const covered = coveredOccurrences ?? new Map<string, number>();
+  // A piped patch has no prior base, but a file it adds or renames had no whole-file finding under that name before.
   const withNewFileAndProject = hasChangedRegion && hasPriorBase
     ? [...scopedFindings, ...newFileAndProjectFindings(currentReport, scopedFindings, covered)]
-    : scopedFindings;
+    : [...scopedFindings, ...currentReport.findings.filter((finding) => scopeForFinding(finding) === "file" && introducedFiles?.has(finding.filePath))];
   // Without replay counts, there is no earlier Git snapshot to match against the current edit.
   const afterNewOnly = coveredOccurrences
     ? withNewFileAndProject.filter((finding) => !spendCoveredOccurrence(covered, finding))
@@ -841,7 +843,9 @@ function keysFromDiffBase(
     // and its finding paths no longer match the current ones.
     writeFileSync(join(tempRoot, ".git"), "");
     chdir(tempRoot);
-    const baseReport = runAnalyse(baseOptions);
+    // Only the hook's own runner also lists the functions with no finding, which a size comparison has to count.
+    const baseViews = compareSizes ? runAnalyse.hookViews?.(baseOptions, baseOptions, false) : undefined;
+    const baseReport = baseViews?.currentReport ?? runAnalyse(baseOptions);
     const counts = new Map<string, number>();
     for (const key of baseReport.findings.map(hookMatchKey)) {
       counts.set(key, (counts.get(key) ?? 0) + 1);
@@ -852,7 +856,7 @@ function keysFromDiffBase(
       if (hasBlockingSizeDiagnostic(baseReport.diagnostics, findingPaths)) {
         throw new ChangedRegionError("Unable to analyse prior function sizes.");
       }
-      retainSizeCrossings(covered, baseReport.findings, currentReport.findings);
+      retainSizeCrossings(covered, measuredFunctions(baseReport, baseViews?.declarationSpans), measuredFunctions(currentReport, views.declarationSpans));
     }
     return covered;
   } finally {
@@ -895,47 +899,64 @@ export function resolveSizeCommit(projectRoot: string, mode: string): string {
   return result.stdout.trim();
 }
 
+// One oversized function, its place among the functions of its name in the file, and how many functions share that name.
+interface MeasuredFunction {
+  finding: Finding;
+  namesakes: number;
+}
+
 /**
- * A name must identify a single function-length finding in its file to qualify for a size comparison.
- * Removing an earlier method of the same name can give its ordinal to a different method.
+ * Finds every oversized function and its place among all functions of that name in its file, short ones included.
+ * A function that shares its lines with a namesake is left out, because its place cannot be told.
  *
- * @param findings - Complete findings before occurrence filtering.
- * @returns Function-length findings keyed by identity, excluding ambiguous names within each file.
+ * @param report - Complete findings before occurrence filtering.
+ * @param spans - Every function the same scan measured, by file.
+ * @returns Oversized functions keyed by file, name and place. Empty when the scan did not list its functions.
  */
-function uniqueSizes(findings: Finding[]): Map<string, Finding> {
-  const findingsByIdentity = new Map<string, Finding>();
-  const firstIdentityByName = new Map<string, string>();
-  for (const finding of findings) {
-    const identity = finding.baselineIdentity;
-    if (identity && finding.symbol && finding.ruleId === "size.function-length") {
-      const fileAndSymbol = finding.filePath + "\0" + finding.symbol;
-      const firstIdentity = firstIdentityByName.get(fileAndSymbol);
-      if (firstIdentity !== undefined) {
-        // Keep the first identity in the name lookup so a third occurrence cannot reintroduce an ambiguous match.
-        findingsByIdentity.delete(firstIdentity);
-        continue;
-      }
-      firstIdentityByName.set(fileAndSymbol, identity);
-      findingsByIdentity.set(identity, finding);
+function measuredFunctions(report: AnalysisReport, spans?: Map<string, DeclarationSpan[]>): Map<string, MeasuredFunction> {
+  const measured = new Map<string, MeasuredFunction>();
+  for (const finding of report.findings) {
+    if (finding.ruleId !== "size.function-length" || !finding.symbol) {
+      continue;
+    }
+    const namesakes = (spans?.get(finding.filePath) ?? [])
+      .filter((span) => span.name === finding.symbol)
+      .sort(bySourceOrder);
+    const matches = namesakes.filter((span) => span.startLine === finding.line && span.endLine === finding.endLine);
+    if (matches.length === 1) {
+      measured.set([finding.filePath, finding.symbol, namesakes.indexOf(matches[0]!)].join("\0"), { finding, namesakes: namesakes.length });
     }
   }
-  return findingsByIdentity;
+  return measured;
+}
+
+/**
+ * Orders two functions as they appear in the file. Functions on one line are ordered by column.
+ *
+ * @param left - first function
+ * @param right - second function
+ * @returns A negative number when left comes first, a positive one when right does.
+ */
+function bySourceOrder(left: DeclarationSpan, right: DeclarationSpan): number {
+  return left.startLine - right.startLine || (left.startColumn ?? 1) - (right.startColumn ?? 1);
 }
 
 /**
  * The hook contract keeps the original identity and review status when a function grows into the upper band.
  * Remove its match from the counts that hide current findings so the original occurrence can appear once.
+ * Functions that share a name pair up in file order, and only when both versions hold the same number of them.
+ * Otherwise deleting the first would compare the second with the wrong function.
  *
  * @param covered - Counts to suppress for the current findings, modified in place.
- * @param before - Prior findings under the same configuration.
- * @param after - Live findings before narrowing to the changed region.
+ * @param before - Oversized functions in the prior scan, under the same configuration.
+ * @param after - Oversized functions in the live scan, before narrowing to the changed region.
  * @returns Nothing. The changed-region filter still decides which functions are in scope.
  */
-function retainSizeCrossings(covered: Map<string, number>, before: Finding[], after: Finding[]): void {
-  const prior = uniqueSizes(before);
-  for (const [key, finding] of uniqueSizes(after)) {
-    const old = prior.get(key)?.metadata;
-    if (old?.limitBand !== "lower" || finding.metadata.limitBand !== "upper") {
+function retainSizeCrossings(covered: Map<string, number>, before: Map<string, MeasuredFunction>, after: Map<string, MeasuredFunction>): void {
+  for (const [key, { finding, namesakes }] of after) {
+    const earlier = before.get(key);
+    const old = earlier?.finding.metadata;
+    if (earlier?.namesakes !== namesakes || old?.limitBand !== "lower" || finding.metadata.limitBand !== "upper") {
       continue;
     }
     const { threshold, lines } = finding.metadata;
@@ -1002,12 +1023,14 @@ function diffBaseRef(diffBase: string, isExplicitRef = false): string | undefine
  */
 function materializeBaseFiles(ref: string, files: string[], root: string, projectRoot: string, strict: boolean): string[] {
   const materialized: string[] = [];
+  // During a merge the index holds no single version of a conflicted file, so compare that file with the last commit.
+  const conflicted = ref === "" ? conflictedFiles(projectRoot) : new Set<string>();
   for (const file of files) {
     // Git keeps a linked file's earlier version under the target's name. A deleted file has only its own name.
     const target = linkTargetPath(projectRoot, file);
     const storedName = target === undefined || isAbsolute(target) ? file : target;
     try {
-      const source = execFileSync("git", ["show", "--end-of-options", `${ref}:./${storedName}`], { cwd: projectRoot, stdio: ["ignore", "pipe", "pipe"], maxBuffer: Infinity });
+      const source = execFileSync("git", ["show", "--end-of-options", `${conflicted.has(storedName) ? "HEAD" : ref}:./${storedName}`], { cwd: projectRoot, stdio: ["ignore", "pipe", "pipe"], maxBuffer: Infinity });
       const target = join(root, file);
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, source);
