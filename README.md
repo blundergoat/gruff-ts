@@ -79,7 +79,7 @@ npx gruff-ts analyse . --fail-on=warning
 npx gruff-ts analyse . --format=sarif --fail-on=none > gruff-ts.sarif
 
 # Generate a fresh-start baseline.
-npx gruff-ts analyse . --generate-baseline gruff-baseline.json --fail-on=none
+npx gruff-ts analyse . --generate-baseline
 
 # Start the local dashboard.
 npx gruff-ts dashboard
@@ -199,7 +199,7 @@ See [Configuration](docs/configuration.md) for the full config shape.
 
 ## Profiles
 
-On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables all `security` and `sensitive-data` rules — including rules that are off by default in the catalogue or disabled in project settings. Only pillars with active rules count toward the grade. On `analyse`, CLI filters then narrow the selection. The command exits with code `2` if they remove every rule or `--include-rule` names a rule outside the profile. Don't save your usual baseline with `--profile security` or `--include-rule`. The save replaces the whole file with only what that run found, so every other review is lost. Use a separate file name instead.
+On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables all `security` and `sensitive-data` rules — including rules that are off by default in the catalogue or disabled in project settings. Only pillars with active rules count toward the grade. On `analyse`, CLI filters then narrow the selection. The command exits with code `2` if they remove every rule or `--include-rule` names a rule outside the profile. If a filtered save would discard unchecked reviews, it exits `2` and preserves the baseline. Use a separate filename for the filtered scan, or pass `--force` to discard those reviews.
 
 To load a profile file, include its extension, for example `--profile ./default.json` or `--profile ./security.yaml`.
 
@@ -276,10 +276,16 @@ Baselines suppress reviewed findings by a line-free identity and the count each 
 unrelated edit that shifts line numbers does not re-open reviewed debt:
 
 ```bash
-npx gruff-ts analyse . --generate-baseline gruff-baseline.json --fail-on=none
+npx gruff-ts analyse . --generate-baseline
 npx gruff-ts analyse . --baseline gruff-baseline.json --fail-on=warning
 npx gruff-ts analyse . --no-baseline --fail-on=none
 ```
+
+Run `analyse . --generate-baseline` to save `gruff-baseline.json` at the project root. The next scan loads it automatically. In a folder shared with another Gruff tool, use a separate filename for each tool. For example, save with `--generate-baseline gruff-ts-baseline.json` and load with `--baseline gruff-ts-baseline.json`. Both paths start in the directory where you run the command.
+
+The receipt counts accepted occurrences. Sensitive findings and findings whose symbol contains `#` stay visible and count towards the exit status. Only these unsaved findings can trip `--fail-on` during a successful save.
+
+A narrower scan that would drop unchecked reviews exits `2` and leaves the file unchanged. Rerun the original scan or use `--force` if you intend to discard those reviews. Changed-line scans cannot save a baseline, even with `--force`.
 
 Changed-file scans use Git only when requested:
 

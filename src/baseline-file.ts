@@ -2,7 +2,7 @@
 //
 // Moving code leaves a review in place. An extra occurrence beyond the reviewed count appears as new.
 // Sensitive findings contribute counts only. Users upgrading a 0.5 file can carry their reviews forward with `--migrate-baseline`.
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { type DeclarationPositionResolver, findingIdentities, isBaselineEligible, TOOL_LANGUAGE, type FindingIdentity } from "./baseline-identity.ts";
 import type { Finding } from "./types.ts";
@@ -102,24 +102,36 @@ interface BaselineDocument {
  * @param path - destination file to write or replace
  * @param findings - current findings to aggregate into baseline rows
  * @param declarationPosition - optional resolver for declaration positions. Omit it to rank by finding line.
+ * @param check - optional coverage check on the exact rows about to be persisted
  * @returns The number of occurrence rows written, or zero when no finding has an identity.
  * @throws {BaselineFileError} when the temporary write or replacement fails.
  */
-export function writeBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver): number {
+export function writeBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver, check?: (rows: BaselineEntry[]) => void): number {
   const document = baselineDocument(findings, declarationPosition);
+  check?.(document.occurrences);
   try {
-    // Stage the replacement beside the destination so an interrupted write leaves the user's earlier baseline intact.
-    const temporaryDirectory = mkdtempSync(join(dirname(path), ".gruff-baseline-"));
+    // Stage beside the writable target so refreshing a shared symlink keeps the link and the target's permission bits.
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    const target = entry?.isSymbolicLink() ? realpathSync(path) : path;
+    const previous = entry?.isSymbolicLink() ? statSync(target) : entry;
+    if (previous) {
+      if (!previous.isFile()) throw new BaselineFileError(`baseline ${path} is not a regular file`);
+      accessSync(target, constants.W_OK);
+    }
+    const temporaryDirectory = mkdtempSync(join(dirname(target), ".gruff-baseline-"));
     try {
       const temporaryPath = join(temporaryDirectory, "baseline.json");
       writeFileSync(temporaryPath, `${JSON.stringify(document, null, 2)}\n`);
-      renameSync(temporaryPath, path);
+      if (previous) chmodSync(temporaryPath, previous.mode & 0o777);
+      renameSync(temporaryPath, target);
     } finally {
       rmSync(temporaryDirectory, { recursive: true, force: true });
     }
   } catch (error) {
+    if (error instanceof BaselineFileError) throw error;
     // A user may choose a baseline destination in a read-only checkout.
-    throw new BaselineFileError(`baseline ${path} cannot be written: ${unreadableReason(error)}`);
+    const reason = (error as NodeJS.ErrnoException).code ?? "file system error";
+    throw new BaselineFileError(`baseline ${path} cannot be written: ${reason}`);
   }
   return document.occurrences.length;
 }
@@ -180,11 +192,12 @@ export function applyBaseline(path: string, findings: Finding[], declarationPosi
  * @param outputPath - separate destination path to write the migrated v3 baseline
  * @param findings - current findings eligible to inherit legacy reviews
  * @param declarationPosition - optional resolver for declaration positions; omit it to default to finding lines
+ * @param check - optional coverage check on the rows carried forward from the legacy input
  * @returns Counts of written occurrence rows, matched findings, and findings tallied in the sensitive summary.
  * @throws {BaselineFileError} - the paths name the same file or the legacy schema or row container is invalid
  * @throws {Error} - a file operation fails or the input bytes differ after the write
  */
-export function migrateBaseline(inputPath: string, outputPath: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver): BaselineMigration {
+export function migrateBaseline(inputPath: string, outputPath: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver, check?: (rows: BaselineEntry[]) => void): BaselineMigration {
   requireDistinctPaths(inputPath, outputPath);
   let original: Buffer;
   try {
@@ -194,7 +207,7 @@ export function migrateBaseline(inputPath: string, outputPath: string, findings:
     throw new BaselineFileError(`migration input ${inputPath} cannot be read: ${unreadableReason(error)}`);
   }
   const accepted = acceptedByLegacy(legacyRows(inputPath, original), findings);
-  const entries = writeBaseline(outputPath, accepted, declarationPosition);
+  const entries = writeBaseline(outputPath, accepted, declarationPosition, check);
 
   // The 0.5 file is the user's way back, so the migration proves it survived rather than assuming it did.
   if (!readFileSync(inputPath).equals(original)) {
@@ -214,13 +227,14 @@ export function migrateBaseline(inputPath: string, outputPath: string, findings:
  * @throws {BaselineFileError} - force is off and the existing default path cannot be read as a current regular baseline file.
  */
 export function requireOverwritableDefaultPath(outputPath: string, shouldForce: boolean): void {
-  // An explicit force flag or a different filename bypasses the shared-default safeguard; compare case-insensitively for macOS/Windows paths.
-  if (shouldForce || basename(outputPath).toLowerCase() !== DEFAULT_BASELINE_FILENAME) {
+  // A custom alias can still target the shared default. Keep the default filename's existing link check.
+  const target = basename(outputPath).toLowerCase() === DEFAULT_BASELINE_FILENAME ? outputPath : resolvedFilePath(outputPath);
+  if (shouldForce || basename(target).toLowerCase() !== DEFAULT_BASELINE_FILENAME) {
     return;
   }
   try {
     // A directory or symlink at the default filename needs an explicit overwrite decision from the user.
-    if (!lstatSync(outputPath).isFile()) {
+    if (!lstatSync(target).isFile()) {
       throw new BaselineFileError(`baseline ${outputPath} is not a regular file`);
     }
     readBaselineDocument(outputPath);
@@ -296,7 +310,7 @@ export class BaselineFileError extends Error {}
  * @returns Validated baseline document with checked occurrence rows.
  * @throws {BaselineFileError} - the file is unreadable, malformed, from an unsupported schema or port, or contains an invalid row
  */
-function readBaselineDocument(path: string): BaselineDocument {
+export function readBaselineDocument(path: string): BaselineDocument {
   const parsed = parsedBaselineFile(path);
   // A 0.5 file fails closed and names the command that carries its reviews forward, so nothing is silently dropped.
   if (parsed.schemaVersion === LEGACY_BASELINE_SCHEMA_VERSION) {
@@ -584,13 +598,13 @@ function resolvedFilePath(path: string): string {
  * @param outputPath - second file path to stat
  * @returns True when both paths share a device and inode, or false if either stat fails.
  */
-function sameInode(inputPath: string, outputPath: string): boolean {
+export function sameInode(inputPath: string, outputPath: string): boolean {
   try {
     const input = statSync(inputPath);
     const output = statSync(outputPath);
     return input.dev === output.dev && input.ino === output.ino;
   } catch {
-    // A new output normally has no inode yet, leaving the caller's resolved-path comparison as the other alias check.
+    // A migration destination can be new, and a child project may lack the parent file. Either case leaves no shared inode to confirm.
     return false;
   }
 }

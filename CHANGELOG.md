@@ -4,6 +4,10 @@
 
 ### Changed
 
+- `analyse` and `summary` refuse to overwrite a baseline if a narrower scan would discard unchecked reviews. Repeat the original scan or pass `--force` to discard them.
+- A successful baseline save exits `0` when it accepts all findings. Only unsaved findings can trip the exit gate.
+- A bare `--generate-baseline` now writes `gruff-baseline.json` at the project root. To keep saving in the current directory, type `--generate-baseline gruff-baseline.json`.
+- **BREAKING** Changed-line runs can no longer save a baseline, even with `--force`. Run `--generate-baseline` separately without a diff or line filter.
 - `sensitive-data.private-key` also reports private keys with a password and OpenPGP private keys.
 
 ### Fixed

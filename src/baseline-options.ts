@@ -5,8 +5,9 @@
 // action a run takes and what the report says about it.
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { applyBaseline, BaselineFileError, migrateBaseline, requireOverwritableDefaultPath, sensitiveCountOf, writeBaseline, type BaselineCollision } from "./baseline-file.ts";
+import { applyBaseline, BaselineFileError, migrateBaseline, requireOverwritableDefaultPath, sensitiveCountOf, writeBaseline, type BaselineCollision, type BaselineEntry } from "./baseline-file.ts";
 import { type DeclarationPositionResolver, declarationPositionFromSpans, type DeclarationSpan } from "./baseline-identity.ts";
+import { checkReplacement, type BaselineCoverage } from "./baseline-coverage.ts";
 import { DEFAULT_BASELINE } from "./baseline.ts";
 import { absolutize, displayPath } from "./discovery.ts";
 import type { AnalysisOptions, AnalysisReport, Finding, RunDiagnostic } from "./types.ts";
@@ -42,16 +43,17 @@ interface BaselineSelection {
  * @param findings - Findings to record in the generated baseline or compare against the selected baseline.
  * @param declarationSpans - Supplies start lines so that same-named declarations rank separately. Unmatched findings use their own lines.
  * @param unusableBaseline - Diagnose mode turns a baseline file error into a fatal diagnostic and keeps all findings. Throw mode is the default.
+ * @param coverage - scan evidence to check before a CLI replacement
  * @param sourcesComplete - Whether every selected source received its full analysis, so an absent finding can be counted as resolved.
  * @returns Findings, diagnostics and optional baseline metadata. Skipping or finding no baseline keeps all findings and yields no diagnostics.
  * @throws {BaselineFileError} - When generation or application raises a baseline file error in throw mode.
  * @throws {Error} - When another generation or application error propagates in either mode.
  */
-export function applyBaselineOptions(projectRoot: string, options: AnalysisOptions, findings: Finding[], declarationSpans = new Map<string, DeclarationSpan[]>(), unusableBaseline: "throw" | "diagnose" = "throw", sourcesComplete = true): BaselineApplication {
+export function applyBaselineOptions(projectRoot: string, options: AnalysisOptions, findings: Finding[], declarationSpans = new Map<string, DeclarationSpan[]>(), unusableBaseline: "throw" | "diagnose" = "throw", sourcesComplete = true, coverage?: BaselineCoverage): BaselineApplication {
   const declarationPosition = declarationPositionFromSpans(declarationSpans);
   if (options.generateBaseline) {
     try {
-      return generateBaselineResult(projectRoot, options, findings, declarationPosition);
+      return generateBaselineResult(projectRoot, options, findings, declarationPosition, coverage);
     } catch (error) {
       // For example, running `--generate-baseline` over an existing 0.5 default baseline without `--force`, or passing a bad `--migrate-baseline`.
       // In diagnose mode, keep all findings visible and invalidate the run with a path-safe diagnostic.
@@ -91,16 +93,20 @@ export function applyBaselineOptions(projectRoot: string, options: AnalysisOptio
  * @param options - Supplies the generate target path, optional migrate source path, and force-overwrite flag.
  * @param findings - Findings to write or migrate and count for sensitive-data metadata.
  * @param declarationPosition - Resolves enclosing declaration positions for stable baseline identities.
+ * @param coverage - scan evidence to check before replacing reviews
  * @returns Every finding unchanged along with generated or migrated baseline metadata and an empty diagnostics list.
  */
-function generateBaselineResult(projectRoot: string, options: AnalysisOptions, findings: Finding[], declarationPosition: DeclarationPositionResolver): BaselineApplication {
+function generateBaselineResult(projectRoot: string, options: AnalysisOptions, findings: Finding[], declarationPosition: DeclarationPositionResolver, coverage?: BaselineCoverage): BaselineApplication {
   const baselinePath = absolutize(projectRoot, options.generateBaseline ?? DEFAULT_BASELINE);
   // A generate at the shared default path never destroys a 0.5 baseline by accident; --force is the way to mean it.
   requireOverwritableDefaultPath(baselinePath, options.shouldForceBaselineOverwrite === true);
   const migratePath = options.migrateBaseline;
+  const check = coverage && !options.shouldForceBaselineOverwrite
+    ? (rows: BaselineEntry[]) => checkReplacement(baselinePath, options, rows, coverage)
+    : undefined;
   const written = migratePath
-    ? migrateBaseline(absolutize(projectRoot, migratePath), baselinePath, findings, declarationPosition)
-    : { entries: writeBaseline(baselinePath, findings, declarationPosition), sensitiveCounted: sensitiveCountOf(findings, declarationPosition) };
+    ? migrateBaseline(absolutize(projectRoot, migratePath), baselinePath, findings, declarationPosition, check)
+    : { entries: writeBaseline(baselinePath, findings, declarationPosition, check), sensitiveCounted: sensitiveCountOf(findings, declarationPosition) };
 
   return {
     findings,

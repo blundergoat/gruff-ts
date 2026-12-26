@@ -432,8 +432,7 @@ test("summary CLI reports generated and applied baseline metadata", () => {
       ["summary", samplePath, "--generate-baseline", baselinePath, "--fail-on=none", "--no-config"],
       { encoding: "utf8" },
     );
-    assert.match(generated, /^Baseline: generated .*gruff-baseline\.json; current findings still shown$/m);
-    assert.match(generated, /^Findings: [1-9]\d* total/m);
+    assert.match(generated, /^Baseline saved to .*gruff-baseline\.json \([1-9]\d* accepted, 0 sensitive, 0 with #\)\.\n$/);
 
     const applied = execFileSync(
       "./bin/gruff-ts",

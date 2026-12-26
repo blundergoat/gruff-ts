@@ -2,6 +2,7 @@
 //
 // Use JSON for individual findings, summary JSON for totals, and hotspot JSON for the highest-priority files.
 // Converts report paths to project-relative form so a reader can compare output from different machines.
+import { DEFAULT_BASELINE } from "./baseline.ts";
 import { findingIdentities } from "./baseline-identity.ts";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { AnalysisReport, Finding, OutputFormat, ScanSurfaceNote, Severity, SkippedPath, SuppressionSummary } from "./types.ts";
@@ -1274,6 +1275,27 @@ function escapeCommand(commandText: string): string {
  */
 function escapeCommandProperty(propertyText: string): string {
   return escapeCommand(propertyText).replaceAll(":", "%3A").replaceAll(",", "%2C");
+}
+
+/**
+ * Name the destination and show unsaved findings without quoting messages or symbols.
+ * @param report - full scan before presentation filters
+ * @param path - destination as entered at the command line
+ * @returns the text receipt or undefined for other commands and formats
+ */
+export function saveReceipt(report: AnalysisReport, path?: string): string | undefined {
+  if (!path || report.run.format !== "text" || report.baseline?.source !== "generated") return undefined;
+  const remaining = report.findings.filter((finding) => !finding.baselineIdentity);
+  const accepted = report.findings.length - remaining.length;
+  const sensitive = report.baseline.sensitiveCounted ?? 0;
+  const lines = [`Baseline saved to ${path} (${accepted} accepted, ${sensitive} sensitive, ${remaining.length - sensitive} with #).`];
+  if (report.baseline.path !== DEFAULT_BASELINE) {
+    // Leave shell-safe names readable and quote every other path as one argument.
+    const argument = /^[\w@%+=:,./-]+$/u.test(path) ? path : "'" + path.replaceAll("'", "'\\''") + "'";
+    lines.push(`Load this file with --baseline ${argument}.`);
+  }
+  for (const finding of remaining) lines.push(`${finding.severity} ${finding.ruleId} ${finding.filePath}`);
+  return lines.join("\n");
 }
 
 export { renderReport, renderSummary, renderSummaryJson };

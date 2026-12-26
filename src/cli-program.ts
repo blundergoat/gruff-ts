@@ -20,7 +20,7 @@ import { startDashboard } from "./dashboard.ts";
 import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, resolveSizeCommit, type HookExitGate } from "./hook-contract.ts";
 import { promptYesNo, shouldPromptForInit, writeDefaultConfig } from "./init-config.ts";
 import { migrateConfigText } from "./migrate-config.ts";
-import { renderReport, renderSummary, renderSummaryJson } from "./report-renderers.ts";
+import { renderReport, renderSummary, renderSummaryJson, saveReceipt } from "./report-renderers.ts";
 import { completionShell, getRuleDescriptor, renderCompletionScript, renderConsoleList, renderProfileList, renderRuleDetail, renderRuleList, type RuleListFormat } from "./rule-list.ts";
 import { exitFor, summarize } from "./scoring.ts";
 import { applyDisplaySelectors, isExecutionRequested, validateDisplaySelectors, type DisplaySelectors } from "./selectors.ts";
@@ -372,9 +372,9 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .option("--changed-scope <scope>", "Changed-region scope: hunk, symbol, or file.", parseChangedScope, "symbol")
     .option("--history-file <path>", "Append score trend history to this JSON file (full scans only; incompatible with --diff, --since, and --changed-ranges, or rule/pillar execution selectors).")
     .option("--baseline [path]", "Suppress findings that match a gruff baseline JSON file.")
-    .option("--generate-baseline [path]", "Write current findings to a gruff baseline JSON file.")
+    .option("--generate-baseline [path]", "Save eligible findings to gruff-baseline.json at the project root. A typed path starts in the current directory.")
     .option("--migrate-baseline <path>", "Carry a 0.5 baseline's reviews into --generate-baseline; the original file is left untouched.")
-    .option("--force", "Overwrite a 0.5 baseline at the default path; without it a generate that would destroy the retreat path is refused.")
+    .option("--force", "Allow dropping unchecked reviews or replacing another tool's or legacy baseline. Changed-line saves remain blocked.")
     .option("--no-baseline", "Skip auto-applying the default baseline file for this run.")
     .option("--fail-on-new", "Exit 1 when the applied baseline leaves any finding the user has not reviewed, whatever its severity.")
     .action(async (paths: string[], rawOptions: Record<string, unknown>, command: Command) => {
@@ -397,6 +397,8 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
         const status = findingExit === 2 ? findingExit : Math.max(findingExit, newDebtExitCode(report, rawOptions));
         process.exitCode = status;
         writeChangedRegionFailure(report, options.format);
+        const receipt = saveReceipt(report, options.generateBaseline);
+        if (receipt) return writeCommandOutput(program, receipt);
         // A user can narrow the visible findings while CI keeps the exit status calculated from the full evaluated set.
         filterReportForDisplay(report, rawOptions, configured.displayFloor);
         writeCommandOutput(program, renderReport(report, options.format, status));
@@ -777,9 +779,9 @@ function registerSummaryCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .option("--diff [mode]", "Filter findings to changed files. Use working-tree, staged, unstaged, or a base ref.")
     .option("--history-file <path>", "Append score trend history to this JSON file (full scans only; incompatible with --diff).")
     .option("--baseline [path]", "Suppress findings that match a gruff baseline JSON file.")
-    .option("--generate-baseline [path]", "Write current findings to a gruff baseline JSON file.")
+    .option("--generate-baseline [path]", "Save eligible findings to gruff-baseline.json at the project root. A typed path starts in the current directory.")
     .option("--migrate-baseline <path>", "Carry a 0.5 baseline's reviews into --generate-baseline; the original file is left untouched.")
-    .option("--force", "Overwrite a 0.5 baseline at the default path; without it a generate that would destroy the retreat path is refused.")
+    .option("--force", "Allow dropping unchecked reviews or replacing another tool's or legacy baseline. Changed-line saves remain blocked.")
     .option("--no-baseline", "Skip auto-applying the default baseline file for this run.")
     .action(async (paths: string[], rawOptions: Record<string, unknown>, command: Command) => {
       const outsideTarget = targetOutsideLaunchDirectory(paths);
@@ -799,13 +801,15 @@ function registerSummaryCommand(program: Command, runAnalyse: AnalyseRunner): vo
         const elapsedMs = performance.now() - startedAt;
         const pathLabel = summaryPathLabel(options.paths, report.run.projectRoot);
         const status = exitFor(report, options.failOn);
+        process.exitCode = status;
+        const receipt = saveReceipt(report, options.generateBaseline);
+        if (receipt) return writeCommandOutput(program, receipt);
         // Keep the decision from the full scan when the user hides lower-severity entries from the digest.
         filterReportForDisplay(report, rawOptions, displayFloor);
         const rendered = summaryFormat === "json"
           ? renderSummaryJson(report, status)
           : renderSummary(report, elapsedMs, pathLabel, top);
         writeCommandOutput(program, rendered);
-        process.exitCode = status;
       }, (error) => writeFailedRunEnvelope(program, rawOptions.format, error, true));
     });
 }
@@ -1423,11 +1427,11 @@ function baselineOption(baselineValue: unknown, context: NormalizeContext): Part
  * @param rawOptions - parsed CLI flags checked for a string path or boolean `true` on `generateBaseline`
  * @returns `{ generateBaseline }` with the given string path or `DEFAULT_BASELINE` for `true`, or an empty object otherwise.
  */
-function generateBaselineOption(rawOptions: Record<string, unknown>): Partial<Pick<AnalysisOptions, "generateBaseline">> {
+function generateBaselineOption(rawOptions: Record<string, unknown>): Partial<Pick<AnalysisOptions, "generateBaseline" | "isDefaultBaselineDestination">> {
   if (typeof rawOptions.generateBaseline === "string") {
     return { generateBaseline: rawOptions.generateBaseline };
   }
-  return rawOptions.generateBaseline === true ? { generateBaseline: DEFAULT_BASELINE } : {};
+  return rawOptions.generateBaseline === true ? { generateBaseline: DEFAULT_BASELINE, isDefaultBaselineDestination: true } : {};
 }
 
 /**

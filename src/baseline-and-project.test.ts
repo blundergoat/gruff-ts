@@ -4,7 +4,7 @@
 // They pin which reviewed findings a later `--baseline` run hides, reports as new or counts as resolved, and how an unusable baseline fails.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chdir, cwd } from "node:process";
@@ -524,16 +524,112 @@ test("a security-only scan leaves reviews from other pillars unresolved", () => 
   });
 });
 
-test("baseline generation saves both files while a diff reports only the selected file", () => {
-  withTwoFileBaseline((baseline) => {
-    const diffPatch = "--- a/a.ts\n+++ b/a.ts\n@@ -2 +2 @@\n-old();\n+  eval(value);\n";
-    const generated = analyse({ ...baselineRoundTripOptions(), generateBaseline: baseline, diffPatch });
-    assert.equal(generated.paths.analysedFiles, 1);
-    assert.deepEqual(generated.paths.scanned, ["a.ts"]);
-    assert.equal(generated.baseline?.generated, true);
-    const review = analyse({ ...baselineRoundTripOptions(), baseline, shouldSkipBaseline: false });
-    assert.deepEqual(review.findings, []);
+test("summary and analyse keep bare and typed baseline destinations distinct below the project root", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-save-"));
+  try {
+    const cwd = join(root, "src");
+    mkdirSync(cwd);
+    writeFileSync(join(root, "package.json"), "{}\n");
+    writeFileSync(join(cwd, "sample.ts"), "export function sample(value: string): void { eval(value); }\n");
+    /**
+     * Run the CLI from the source directory, writing any requested baseline.
+     * @param args - command, targets and save flags
+     * @returns captured output and status with an explicit advisory gate
+     */
+    const run = (...args: string[]) => spawnSync(join(REPO_ROOT, "bin/gruff-ts"), [...args, "--no-config", "--fail-on=advisory"], { cwd, encoding: "utf8" });
+    const name = "gruff-baseline.json";
+    const bare = run("summary", ".", "--generate-baseline");
+    assert.equal(bare.status, 0, bare.stderr);
+    assert.match(bare.stdout, /Baseline saved to gruff-baseline.json \([1-9]\d* accepted, 0 sensitive, 0 with #\)/);
+    assert.ok(existsSync(join(root, name)));
+    assert.ok(!existsSync(join(cwd, name)));
+    assert.equal(run("analyse", ".").status, 0);
+    const typed = run("analyse", ".", "--generate-baseline", name);
+    assert.equal(typed.status, 0);
+    assert.match(typed.stdout, /--baseline gruff-baseline.json/);
+    assert.equal(run("analyse", ".", "--baseline", name).status, 0);
+    const before = readFileSync(join(cwd, name));
+    const refused = run("summary", "sample.ts", "--diff=-", "--force", "--generate-baseline", name);
+    assert.equal(refused.status, 2);
+    assert.match(refused.stdout + refused.stderr, /--generate-baseline/);
+    assert.deepEqual(readFileSync(join(cwd, name)), before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("save gates keep sensitive and separator findings visible without quoting them", () => {
+  withTwoFileBaseline((path, cwd) => {
+    writeFileSync(join(cwd, ".gruff-ts.yaml"), M02_DEFAULT_OFF_RULES_ON_YAML);
+    writeFileSync(join(cwd, "key.ts"), `const embeddedKey = "${AWS_ACCESS_KEY_FIXTURE_VALUE}";\n`);
+    writeFileSync(join(cwd, "nested.test.ts"), `import { test, expect } from "vitest";
+test("regression #10780", () => { for (const row of rows) expect(row).toBe(0); });
+`);
+    for (const gate of ["advisory", "none"]) {
+      const args = ["analyse", ".", "--fail-on", gate, "--generate-baseline", path];
+      const save = spawnSync(join(REPO_ROOT, "bin/gruff-ts"), args, { cwd, encoding: "utf8" });
+      assert.equal(save.status, gate === "none" ? 0 : 1, save.stderr);
+      assert.match(save.stdout, /[1-9]\d* accepted, 1 sensitive, [1-9]\d* with #/);
+      assert.match(save.stdout, /test-quality\.loop-in-test/);
+      const text = save.stdout + save.stderr + readFileSync(path, "utf8");
+      assert.ok(!text.includes(AWS_ACCESS_KEY_FIXTURE_VALUE));
+      assert.ok(!text.includes("#10780"));
+    }
   });
+});
+
+test("even a forced write refuses empty and nonempty diffs without changing any bytes", () => {
+  withTwoFileBaseline((baseline) => {
+    const before = readFileSync(baseline);
+    for (const diffPatch of ["", "--- a/a.ts\n+++ b/a.ts\n@@ -2 +2 @@\n-old();\n+  eval(value);\n"]) {
+      const run = analyse({ ...baselineRoundTripOptions(), generateBaseline: baseline, diffPatch, shouldForceBaselineOverwrite: true });
+      assert.equal(run.baseline, undefined);
+      assert.match(run.diagnostics[0]?.message ?? "", /--generate-baseline/);
+      assert.deepEqual(readFileSync(baseline), before);
+    }
+  });
+});
+
+test("narrow saves protect missing reviews until forced and can then refresh normally", () => {
+  withTwoFileBaseline((generateBaseline) => {
+    const before = readFileSync(generateBaseline);
+    const options = { ...baselineRoundTripOptions(), generateBaseline, paths: ["a.ts"] };
+    const refused = analyse(options);
+    assert.match(refused.diagnostics[0]?.message ?? "", /unchecked reviews.*--force/);
+    assert.deepEqual(readFileSync(generateBaseline), before);
+    writeFileSync("legacy.json", JSON.stringify({ schemaVersion: "gruff.baseline.v1", entries: [] }));
+    const migrated = analyse({ ...options, migrateBaseline: "legacy.json" });
+    assert.match(migrated.diagnostics[0]?.message ?? "", /unchecked reviews.*--force/);
+    assert.deepEqual(readFileSync(generateBaseline), before);
+    assert.equal(analyse({ ...options, shouldForceBaselineOverwrite: true }).baseline?.generated, true);
+    assert.equal(analyse(options).baseline?.generated, true);
+  });
+});
+
+test("a looser CLI profile cannot discard a finding still reported by the project profile", () => {
+  const project = mkdtempSync(join(tmpdir(), "gruff-ts-profile-save-"));
+  const previous = cwd();
+  try {
+    writeFixtureFiles(project, {
+      ".gruff-ts.yaml": "schemaVersion: gruff-ts.config.v0.1\nprofile: ./normal.yaml\n",
+      "normal.yaml": "extends: gruff.recommended\nrules:\n  size.function-length:\n    threshold: 2\n",
+      "loose.yaml": "extends: gruff.recommended\nrules:\n  size.function-length:\n    threshold: 100\n",
+      "sample.ts": "export function sample(value: number): number {\n  const twice = value * 2;\n  return twice + 1;\n}\n",
+    });
+    const path = join(project, "reviews.json");
+    chdir(project);
+    const save = { ...baselineRoundTripOptions(), shouldSkipConfig: false, generateBaseline: path };
+    const initial = analyse(save);
+    assert.ok(initial.findings.some((finding) => finding.ruleId === "size.function-length"));
+    const before = readFileSync(path);
+    const narrowed = analyse({ ...save, profile: "./loose.yaml" });
+    assert.match(narrowed.diagnostics[0]?.message ?? "", /unchecked reviews.*--force/);
+    assert.deepEqual(readFileSync(path), before);
+    assert.equal(analyse({ ...save, profile: "./loose.yaml", shouldForceBaselineOverwrite: true }).baseline?.generated, true);
+  } finally {
+    chdir(previous);
+    rmSync(project, { recursive: true, force: true });
+  }
 });
 
 test("incomplete root scans leave reviewed findings unresolved", () => {

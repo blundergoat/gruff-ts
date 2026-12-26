@@ -142,7 +142,13 @@ npx gruff-ts summary src --format=json --fail-on=none
 The same inputs and flags produce identical `run`, counts, scores, diagnostics,
 paths, suppressions, baseline, diff, and extensions fields. `--top` affects text
 output only. Analysis flags such as `--diff`, `--baseline`, and
-`--generate-baseline` work on `summary` as well.
+`--generate-baseline` work on `summary` as well. Use a separate run to save a
+baseline. Combining a save with `--diff` exits `2`, even for an empty diff.
+
+When `analyse` or `summary` saves a baseline, text output gives the destination
+and counts accepted occurrences, sensitive findings and symbols containing `#`.
+Only the last two groups remain subject to the exit gate. JSON keeps the full
+scan and identifies the generated baseline.
 
 ## Exit Codes
 

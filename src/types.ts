@@ -74,6 +74,8 @@ export interface AnalysisOptions {
   historyFile?: string;
   baseline?: string;
   generateBaseline?: string;
+  /** Only a bare --generate-baseline follows the project root. */
+  isDefaultBaselineDestination?: boolean;
   /** 0.5 baseline whose reviews are carried into `generateBaseline`; absent means nothing is carried across. */
   migrateBaseline?: string;
   /** Overwrite a 0.5 baseline at the shared default path instead of refusing, which is what `--force` means. */

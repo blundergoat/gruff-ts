@@ -66,29 +66,26 @@ export interface HookAnalysisReports {
 export function analyse(requestedOptions: AnalysisOptions): AnalysisReport {
   const options = targetsFromLaunchDirectory(requestedOptions);
   const projectRoot = projectRootFromTargets(options.paths);
+  if (options.generateBaseline && [options.diff, options.diffPatch, options.since, options.changedRanges].some((value) => value !== undefined)) {
+    return failedRunReport(projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, "--generate-baseline cannot be used with a changed-line run. Run a full scan to save reviews.");
+  }
   const config = loadConfig(projectRoot, options);
   let changedScope: ChangedRegionScope | undefined;
   let preparation: AnalysisPreparation;
   try {
     changedScope = changedRegionScope(options, projectRoot, config.ignoredPaths);
-    // A baseline covers every requested file, so discovery must validate their paths even when the report only shows the diff.
-    preparation = prepareAnalysis(options, projectRoot, config, options.generateBaseline ? undefined : changedScope);
+    preparation = prepareAnalysis(options, projectRoot, config, changedScope);
     refuseLinksLeavingProject(preparation.discovery.files, options, projectRoot, changedScope);
   } catch (error) {
     // A typo in `--changed-ranges` or a missing Git ref can be reported as an invalid scan before writing a baseline.
-    if (!(error instanceof ChangedRegionError)) {
-      throw error;
-    }
+    if (!(error instanceof ChangedRegionError)) throw error;
     return failedRunReport(projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, error.message);
   }
   const scoped = narrowPreparationForDiff(preparation, changedScope);
-  const run = options.generateBaseline
-    ? completeAnalysis(preparation, options, "diagnose", changedScope, true)
-    : completeAnalysis(scoped.preparation, options, "diagnose", changedScope, true, scoped.narrowed);
+  const run = completeAnalysis(scoped.preparation, options, "diagnose", changedScope, true, scoped.narrowed);
   const changedResult = filterChangedFindings(run.baselineResult.findings, changedScope, run.scanned.sources);
 
-  // Generation uses the full scan, so errors anywhere in that scan must stay visible.
-  const diagnostics = options.generateBaseline ? run.diagnostics : filterScopedDiagnostics(run.diagnostics, changedScope);
+  const diagnostics = filterScopedDiagnostics(run.diagnostics, changedScope);
   const suppressedFindings = filterChangedSuppressedFindings(run.suppressedFindings, changedScope, run.scanned.sources);
   const baseline = run.baselineResult.baseline;
   // When a baseline was applied, `--fail-on-new` counts only unreviewed findings that remain in the requested scope.
@@ -352,7 +349,7 @@ export function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOp
     paths: options.paths.length === 0 ? [launchDirectory] : options.paths.map((path) => resolve(launchDirectory, path)),
     ...(anchoredProfile !== undefined ? { profile: anchoredProfile } : {}),
     ...(options.baseline ? { baseline: fromRoot(options.baseline) } : {}),
-    ...(options.generateBaseline ? { generateBaseline: fromRoot(options.generateBaseline) } : {}),
+    ...(options.generateBaseline && !options.isDefaultBaselineDestination ? { generateBaseline: fromRoot(options.generateBaseline) } : {}),
     ...(options.migrateBaseline ? { migrateBaseline: fromRoot(options.migrateBaseline) } : {}),
     ...(options.historyFile ? { historyFile: fromRoot(options.historyFile) } : {}),
   };
@@ -446,7 +443,7 @@ function completeAnalysis(
     && !scanned.notes.some((note) => note.noteType === "non-text-file");
   const baselineResult = options.generateBaseline && scanInvalid
     ? { findings: inline.findings, diagnostics: [] }
-    : applyBaselineOptions(projectRoot, options, inline.findings, spans, unusableBaseline, sourcesComplete);
+    : applyBaselineOptions(projectRoot, options, inline.findings, spans, unusableBaseline, sourcesComplete, { ...preparation, unreadablePaths: scanned.unreadablePaths, analyse });
   // A baseline collision records a non-fatal diagnostic and leaves every finding with that identity visible.
   diagnostics.push(...baselineResult.diagnostics);
   const notes = [...discovery.notes, ...scanned.notes];
