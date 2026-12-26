@@ -12,7 +12,8 @@ import { countRuleSeverities } from "./findings-helpers.ts";
 import { buildPillarRows, type PillarRow } from "./pillar-summary.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { renderHtml } from "./report-html.ts";
-import { compositeLine, exitFor, severityGradeBreakdown } from "./scoring.ts";
+import { terminalCoverage, terminalExamples } from "./terminal.ts";
+import { exitFor, severityGradeBreakdown } from "./scoring.ts";
 import { totalSuppressedFindings } from "./sensitive-exclusions.ts";
 
 /**
@@ -21,10 +22,11 @@ import { totalSuppressedFindings } from "./sensitive-exclusions.ts";
  * @param report - Native analysis report supplying the data for the selected format.
  * @param format - Selects the human-readable renderer or machine output projection.
  * @param exitCode - decided status for JSON. Omit it when rendering directly to use the run's severity threshold.
+ * @param emptyPatch - Whether standard input provided an empty patch.
  * @returns Rendered report text.
  * Hotspot JSON uses the stable gruff.hotspot.v1 schema, with up to ten top offenders and every scan diagnostic, such as a deep-scan budget notice.
  */
-function renderReport(report: AnalysisReport, format: OutputFormat, exitCode?: number): string {
+function renderReport(report: AnalysisReport, format: OutputFormat, exitCode?: number, emptyPatch = false): string {
   switch (format) {
     case "json":
       return JSON.stringify(toJsonReport(report, exitCode), null, 2);
@@ -49,7 +51,7 @@ function renderReport(report: AnalysisReport, format: OutputFormat, exitCode?: n
     case "sarif":
       return renderSarif(report);
     case "text":
-      return renderText(report);
+      return renderText(report, emptyPatch);
   }
 }
 
@@ -756,16 +758,17 @@ function sarifLevel(severity: Severity): "error" | "warning" | "note" {
  * @param elapsedMs - optional elapsed duration; omitted leaves out the Duration line
  * @param pathLabel - path shown in the digest; omitted uses the report's project root
  * @param top - number of leading clusters, rules, and file offenders to display; defaults to 10
+ * @param emptyPatch - Whether standard input provided an empty patch.
  * @returns terminal summary text followed by a newline
  */
-function renderSummary(report: AnalysisReport, elapsedMs?: number, pathLabel?: string, top = 10): string {
-  const pillarRows = buildPillarRows(report);
+function renderSummary(report: AnalysisReport, elapsedMs?: number, pathLabel?: string, top = 10, emptyPatch = false): string {
+  const coverage = terminalCoverage(report, emptyPatch);
+  const pillarRows = buildPillarRows(report).map((row) => coverage.assessed.has(row.pillar) ? row : { ...row, grade: "n/a", score: null });
   const breakdown = severityGradeBreakdown(report.findings);
   // FAMILY-CONTRACT section 1 keeps the masthead, composite, and finding totals ahead of port-specific summary lines.
   const lines = [
     `gruff-ts ${report.tool.version} summary`,
-    compositeLine(report.score.composite, report.score.grade),
-    `Findings: ${report.summary.total} total · ${report.summary.error} error · ${report.summary.warning} warning · ${report.summary.advisory} advisory`,
+    ...coverage.header,
     `Path: ${pathLabel ?? report.run.projectRoot}`,
     ...(typeof elapsedMs === "number" ? [`Duration: ${formatSummaryDuration(elapsedMs)}`] : []),
     `  Errors:   ${breakdown.error.grade} (${breakdown.error.count})`,
@@ -794,7 +797,7 @@ function renderSummary(report: AnalysisReport, elapsedMs?: number, pathLabel?: s
   );
   // FAMILY-CONTRACT.md section 13a requires a suppression audit on each surface that applies sensitive exclusions.
   // Keep this extension below the canonical block; machine counts belong to the v3 summary projection.
-  lines.push(...renderTextSuppressionLines(report));
+  lines.push(...renderTextSuppressionLines(report), ...coverage.footer);
   return `${lines.join("\n")}\n`;
 }
 
@@ -926,16 +929,17 @@ function truncateDescription(text: string): string {
  * - Adds a `Skipped files: N` line after `Analysed files:` only when the scan skipped non-text files.
  *
  * @param report - Native analysis report supplying scores, diagnostics, notes, findings, suppressions, and baseline metadata.
+ * @param emptyPatch - Whether standard input provided an empty patch.
  * @returns Complete terminal report text ending with a newline.
  */
-function renderText(report: AnalysisReport): string {
+function renderText(report: AnalysisReport, emptyPatch: boolean): string {
+  const coverage = terminalCoverage(report, emptyPatch);
   // Ignore-rule matches can be whole directories, so only files skipped as non-text count here.
   const skippedFiles = report.notes?.filter((note) => note.noteType === "non-text-file").length ?? 0;
   const breakdown = severityGradeBreakdown(report.findings);
   const lines = [
     `gruff-ts ${report.tool.version} analyse`,
-    compositeLine(report.score.composite, report.score.grade),
-    `Findings: ${report.summary.total} total · ${report.summary.error} error · ${report.summary.warning} warning · ${report.summary.advisory} advisory`,
+    ...coverage.header,
     `  Errors:   ${breakdown.error.grade} (${breakdown.error.count})`,
     `  Warnings: ${breakdown.warning.grade} (${breakdown.warning.count})`,
     `  Advisory: ${breakdown.advisory.grade} (${breakdown.advisory.count})`,
@@ -950,7 +954,9 @@ function renderText(report: AnalysisReport): string {
     lines.push("", "Notes:", ...(report.notes ?? []).map((note) => `- ${note.noteType}: ${note.message} (${note.path})`));
   }
   if (report.findings.length > 0) {
-    lines.push("", "Findings:", ...report.findings.map((finding) => `- [${finding.severity}] ${finding.filePath}:${finding.line ?? 1} ${finding.ruleId} - ${finding.message}`));
+    const { shown, omitted } = terminalExamples(report.findings);
+    lines.push("", "Findings:", ...shown.map((finding) => `- [${finding.severity}] ${finding.filePath}:${finding.line ?? 1} ${finding.ruleId} - ${finding.message}`));
+    for (const [rule, count] of omitted) lines.push(`Omitted: ${rule} · ${count} more. Full list: analyse --format json`);
   }
   if (report.findings.length >= OUTPUT_VOLUME_HINT_THRESHOLD) {
     lines.push("", `Tip: ${report.findings.length} findings is more than a flat list usefully shows. Try \`gruff-ts summary --top=20\` for a per-rule digest.`);
@@ -960,6 +966,7 @@ function renderText(report: AnalysisReport): string {
   if (report.baseline !== undefined && !report.baseline.generated) {
     lines.push("", summaryBaselineLine(report.baseline));
   }
+  lines.push(...coverage.footer);
   return `${lines.join("\n")}\n`;
 }
 

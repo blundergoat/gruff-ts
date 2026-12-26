@@ -50,7 +50,7 @@ Refresh the baseline with the same paths and settings used to create it. A file 
 
 A successful save exits `0` when it accepts every finding. Check the receipt for sensitive findings and symbols containing `#`. They remain subject to the gate. Use `--baseline gruff-ts-baseline.json` to load a file saved with `--generate-baseline gruff-ts-baseline.json` when several Gruff tools share a folder.
 
-Future scans pick up `gruff-baseline.json` automatically. Pass `--no-baseline` when you want a full unsuppressed audit.
+`analyse` and `summary` both load `gruff-baseline.json` at the project root. Use `gruff-ts summary --no-baseline .` to include reviewed findings or `gruff-ts summary --baseline reviews.json .` to select a file. An old baseline or one from another tool causes exit `2`. Treat a partial scan as incomplete even if the grade is high.
 
 Review a baseline diff before committing it: every row it adds hides findings.
 

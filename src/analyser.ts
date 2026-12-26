@@ -39,6 +39,7 @@ import { analyseGithubActionsRules } from "./github-actions-rules.ts";
 import { analyseProjectConfigRules } from "./project-config-rules.ts";
 import { BUILT_IN_PROFILES } from "./profiles.ts";
 import { ruleDescriptors } from "./rules.ts";
+import { evaluatedScriptCount } from "./scan-coverage.ts";
 import { scoreReport, summarize } from "./scoring.ts";
 import { isExecutionRequested } from "./selectors.ts";
 import { analyseSensitiveData } from "./sensitive-data-rules.ts";
@@ -497,7 +498,7 @@ function reportFromRun(run: AnalysisRun, options: AnalysisOptions, baselineResul
     findings,
     ...(suppressedCount === undefined ? {} : { suppressedCount }),
     // Score uses evaluated script files. The analysed file count also includes text assets that received raw-text checks.
-    score: scoreReport(findings, scanned.filter((path) => run.scanned.evaluatedPaths.has(path)).length, run.evaluatedPillars),
+    score: scoreReport(findings, evaluatedScriptCount(scanned, run.scanned.evaluatedPaths, run.diagnostics), run.evaluatedPillars),
     ...(baselineResult.baseline ? { baseline: baselineResult.baseline } : {}),
   };
 }

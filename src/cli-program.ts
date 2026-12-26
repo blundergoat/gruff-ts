@@ -401,7 +401,7 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
         if (receipt) return writeCommandOutput(program, receipt);
         // A user can narrow the visible findings while CI keeps the exit status calculated from the full evaluated set.
         filterReportForDisplay(report, rawOptions, configured.displayFloor);
-        writeCommandOutput(program, renderReport(report, options.format, status));
+        writeCommandOutput(program, renderReport(report, options.format, status, options.diffPatch === ""));
       }, (error) => writeFailedRunEnvelope(program, rawOptions.format, error));
     });
 }
@@ -808,7 +808,7 @@ function registerSummaryCommand(program: Command, runAnalyse: AnalyseRunner): vo
         filterReportForDisplay(report, rawOptions, displayFloor);
         const rendered = summaryFormat === "json"
           ? renderSummaryJson(report, status)
-          : renderSummary(report, elapsedMs, pathLabel, top);
+          : renderSummary(report, elapsedMs, pathLabel, top, options.diffPatch === "");
         writeCommandOutput(program, rendered);
       }, (error) => writeFailedRunEnvelope(program, rawOptions.format, error, true));
     });
