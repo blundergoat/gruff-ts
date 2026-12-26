@@ -627,20 +627,20 @@ function registerInitCommand(program: Command): void {
 }
 
 /**
- * Builds the `init` success message and adoption guidance; the gate command must use the same baseline file that generation creates.
+ * Builds the `init` success message and adoption guidance. Both commands rely on the default baseline file, which a plain `analyse` applies on its own.
  *
  * @param verb - action label distinguishing newly created (`Wrote`) from replaced (`Overwrote`) config files
  * @param configPath - path to the written configuration file shown in the message
- * @returns Multi-line guidance naming the written config path and matching baseline generation and gating commands.
+ * @returns Multi-line guidance naming the written config path, the baseline command and the scan that then gates new findings.
  */
 function initSuccessMessage(verb: "Wrote" | "Overwrote", configPath: string): string {
   return [
     `${verb} ${configPath}`,
     "",
     "Next: generate an adoption baseline with:",
-    "  gruff-ts analyse . --generate-baseline gruff-baseline.json --fail-on=none",
+    "  gruff-ts analyse . --generate-baseline --fail-on=none",
     "Then gate new findings with:",
-    "  gruff-ts analyse . --baseline gruff-baseline.json --fail-on=advisory",
+    "  gruff-ts analyse .",
   ].join("\n");
 }
 

@@ -75,6 +75,12 @@ npx gruff-ts analyse . --fail-on=none
 # Gate on warning and error findings.
 npx gruff-ts analyse . --fail-on=warning
 
+# Check your unstaged edits. If git fails, the command fails too, instead of passing on an empty patch.
+(set -o pipefail; git diff | npx gruff-ts analyse --diff - --fail-on=warning)
+
+# Check a coding agent's edits. Low-confidence findings are reported but do not fail the check.
+npx gruff-ts hook --diff working-tree --fail-on=warning --min-confidence=medium .
+
 # Emit SARIF for code scanning.
 npx gruff-ts analyse . --format=sarif --fail-on=none > gruff-ts.sarif
 

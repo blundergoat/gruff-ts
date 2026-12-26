@@ -13,6 +13,7 @@
 - A bare `--generate-baseline` now writes `gruff-baseline.json` at the project root. To keep saving in the current directory, type `--generate-baseline gruff-baseline.json`.
 - **BREAKING** Changed-line runs can no longer save a baseline, even with `--force`. Run `--generate-baseline` separately without a diff or line filter.
 - `sensitive-data.private-key` also reports private keys with a password and OpenPGP private keys.
+- `init` suggests `analyse . --generate-baseline` and then a plain `analyse .`, because `analyse` finds `gruff-baseline.json` on its own.
 
 ### Fixed
 
