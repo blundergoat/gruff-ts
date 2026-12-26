@@ -4,6 +4,7 @@
 
 ### Changed
 
+- `init` now writes a smaller config that inherits rule defaults on upgrade. `init --force` keeps local ignores and overrides that differ from current defaults, and lists each setting it removes.
 - Text reports show scan status and reviewed counts. Security findings come first, and selected documentation rules show at most ten examples each. Use `analyse --format json` for the complete list.
 - When no script can be parsed, the composite grade is now `n/a` and the JSON score is `null`. The scan still exits 2 on parse failures.
 

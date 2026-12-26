@@ -4,7 +4,13 @@ How to move a project between `gruff-ts` releases, what each upgrade changes, an
 
 ## Refresh your config after upgrading
 
-After upgrading `gruff-ts` in your project, save a copy of `.gruff-ts.yaml` and run `npx gruff-ts init --force` from the project root. The command keeps ignored paths and resets rule settings to the shipped defaults. Review the config diff and reapply any rule overrides you still need before committing it.
+Save a copy of `.gruff-ts.yaml` before running `npx gruff-ts init --force`. Review the diff and the list of removed settings. The command keeps your ignored paths and settings that differ from the installed defaults. It removes matching values, including any you pinned deliberately. Add those pins back if you want to keep them across future upgrades.
+
+When the file uses `profile`, `init --force` keeps local rule entries. Removing one could bring a different profile setting back into effect.
+
+Older starters can still pin a previous default. To adopt a changed default, delete the old override and run `npx gruff-ts analyse .` to review the effect. If the rule has no other settings, delete its whole entry.
+
+For legacy YAML, run `npx gruff-ts migrate-config --config .gruff-ts.yaml --output gruff-ts.migrated.yaml` first. Review the new file before replacing the original. To roll back, restore the original file and the version of Gruff that read it.
 
 ## What stays stable within a minor line, such as `0.8.x`
 
@@ -88,7 +94,7 @@ Upgrade with `npm install --save-dev @blundergoat/gruff-ts@^0.8.0`.
 
 3. Migrate or regenerate your config (if you have one):
    - Keep surviving overrides: `npx gruff-ts migrate-config --config .gruff-ts.yaml --output .gruff-ts.060.yaml` (use a fresh filename with the same extension; YAML stays YAML and JSON stays JSON), inspect the diff, then replace `.gruff-ts.yaml`.
-   - Reset to shipped defaults: `npx gruff-ts init --force` (preserves `paths.ignore`, `failOn:`, and valid `sensitiveExclusions:`).
+   - In 0.6.0, `npx gruff-ts init --force` reset rule settings to shipped defaults. For the current release, see [Refresh your config after upgrading](#refresh-your-config-after-upgrading).
 4. Migrate your baseline (if you have one) instead of regenerating it from scratch:
 
    ```bash

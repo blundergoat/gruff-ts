@@ -94,7 +94,7 @@ Open `http://127.0.0.1:8767/` for the dashboard.
 | `analyse [paths...]` | Run the analyser and print findings. |
 | `summary [paths...]` | Print compact score, pillar, rule, and file summaries. |
 | `report [paths...]` | Render an HTML or JSON report to stdout or `--output`. |
-| `init` | Write the default `.gruff-ts.yaml` to the current directory (`--force` to overwrite). |
+| `init` | Write a compact [`.gruff-ts.yaml`](docs/configuration.md) that inherits rule defaults. |
 | `migrate-config` | Rewrite a 0.5 config for the current version (pruning retired rules, allowlists, and exclusions and validating output), writing to a different file. |
 | `list-rules` | Print rule metadata as text or JSON. |
 | `list-profiles` | Print the built-in profiles (`gruff.minimal`, `gruff.recommended`, `gruff.strict`) with their rule-count summary, as text or JSON. |

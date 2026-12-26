@@ -606,9 +606,9 @@ function registerDashboardCommand(program: Command, runAnalyse: AnalyseRunner): 
 function registerInitCommand(program: Command): void {
   program
     .command("init")
-    .description("Write the default .gruff-ts.yaml to the current directory.")
-    .option("--force", "Write .gruff-ts.yaml even when another supported config (.gruff.yaml/.yml/.json) is present; overwrites .gruff-ts.yaml if it exists.")
-    .action((rawOptions: Record<string, unknown>) => {
+    .description("Write a compact .gruff-ts.yaml that inherits rule defaults.")
+    .option("--force", "Keep local overrides and ignores, and list settings removed because they match current defaults.")
+    .action((rawOptions: Record<string, unknown>) => runWithConfigErrorHandling(() => {
       const result = writeDefaultConfig(process.cwd(), rawOptions.force === true);
       if (result.status === "exists") {
         process.stderr.write(`Refusing to overwrite existing config: ${result.path}. Re-run with --force to replace it.\n`);
@@ -621,8 +621,9 @@ function registerInitCommand(program: Command): void {
         return;
       }
       const verb = result.status === "overwritten" ? "Overwrote" : "Wrote";
-      writeCommandOutput(program, initSuccessMessage(verb, result.path));
-    });
+      const notice = result.removed?.length ? `Removed settings matching current defaults: ${result.removed.join(", ")}\n` : "";
+      writeCommandOutput(program, initSuccessMessage(verb, result.path) + notice);
+    }));
 }
 
 /**

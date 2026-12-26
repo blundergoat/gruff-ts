@@ -28,7 +28,7 @@ const CONSOLE_COMMANDS = [
   { name: "dashboard", description: "Serve the local gruff dashboard." },
   { name: "help", description: "Display help for a command" },
   { name: "hook", description: "Run the gruff agent-hook contract." },
-  { name: "init", description: "Write the default .gruff-ts.yaml to the current directory." },
+  { name: "init", description: "Write a compact .gruff-ts.yaml that inherits rule defaults." },
   { name: "list", description: "List commands" },
   { name: "list-profiles", description: "List the built-in gruff profiles." },
   { name: "list-rules", description: "List gruff rule metadata." },
