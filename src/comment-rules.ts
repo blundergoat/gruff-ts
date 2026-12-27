@@ -161,7 +161,7 @@ function pushTodoWithoutTrackingFinding(file: SourceFile, position: CommentPosit
       severity: "advisory",
       pillar: "documentation",
       confidence: "high",
-      remediation: "Attach a tracking URL, issue id, owner, date, ADR, or .goat-flow task reference.",
+      remediation: "Attach a tracking URL, issue id, owner, or date.",
       metadata: { marker: marker.name },
     }),
   );

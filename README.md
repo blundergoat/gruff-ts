@@ -22,7 +22,7 @@ Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than 
 
 | Field | Value |
 | --- | --- |
-| Release line | `0.8.0` |
+| Release line | `0.9.0` |
 | Runtime | Node.js `22.12+`; release CI covers 22, 24, and 26 |
 | Runtime dependencies | `commander`, `tsx`, and `typescript` |
 | Package | `@blundergoat/gruff-ts` |

@@ -12,12 +12,23 @@ Older starters can still pin a previous default. To adopt a changed default, del
 
 For legacy YAML, run `npx gruff-ts migrate-config --config .gruff-ts.yaml --output gruff-ts.migrated.yaml` first. Review the new file before replacing the original. To roll back, restore the original file and the version of Gruff that read it.
 
-## What stays stable within a minor line, such as `0.8.x`
+## What stays stable within a minor line, such as `0.9.x`
 
 - Rule IDs keep their meaning and are never renamed or repurposed mid-line.
 - Config filenames and documented keys stay compatible.
 - Exit codes for `--fail-on` stay fixed.
 - Output schema versions bump only on a minor release.
+
+## What breaks in `0.9.0`
+
+Your config and `gruff.baseline.v3` baseline from `0.8.0` still load.
+
+- **BREAKING: a changed-line run can't save a baseline.** `--generate-baseline` exits with code `2` with a diff or line filter such as `--diff`, `--since` or `--changed-ranges`, even with `--force`. Save from a run without those options.
+- **A narrower scan can't replace a baseline.** `--generate-baseline` exits with code `2` if it would drop reviews that it did not check. Repeat the original scan, or pass `--force` to drop them.
+- **A bare `--generate-baseline` saves at the project root.** To keep saving in the current directory, type `--generate-baseline gruff-baseline.json`.
+- **Some findings in your baseline can come back as new.** A gate that used to pass can then fail. This affects `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Review them, then save the baseline again.
+
+Upgrade with `npm install --save-dev @blundergoat/gruff-ts@^0.9.0`.
 
 ## What breaks in `0.8.0`
 

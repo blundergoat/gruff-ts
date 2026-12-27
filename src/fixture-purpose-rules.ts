@@ -95,9 +95,9 @@ function fixturePurposeMessage(candidate: FixturePurposeCandidate): string {
  */
 function fixturePurposeRemediation(candidate: FixturePurposeCandidate): string {
   if (candidate.targetKind === "test-setup") {
-    return "Add a comment directly above the test declaration explaining what scanner path, regression, or fixture behavior this setup covers.";
+    return "Add a comment directly above the test declaration that says what behavior this setup covers, such as \"Covers an order with two discounts\".";
   }
-  return "Add a comment on or directly above the fixture explaining what scanner path, regression, or fixture behavior this source covers.";
+  return "Add a comment on or directly above the fixture that says what behavior it covers, such as \"Covers an order with two discounts\".";
 }
 
 /**
