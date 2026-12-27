@@ -733,6 +733,21 @@ frame.contentWindow?.eval(script); // fires
 document.defaultView!.eval(script); // fires
 win.eval(script); // fires
 run(...eval(script)); // fires
+(window as any).eval(script); // fires
+(<any>window).eval(script); // fires
+(frame.contentWindow as unknown as { eval(code: string): void })?.eval(script); // fires
+(typeof window === "undefined" ? global : window).eval(script); // fires
+((parent || top) as any)!.eval(script); // fires
+(window as any)
+  .eval(script); // fires
+(window as any).eval("1 + 1");
+(redis as any).eval(script);
+(redis || memcached).eval(script);
+(window.parent as any).eval(script); // fires
+(self as any).eval(script); // fires
+(node.parent as Scope).eval(scope);
+(node.parent ?? node).eval(scope);
+(compiler.global as any).eval(scope);
 redis.eval(script);
 this.eval(script);
 `;
@@ -755,6 +770,11 @@ test("inner-html reports a sanitizer whose options let scripts through", () => {
 export function show(target: HTMLElement, html: string): void {
   target.innerHTML = sanitizeHtml(html, { allowedTags: false }); // fires
   target.innerHTML = sanitizeHtml(html, { allowedAttributes: { a: ["href", "onclick"] } }); // fires
+  target.innerHTML = sanitizeHtml(html, { allowedAttributes: { a: ["on*"] } }); // fires
+  target.innerHTML = sanitizeHtml(html, { allowedAttributes: { a: ["O*"] } }); // fires
+  target.innerHTML = sanitizeHtml(html, { allowedAttributes: { a: ["*click"] } }); // fires
+  target.innerHTML = sanitizeHtml(html, { allowedAttributes: { a: [{ name: "on*", values: ["go()"] }] } }); // fires
+  target.innerHTML = sanitizeHtml(html, { allowedAttributes: { a: ["href", "data-*", "aria-*"] } });
   target.innerHTML = DOMPurify.sanitize(html, { ADD_TAGS: ["script"] }); // fires
   target.innerHTML = DOMPurify.sanitize(html, { ADD_TAGS: ["iframe"], FORBID_TAGS: ["script"] });
   target.innerHTML = sanitizeHtml(html, { allowedTags: ["b"], nonTextTags: ["style", "script"] });

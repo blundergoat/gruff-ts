@@ -13,6 +13,7 @@ import { codeLineFlags, type ParsedScript } from "./parsed-script.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { analyseReliabilityLine, analyseSwallowedCatches, analyseDoubleCasts, analyseTsDirectives, analyseTypeSafetyLine, analyseUselessCatches } from "./safety-rules.ts";
 import { analyseSecurityFlowLine, fixedRedirectLines, isImportedCalleeShadowed } from "./security-flow-rules.ts";
+import { unwrap } from "./security-rubric-scopes.ts";
 import { codeLineForMatching } from "./source-text.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
 
@@ -56,8 +57,7 @@ interface LineRuleContext {
   // 1-based lines whose only `.innerHTML =` assignments have local evidence for safe markup.
   fixedInnerHtmlLines: ReadonlySet<number>;
   localRedirectLines: ReadonlySet<number> | undefined;
-  // 1-based lines whose eval and Function-constructor calls all take fixed strings or substitution-free templates.
-  fixedEvalLines: ReadonlySet<number>;
+  evalCallLines: EvalCallLines;
   // 1-based lines inside `declare global { ... }`.
   globalDeclarationLines: ReadonlySet<number>;
   // Facts from one syntax walk: weak-crypto hashes to exempt, and the document.write and string-timer lines that replace those line patterns.
@@ -66,6 +66,14 @@ interface LineRuleContext {
   literalChecks: LineRuleCheck[];
   variables: RegExp;
   gates: LineRuleGates;
+}
+
+// What the syntax tree shows about `eval` and Function-constructor calls that a line pattern cannot see.
+interface EvalCallLines {
+  // 1-based lines whose calls all take fixed strings or substitution-free templates.
+  fixed: ReadonlySet<number>;
+  // 1-based lines that call `eval` on a window, also behind brackets or a type assertion as in `(window as any).eval(code)`.
+  onWindow: ReadonlySet<number>;
 }
 
 const CODE_LINE_CHECKS = codeLineChecks();
@@ -144,7 +152,7 @@ export function analyseLineRules(file: SourceFile, source: string, codeSource: s
     fixedInnerHtmlLines: ruleEnabled(config, "security.inner-html") ? fixedInnerHtmlAssignmentLines(sourceLines, syntax) : new Set(),
     localRedirectLines: syntax && ruleEnabled(config, "security.open-redirect-candidate") && /\.(?:redirect|assign|replace|href)\b/.test(source)
       && !/\r(?!\n)|[\u2028\u2029]/.test(source) ? fixedRedirectLines(syntax) : undefined,
-    fixedEvalLines: ruleEnabled(config, "security.eval-call") || ruleEnabled(config, "security.new-function") ? fixedEvalCallLines(syntax) : new Set(),
+    evalCallLines: findEvalCallLines(ruleEnabled(config, "security.eval-call") || ruleEnabled(config, "security.new-function") ? syntax : undefined),
     globalDeclarationLines: ruleEnabled(config, "modernisation.var-declaration") ? globalAugmentationLines(syntax) : new Set(),
     sinkFacts: securitySinkFacts(syntax, config),
     codeChecks: CODE_LINE_CHECKS.filter((check) => ruleEnabled(config, check.ruleId)),
@@ -271,14 +279,15 @@ function pushStringTimerFinding(context: LineRuleContext): void {
  */
 function pushPatternCheckFindings(context: LineRuleContext): void {
   for (const check of context.codeChecks) {
-    if ((check.ruleId === "security.eval-call" || check.ruleId === "security.new-function") && context.fixedEvalLines.has(context.lineNumber)) {
+    if ((check.ruleId === "security.eval-call" || check.ruleId === "security.new-function") && context.evalCallLines.fixed.has(context.lineNumber)) {
       continue;
     }
     if (check.ruleId === "security.inner-html" && isFixedInnerHtmlLine(context)) {
       continue;
     }
     const writeLines = check.ruleId === "security.document-write" ? context.sinkFacts.documentWriteLines : undefined;
-    if (writeLines ? writeLines.has(context.lineNumber) : check.pattern.test(context.codeLine)) {
+    const isWindowEval = check.ruleId === "security.eval-call" && context.evalCallLines.onWindow.has(context.lineNumber);
+    if (writeLines ? writeLines.has(context.lineNumber) : isWindowEval || check.pattern.test(context.codeLine)) {
       context.findings.push(finding({ ruleId: check.ruleId, message: check.message, file: context.file, line: context.lineNumber, severity: ruleSeverity(context.config, check.ruleId, check.severity), pillar: check.pillar, remediation: PATTERN_CHECK_REMEDIATION.get(check.ruleId) }));
     }
   }
@@ -379,25 +388,51 @@ function isComparisonOperandLiteral(rawLine: string, index: number): boolean {
   return /^\s*[=!]==?(?!=)/.test(rawLine.slice(position + 1));
 }
 
+const WINDOW_NAME = /[Ww]indow$|^(?:globalThis|win|defaultView)$/;
+// These name a window on their own or as a part of one. A syntax tree or a scope has a `parent` too, and an interpreter calls its `eval`.
+const WINDOW_LINK_NAME = /^(?:global|self|top|parent)$/;
+
 /**
- * Collects 1-based lines where every eval call and Function constructor takes only strings or substitution-free templates.
- * Any other argument prevents the line exemption even when a fixed call shares that line.
+ * Tells whether an expression is a browser window or the global object, going by its name.
+ * Brackets and type assertions are looked through, and one side of a choice such as `window || global` is enough.
+ *
+ * @param receiver - Expression whose `eval` method is called.
+ * @returns True for names such as `window`, `parent` and `frame.contentWindow`; false for other objects, such as `redis` and `node.parent`.
+ */
+function isWindowObject(receiver: TsNode): boolean {
+  const owner = unwrap(receiver);
+  if (typescriptSyntax.isConditionalExpression(owner)) {
+    return isWindowObject(owner.whenTrue) || isWindowObject(owner.whenFalse);
+  }
+  if (typescriptSyntax.isBinaryExpression(owner)) {
+    return isWindowObject(owner.left) || isWindowObject(owner.right);
+  }
+  if (typescriptSyntax.isPropertyAccessExpression(owner)) {
+    return WINDOW_NAME.test(owner.name.text) || (WINDOW_LINK_NAME.test(owner.name.text) && isWindowObject(owner.expression));
+  }
+  return typescriptSyntax.isIdentifier(owner) && (WINDOW_NAME.test(owner.text) || WINDOW_LINK_NAME.test(owner.text));
+}
+
+/**
+ * Collects the lines where every eval call and Function constructor takes only strings or substitution-free templates, and those
+ * that call eval on a window. Any other argument prevents the exemption even when a fixed call shares that line.
  *
  * @param syntax - Clean TypeScript syntax tree, or undefined to preserve text-based checks on missing or incompatible parses.
- * @returns 1-based line numbers eligible for the exemption, or empty when syntax is undefined or uses non-LF line breaks.
+ * @returns 1-based line numbers of both kinds, or empty sets when syntax is undefined or uses non-LF line breaks.
  */
-function fixedEvalCallLines(syntax: TsSourceFile | undefined): Set<number> {
+function findEvalCallLines(syntax: TsSourceFile | undefined): EvalCallLines {
   const fixed = new Set<number>();
   const dynamic = new Set<number>();
+  const onWindow = new Set<number>();
   // Keep text fallback when parser line boundaries differ from the LF-based finding locations.
   if (syntax === undefined || !/\b(?:eval|Function)\s*\(/.test(syntax.text) || /\r(?!\n)|[\u2028\u2029]/.test(syntax.text)) {
-    return fixed;
+    return { fixed, onWindow };
   }
   /**
    * Records fixed and dynamic calls in the supplied syntax subtree so a literal call cannot hide a dynamic call on the same line.
    *
    * @param node - AST node to inspect and traverse recursively.
-   * @returns Nothing. Adds each matching line number to the applicable enclosing `fixed` or `dynamic` set.
+   * @returns Nothing. Adds each matching line number to the applicable enclosing sets.
    */
   const visit = (node: TsNode): void => {
     if (typescriptSyntax.isCallExpression(node) || typescriptSyntax.isNewExpression(node)) {
@@ -409,12 +444,15 @@ function fixedEvalCallLines(syntax: TsSourceFile | undefined): Set<number> {
         const codeStrings = node.arguments ?? [];
         const isFixed = codeStrings.length > 0 && codeStrings.every(typescriptSyntax.isStringLiteralLike);
         (isFixed ? fixed : dynamic).add(line);
+        if (name.text === "eval" && typescriptSyntax.isPropertyAccessExpression(callee) && isWindowObject(callee.expression)) {
+          onWindow.add(line);
+        }
       }
     }
     node.forEachChild(visit);
   };
   syntax.forEachChild(visit);
-  return new Set([...fixed].filter((line) => !dynamic.has(line)));
+  return { fixed: new Set([...fixed].filter((line) => !dynamic.has(line))), onWindow };
 }
 
 /**
@@ -667,13 +705,16 @@ function hasKnownSanitizerOptions(options: TsExpression | undefined): boolean {
   });
 }
 
+// Names that keep a script or an event handler. `sanitize-html` reads `*` in an attribute name as any text, so `on*` keeps `onclick`.
+const UNSAFE_SANITIZER_NAME = /^(?:script|on[a-z]+|(?:o(?:n[a-z]*)?)?\*.*)$/i;
+
 /**
  * Reads the literal tag and attribute lists a sanitizer is allowed to retain.
  * @param entry - one option or a nested element of its allowlist
- * @returns True when every retained name is known and none is a script or an event handler.
+ * @returns True when every retained name is known and none is a script, an event handler or a pattern that can match one.
  */
 function literalSanitizerList(entry: TsExpression): boolean {
-  if (typescriptSyntax.isStringLiteralLike(entry)) return !/^(?:script|on[a-z]+|\*)$/i.test(entry.text);
+  if (typescriptSyntax.isStringLiteralLike(entry)) return !UNSAFE_SANITIZER_NAME.test(entry.text);
   if (typescriptSyntax.isArrayLiteralExpression(entry)) return entry.elements.every(literalSanitizerList);
   return typescriptSyntax.isObjectLiteralExpression(entry) && entry.properties.every(property =>
     typescriptSyntax.isPropertyAssignment(property) && !typescriptSyntax.isComputedPropertyName(property.name) && literalSanitizerList(property.initializer));
