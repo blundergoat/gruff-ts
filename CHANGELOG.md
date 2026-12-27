@@ -2,6 +2,10 @@
 
 ## v0.9.0 - 2026-12-27
 
+### Added
+
+- Enable `test-quality.discarded-check` to flag Vitest matcher methods that a test reads without calling, including awaited promise matchers.
+
 ### Changed
 
 - `init` now writes a smaller config that inherits rule defaults on upgrade. `init --force` keeps local ignores and overrides that differ from current defaults, and lists each setting it removes.

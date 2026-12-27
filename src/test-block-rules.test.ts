@@ -10,6 +10,49 @@ import { analyseTestBlock } from "./test-block-rules.ts";
 import { analyseFixture } from "./test-fixtures.ts";
 import type { Finding } from "./types.ts";
 
+// Exercise the public scan path with the same assertion import in both genuine and shadowed contexts.
+test("discarded Vitest matchers report their statement and exclude consumed or unrelated properties", () => {
+  const ruleId = "test-quality.discarded-check";
+  const source = [
+    'import { test as scenario, expect as check } from "vitest";',
+    'import { test } from "node:test";',
+    'scenario("bounds", () => {',
+    '  check(value).toBeNull;',
+    '  if (ready) check(value).not.toBeUndefined;',
+    '  check(value).toBeNull();',
+    '  check(value).to.be.ok;',
+    '  const matcher = check(value).toBeNull;',
+    '  function unused() { check(value).toBeNull; }',
+    '});',
+    'scenario("local", (check) => { check(value).toBeNull; });',
+    'test("foreign", () => { check(value).toBeNull; });',
+  ].join("\n");
+  const options = { fileName: "bounds.test.ts" };
+  const enabled = analyseFixture(source, { ...options, config: { rules: { [ruleId]: { enabled: true } } } });
+  assert.deepEqual(enabled.findings.filter(row => row.ruleId === ruleId).map(row => [row.symbol, row.line]), [["bounds", 4], ["bounds", 5]]);
+  assert.equal(analyseFixture(source, options).findings.some(row => row.ruleId === ruleId), false);
+});
+
+// Run real registrations beside local getters to guard both missed comparisons and false warnings.
+test("Vitest discarded matcher warnings follow runner variants, awaited reads and hoisted bindings", () => {
+  const ruleId = "test-quality.discarded-check";
+  const source = [
+    'import { test, expect as check } from "vitest";',
+    'test.each([1])("table", value => { (check(value).toMatchObject); });',
+    'test.only("exclusive", async () => { await (check(task).resolves.toHaveProperty); });',
+    'test.concurrent("concurrent", () => { check(handler).toHaveBeenCalledWith; });',
+    'test("options", { timeout: 40 }, () => { check(run).toThrowError; });',
+    'test("hoisted", () => { if (ready) { var check = () => ({ get toMatch() { throw Error(); } }); } check(value).toMatch; });',
+    'function local() { if (ready) { var test = register; } test.only("foreign", () => { check(x).toMatch; }); }',
+    'test("called", async () => { await (check(run).resolves.toHaveBeenCalled()); });',
+  ].join("\n");
+  const report = analyseFixture(source, { fileName: "variants.test.ts", config: { rules: { [ruleId]: { enabled: true } } } });
+  const findings = report.findings.filter(row => row.ruleId === ruleId);
+  assert.deepEqual(findings.map(row => [row.symbol, row.line, row.severity]), [
+    ["table", 2, "warning"], ["exclusive", 3, "warning"], ["concurrent", 4, "warning"], ["options", 5, "warning"],
+  ]);
+});
+
 test("Vitest reports each stable comparison once and ignores writes", () => {
   const report = analyseFixture(`import { test, expect, expect as check } from "vitest";
 test("writes", () => { expect(index++).toBe(index++); });

@@ -1578,8 +1578,9 @@ function analyseBlocks(file: SourceFile, source: string, codeSource: string, blo
   const shouldAnalyseParameterNaming = isAnyRuleEnabled(config, PARAMETER_NAMING_RULE_IDS);
   const shouldAnalyseTestQuality = isAnyRuleEnabled(config, TEST_QUALITY_RULE_IDS);
   const variantFindings: Finding[] = [];
-  const assertions = parsed && source.includes("vitest") && isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"])
-    ? analyseVitestRegistrations(file, parsed.sourceFile, codeSource, variantFindings, blocks)
+  const checkDiscarded = ruleEnabled(config, "test-quality.discarded-check");
+  const assertions = parsed && source.includes("vitest") && (checkDiscarded || isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"]))
+    ? analyseVitestRegistrations(file, parsed.sourceFile, codeSource, variantFindings, blocks, checkDiscarded)
     : undefined;
   for (const block of blocks) {
     let context: BlockRuleContext | undefined;

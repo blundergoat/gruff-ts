@@ -5,9 +5,10 @@
 import { createRequire } from "node:module";
 import type { CallExpression, Expression, Node, SourceFile as SyntaxFile } from "typescript";
 import { blockFinding, blockFindingWithMetadata, type BlockFindingArgs, type FunctionBlock, hasAssertion } from "./blocks.ts";
+import { isHoistedBinding, reportDiscardedMatchers } from "./discarded-matcher-rule.ts";
 import { type SourceFile } from "./discovery.ts";
 import { escapeRegex } from "./findings-helpers.ts";
-import { isImportedCalleeShadowed, statementBindsName } from "./security-flow-rules.ts";
+import { isImportedCalleeShadowed, recordHoistedVarBindings, statementBindsName } from "./security-flow-rules.ts";
 import { importAliases } from "./security-rubric-scopes.ts";
 import { pushStaticAnalysisRedundantTestFindings, type StaticAnalysisSourceContext } from "./static-analysis-redundant-rules.ts";
 import { countMatches, matchingCloseParen } from "./text-scans.ts";
@@ -169,9 +170,10 @@ type BoundAssertions = ReturnType<typeof vitestAssertions>;
  * @param code - masked source for the existing loop and assertion detectors
  * @param findings - findings for registrations outside the ordinary block scan
  * @param blocks - ordinary blocks with their original locations and symbols
+ * @param checkDiscarded - Whether to inspect standalone matcher reads in bound Vitest tests.
  * @returns Bound assertion inputs for the ordinary test checks.
  */
-export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile, code: string, findings: Finding[], blocks: FunctionBlock[]): Map<FunctionBlock, BoundAssertions> {
+export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile, code: string, findings: Finding[], blocks: FunctionBlock[], checkDiscarded = false): Map<FunctionBlock, BoundAssertions> {
   const ordinary = new Map<FunctionBlock, BoundAssertions>();
   const bindings = vitestBindings(source);
   if (bindings.runners.size === 0 && bindings.assertions.size === 0) return ordinary;
@@ -212,12 +214,18 @@ export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile,
    * @returns Nothing. Each call is checked once.
    */
   function visit(node: Node): void {
+    if (checkDiscarded && syntax.isVariableDeclarationList(node) && !(node.flags & syntax.NodeFlags.BlockScoped)) {
+      const scope = syntax.findAncestor(node.parent, parent => syntax.isFunctionLike(parent) || syntax.isClassStaticBlockDeclaration(parent) || syntax.isModuleBlock(parent)) ?? source;
+      recordHoistedVarBindings(node, scope, shadows);
+    }
     if (syntax.isVariableStatement(node)) extensions.push(node);
     // Save calls until fixture imports and aliases have been collected for the entire file.
     if (syntax.isCallExpression(node)) registrations.push(node);
     node.forEachChild(visit);
   }
   const registrations: CallExpression[] = [];
+  const shadows = new Map<string, Set<Node>>();
+  if (checkDiscarded) for (const name of [...bindings.assertions, ...bindings.runners]) shadows.set(name, new Set());
   const extensions: import("typescript").VariableStatement[] = [];
   source.forEachChild(visit);
   // Each successful pass adds a unique name and scope. Cycles without a runner remain unresolved.
@@ -229,7 +237,10 @@ export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile,
     }
   }
   // A registration inside a helper can use a fixture runner declared later in the file.
-  for (const call of registrations) checkRegistration(call);
+  for (const call of registrations) {
+    checkRegistration(call);
+    if (checkDiscarded) inspectDiscardedRegistration(call, bindings, shadows, file, findings);
+  }
   return ordinary;
 }
 
@@ -245,6 +256,37 @@ function registrationKind(target: Expression, bindings: VitestBindings): "plain"
     if (isVitestRunner(target, bindings)) return "variant";
   }
   return isRunnerFactory(target, "for", bindings) || isRunnerFactory(target, "extend", bindings) ? "variant" : undefined;
+}
+
+/**
+ * Resolve ordinary, extended and parameterized Vitest runners before assigning a discarded matcher to their callback.
+ * @param target - Invoked runner expression.
+ * @param bindings - Vitest runner imports and derived fixture bindings.
+ * @param shadows - Scopes with var declarations shadowing the runner binding.
+ * @returns Whether the registration belongs to a visible Vitest runner.
+ */
+function hasBoundVitestRunner(target: Expression, bindings: VitestBindings, shadows: ReadonlyMap<string, Set<Node>>): boolean {
+  if (syntax.isIdentifier(target)) return isVitestRunner(target, bindings) && !isHoistedBinding(target, shadows);
+  if (syntax.isCallExpression(target) && syntax.isPropertyAccessExpression(target.expression) && ["each", "for", "extend"].includes(target.expression.name.text)) {
+    return hasBoundVitestRunner(target.expression.expression, bindings, shadows);
+  }
+  return syntax.isPropertyAccessExpression(target) && ["only", "concurrent"].includes(target.name.text) && hasBoundVitestRunner(target.expression, bindings, shadows);
+}
+
+/**
+ * Find a discarded matcher inside a registered callback, including tests with an options argument.
+ * @param call - Candidate test invocation.
+ * @param bindings - Imported assertions and test runners visible in the file.
+ * @param shadows - Scopes that introduce a function-local var binding.
+ * @param file - Source file used for reporting.
+ * @param findings - Destination for recognized standalone matcher reads.
+ * @returns Nothing. Unrelated calls and registrations without a literal title are skipped.
+ */
+function inspectDiscardedRegistration(call: CallExpression, bindings: VitestBindings, shadows: ReadonlyMap<string, Set<Node>>, file: SourceFile, findings: Finding[]): void {
+  const title = call.arguments[0];
+  if (!title || !syntax.isStringLiteralLike(title) || !hasBoundVitestRunner(call.expression, bindings, shadows)) return;
+  const callback = call.arguments.slice(1, 3).find(arg => syntax.isArrowFunction(arg) || syntax.isFunctionExpression(arg));
+  if (callback) reportDiscardedMatchers(callback.body, bindings.assertions, shadows, title.text, file, findings);
 }
 
 // Provisional rule output gathered during a test-block walk. Built before the surrounding context

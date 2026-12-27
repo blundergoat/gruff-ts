@@ -2,7 +2,7 @@
 
 TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
 
-`gruff-ts` exposes 84 rules across 11 pillars. This list is maintained by hand
+`gruff-ts` exposes 85 rules across 11 pillars. This list is maintained by hand
 against the public rule catalogue used by `gruff-ts list-rules`; severity,
 confidence, thresholds, and option names are the defaults before project config
 overrides.
@@ -70,6 +70,7 @@ A rule's confidence follows its measured precision: high at an error-adjusted sc
 | `sensitive-data.pii-pattern` | high | too-few |
 | `sensitive-data.private-key` | high | too-few |
 | `test-quality.static-analysis-redundant-test` | high | unmeasured |
+| `test-quality.discarded-check` | high | unmeasured |
 | `test-quality.trivial-assertion` | high | unmeasured |
 | `test-quality.unused-mock` | medium | unmeasured |
 | `waste.broad-runtime-version` | medium | unmeasured |
@@ -98,7 +99,7 @@ security and sensitive-data rules skip test, fixture, and example paths (`test`,
 - security: 26
 - sensitive-data: 8
 - size: 3
-- test-quality: 6
+- test-quality: 7
 
 **Two bands for size and complexity.** Every `size.*` and `complexity.*` finding
 reports in one of two bands. Below 1.5x its limit, it reports as an `advisory`
@@ -229,6 +230,7 @@ Every sensitive-data rule skips test, fixture, and example paths (`test`, `tests
 
 ## Test Quality
 
+- `test-quality.discarded-check` (warning; high confidence; opt-in): Flags a known Vitest matcher method read as a standalone expression in a test without calling the matcher.
 - `test-quality.duplicate-test-body` (advisory; low confidence; default-on): Flags groups of three or more tests in one container whose normalized bodies match and have at least three statements, recommending labelled table-driven rows (disable with `rules.test-quality.duplicate-test-body.enabled: false`). Identifiers, operations, modifier/options values, whitespace-bearing strings, key/index literals, decorator arguments, and nested type/function/class declarations stay exact while `const` bindings normalize; separate suites, shorter bodies, pairs, and existing table tests stay quiet. Review each member before consolidating.
 - `test-quality.global-state-mutation` (warning; high confidence): Flags tests that leave process or global runtime state changed. Restore the same setting in the `finally` that covers the write, or in an `afterEach` registered for that test's suite or file.
 - `test-quality.loop-in-test` (advisory; medium confidence): Flags test-body loops whose assertions do not identify the failing iteration. This includes Vitest tests registered through `test.extend` or `test.for`. A message identifies the iteration when it names the loop variable or a value taken from it, including through destructuring, several `const` steps or a nested `for...of` over one of its lists.
