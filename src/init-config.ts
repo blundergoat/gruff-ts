@@ -139,9 +139,10 @@ function removeDefaults(fields: Record<string, unknown>, defaults: Record<string
     const child = objectValue(fields[key]);
     const inherited = objectValue(fallback);
     if (child && inherited) {
-      if (Object.keys(child).length === 0) removed.push(prefix + key);
+      if (Object.keys(child).length === 0 && prefix !== "rules.") removed.push(prefix + key);
       removeDefaults(child, inherited, removed, `${prefix}${key}.`);
-      if (Object.keys(child).length === 0) delete fields[key];
+      // Even an empty rule mapping masks that rule in a subsequently selected CLI profile.
+      if (Object.keys(child).length === 0 && prefix !== "rules.") delete fields[key];
     } else if (isDeepStrictEqual(fields[key], fallback)) {
       removed.push(prefix + key);
       delete fields[key];

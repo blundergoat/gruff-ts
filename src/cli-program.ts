@@ -3,7 +3,7 @@
 // Use analyse for individual findings, summary for overall patterns, and report for an artifact to share.
 // Machine-readable output carries the same run status that automation receives from the process.
 import { Command, Help, InvalidArgumentError } from "commander";
-import { readFileSync, readSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { cwd } from "node:process";
@@ -17,6 +17,7 @@ import { ConfigLoadError } from "./config-load-error.ts";
 import { loadConfig, minimumSeverityFor } from "./config.ts";
 import { VERSION } from "./constants.ts";
 import { startDashboard } from "./dashboard.ts";
+import { isScannableSourceFile } from "./discovery.ts";
 import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, resolveSizeCommit, type HookExitGate } from "./hook-contract.ts";
 import { promptYesNo, shouldPromptForInit, writeDefaultConfig } from "./init-config.ts";
 import { migrateConfigText } from "./migrate-config.ts";
@@ -158,7 +159,7 @@ function ansiEnabled(program: Command): boolean {
  * @returns The configured root Commander program with all subcommands registered.
  */
 export function buildProgram(runAnalyse: AnalyseRunner): Command {
-  const program = new Command();
+  const program = new BaselineCommand();
   configureRootProgram(program);
   registerAnalyseCommand(program, runAnalyse);
   registerCheckIgnoreCommand(program);
@@ -638,7 +639,7 @@ function initSuccessMessage(verb: "Wrote" | "Overwrote", configPath: string): st
     `${verb} ${configPath}`,
     "",
     "Next: generate an adoption baseline with:",
-    "  gruff-ts analyse . --generate-baseline --fail-on=none",
+    "  gruff-ts analyse . --generate-baseline",
     "Then gate new findings with:",
     "  gruff-ts analyse .",
   ].join("\n");
@@ -1429,10 +1430,32 @@ function baselineOption(baselineValue: unknown, context: NormalizeContext): Part
  * @returns `{ generateBaseline }` with the given string path or `DEFAULT_BASELINE` for `true`, or an empty object otherwise.
  */
 function generateBaselineOption(rawOptions: Record<string, unknown>): Partial<Pick<AnalysisOptions, "generateBaseline" | "isDefaultBaselineDestination">> {
-  if (typeof rawOptions.generateBaseline === "string") {
+  if (typeof rawOptions.generateBaseline === "string" && rawOptions.generateBaseline !== "") {
     return { generateBaseline: rawOptions.generateBaseline };
   }
-  return rawOptions.generateBaseline === true ? { generateBaseline: DEFAULT_BASELINE, isDefaultBaselineDestination: true } : {};
+  return rawOptions.generateBaseline === true || rawOptions.generateBaseline === ""
+    ? { generateBaseline: DEFAULT_BASELINE, isDefaultBaselineDestination: true } : {};
+}
+
+/** Keeps positional scan inputs out of Commander's optional baseline destination. */
+class BaselineCommand extends Command {
+  /**
+   * Bind a bare save flag before Commander can consume the next source path. A separate JSON name and =PATH remain destinations.
+   * @param argv - command tokens before option parsing
+   * @returns Commander's parsed operands and unrecognized options for the subcommand.
+   */
+  override parseOptions(argv: string[]): ReturnType<Command["parseOptions"]> {
+    const tokens = [...argv];
+    for (let index = 0; index < tokens.length && tokens[index] !== "--"; index++) {
+      const next = tokens[index + 1];
+      if (tokens[index] !== "--generate-baseline" || !next || next.startsWith("-")) continue;
+      const sourceFile = !next.toLowerCase().endsWith(".json") && isScannableSourceFile(next);
+      if (sourceFile || (existsSync(next) && statSync(next, { throwIfNoEntry: false })?.isDirectory())) {
+        tokens[index] = "--generate-baseline=";
+      }
+    }
+    return super.parseOptions(tokens);
+  }
 }
 
 /**

@@ -102,7 +102,7 @@ function generateBaselineResult(projectRoot: string, options: AnalysisOptions, f
   requireOverwritableDefaultPath(baselinePath, options.shouldForceBaselineOverwrite === true);
   const migratePath = options.migrateBaseline;
   const check = coverage && !options.shouldForceBaselineOverwrite
-    ? (rows: BaselineEntry[]) => checkReplacement(baselinePath, options, rows, coverage)
+    ? (rows: BaselineEntry[]) => checkReplacement(baselinePath, options, rows, coverage, coversWholeProject(projectRoot, options.paths))
     : undefined;
   const written = migratePath
     ? migrateBaseline(absolutize(projectRoot, migratePath), baselinePath, findings, declarationPosition, check)

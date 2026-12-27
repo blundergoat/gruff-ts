@@ -362,11 +362,22 @@ test("global-state-mutation accepts a restore that runs even when an assertion f
    * @param hooks - code before the test in the same file
    * @returns True when the rule reports the test
    */
-  const isReported = (body: string, hooks = ""): boolean => ruleIds(analyseTestCallback(body, SOURCE_FILE.displayPath, "fixture", hooks)).includes("test-quality.global-state-mutation");
+  const isReported = (body: string, hooks = ""): boolean => {
+    const source = hooks + "\ntest('fixture', () => { " + body + " });";
+    return analyseFixture(source, { fileName: "cleanup.test.ts" }).findings.some(finding => finding.ruleId === "test-quality.global-state-mutation" && finding.symbol === "fixture");
+  };
   const setMode = "process.env.MODE = 'test'; ";
   assert.deepEqual([
+    isReported(`(() => { ${setMode} })();`),
+    isReported(`new Promise(resolve => { ${setMode} resolve(); });`),
+    isReported(`new Promise(() => { ${setMode} });`, "class Promise { constructor(executor) {} }"),
+    isReported(`const unused = () => { ${setMode} };`),
+    isReported(`(function* () { ${setMode} })();`),
+    isReported(`try { (() => { ${setMode} })(); } finally { delete process.env.MODE; }`),
+  ], [true, true, false, false, false, false]);
+  assert.deepEqual([
     isReported(`${setMode}try { assert.ok(run()); } finally { process.env.MODE = saved; }`),
-    isReported(`${setMode}try { assert.ok(run()); } finally { for (const key of keys) { process.env[key] = saved[key]; } }`),
+    isReported(`${setMode}try { assert.ok(run()); } finally { process.env = saved; }`),
     isReported(`${setMode}assert.ok(run());`, "afterEach(() => { delete process.env.MODE; });\n"),
     isReported(`${setMode}assert.ok(run());`, "afterEach(async ({ page }) => { await page.close(); delete process.env.MODE; });\n"),
     isReported("assert.ok(process.env.MODE === 'test');"),
@@ -377,7 +388,13 @@ test("global-state-mutation accepts a restore that runs even when an assertion f
     isReported(`${setMode}try { assert.ok(run()); } finally { delete process.env.MODE_NAME; }`),
     isReported("Date.now = () => 0; assert.ok(run());", "afterEach(() => { process.env = saved; });\n"),
     isReported(`${setMode}assert.ok(run());`, "afterEach(stopServer)\n"),
-  ], [true, true, true, true]);
+    isReported(`${setMode}assert.ok(run());`, "afterEach(() => { assert.ok(process.env.MODE); });"),
+    isReported(`${setMode}assert.ok(run());`, "describe('another suite', () => { afterEach(() => { delete process.env.MODE; }); });"),
+    isReported(`${setMode}assert.ok(run());`, "function unused() { afterEach(() => { delete process.env.MODE; }); }"),
+    isReported(`try { assert.ok(run()); } finally { delete process.env.MODE; } ${setMode}`),
+    isReported(`${setMode}try { assert.ok(run()); } finally { for (const key of keys) { process.env[key] = saved[key]; } }`),
+    isReported("try { assert.ok(run()); } finally { delete process.env.MODE; process.env.MODE = 'later'; }"),
+  ], [true, true, true, true, true, true, true, true, true, true]);
 });
 
 test("an unlabeled loop with a should.be assertion still reports loop-in-test", () => {

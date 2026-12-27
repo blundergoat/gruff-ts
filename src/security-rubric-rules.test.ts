@@ -708,6 +708,9 @@ test("unpinned-action skips the owner that package.json names and still reports 
     ["https://github.com/acme/tool", ["acme-tools/setup"]],
     [{ type: "git", url: "git+ssh://git@github.com/acme/tool.git" }, ["acme-tools/setup"]],
     ["github:acme/tool", ["acme-tools/setup"]],
+    ["git@github.com:acme/tool.git", ["acme-tools/setup"]],
+    ["https://not-github.com/acme/tool", ["Acme/shared", "acme-tools/setup"]],
+    ["https://example.org/github.com/acme/tool", ["Acme/shared", "acme-tools/setup"]],
     ["acme/tool", ["acme-tools/setup"]],
     ["https://gitlab.com/acme/tool", ["Acme/shared", "acme-tools/setup"]],
     ["gitlab:acme/tool", ["Acme/shared", "acme-tools/setup"]],
@@ -755,6 +758,9 @@ export function show(target: HTMLElement, html: string): void {
   target.innerHTML = DOMPurify.sanitize(html, { ADD_TAGS: ["script"] }); // fires
   target.innerHTML = DOMPurify.sanitize(html, { ADD_TAGS: ["iframe"], FORBID_TAGS: ["script"] });
   target.innerHTML = sanitizeHtml(html, { allowedTags: ["b"], nonTextTags: ["style", "script"] });
+  target.innerHTML = sanitizeHtml(html, options); // fires
+  target.innerHTML = DOMPurify.sanitize(html, { ...options }); // fires
+  target.innerHTML = sanitizeHtml(html, { allowedTags: permittedTags }); // fires
 }
 `;
   assert.deepEqual(ruleLines(analyseFixture(source), "security.inner-html"), firingLines(source));

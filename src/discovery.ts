@@ -229,7 +229,7 @@ function pushSourceFile(projectRoot: string, absolutePath: string, files: Source
  * @param absolutePath - candidate file path whose extension and basename are checked against script and text allowlists
  * @returns true when the file matches a supported script, text, or secret-file allowlist entry
  */
-function isScannableSourceFile(absolutePath: string): boolean {
+export function isScannableSourceFile(absolutePath: string): boolean {
   const name = basename(absolutePath);
   const isText = TEXT_FILE_EXTENSIONS.includes(extname(absolutePath).slice(1).toLowerCase()) || name.startsWith(".env") || EXACT_SECRET_TEXT_FILES.includes(name);
   return isScriptFile(absolutePath) || isText;

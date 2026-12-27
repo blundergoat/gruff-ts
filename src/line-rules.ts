@@ -641,7 +641,7 @@ function isSanitizedMarkup(expression: TsExpression): boolean {
  * @returns True for `DOMPurify.sanitize(html)` and `sanitizeHtml(html)` when the import is visible at the call and no option lets scripts through.
  */
 function isSanitizerCall(expression: TsExpression): boolean {
-  if (!typescriptSyntax.isCallExpression(expression) || allowsScripts(expression.arguments[1])) return false;
+  if (!typescriptSyntax.isCallExpression(expression) || !hasKnownSanitizerOptions(expression.arguments[1])) return false;
   const callee = expression.expression;
   const binding = typescriptSyntax.isPropertyAccessExpression(callee) && callee.name.text === "sanitize" ? callee.expression : callee;
   if (!typescriptSyntax.isIdentifier(binding)) return false;
@@ -652,14 +652,31 @@ function isSanitizerCall(expression: TsExpression): boolean {
 }
 
 /**
- * Check sanitizer options for one that lets every tag, a script or an event handler through.
+ * Require a readable set of sanitizer options before crediting the call.
  * @param options - Second argument of the sanitizer call, if any.
- * @returns True for `{ allowedTags: false }` or `{ ADD_TAGS: ["script"] }`. Options that the call only names count as safe.
+ * @returns True for the default options and known literal lists that exclude scripts and event handlers.
  */
-function allowsScripts(options: TsExpression | undefined): boolean {
-  return options !== undefined && typescriptSyntax.isObjectLiteralExpression(options) && options.properties.some((option) =>
-    typescriptSyntax.isPropertyAssignment(option) && SANITIZER_ALLOW_OPTION.test(option.name.getText())
-    && /^false$|["'](?:script|on[a-z]+)["']/i.test(option.initializer.getText()));
+function hasKnownSanitizerOptions(options: TsExpression | undefined): boolean {
+  if (!options) return true;
+  if (!typescriptSyntax.isObjectLiteralExpression(options)) return false;
+  return options.properties.every(option => {
+    if (!typescriptSyntax.isPropertyAssignment(option) || typescriptSyntax.isComputedPropertyName(option.name)) return false;
+    const key = option.name.getText().replace(/^["']|["']$/g, "");
+    if (["FORBID_TAGS", "FORBID_ATTR", "nonTextTags"].includes(key)) return true;
+    return SANITIZER_ALLOW_OPTION.test(key) && literalSanitizerList(option.initializer);
+  });
+}
+
+/**
+ * Reads the literal tag and attribute lists a sanitizer is allowed to retain.
+ * @param entry - one option or a nested element of its allowlist
+ * @returns True when every retained name is known and none is a script or an event handler.
+ */
+function literalSanitizerList(entry: TsExpression): boolean {
+  if (typescriptSyntax.isStringLiteralLike(entry)) return !/^(?:script|on[a-z]+|\*)$/i.test(entry.text);
+  if (typescriptSyntax.isArrayLiteralExpression(entry)) return entry.elements.every(literalSanitizerList);
+  return typescriptSyntax.isObjectLiteralExpression(entry) && entry.properties.every(property =>
+    typescriptSyntax.isPropertyAssignment(property) && !typescriptSyntax.isComputedPropertyName(property.name) && literalSanitizerList(property.initializer));
 }
 
 /**

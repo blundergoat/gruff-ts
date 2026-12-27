@@ -108,7 +108,6 @@ interface BaselineDocument {
  */
 export function writeBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver, check?: (rows: BaselineEntry[]) => void): number {
   const document = baselineDocument(findings, declarationPosition);
-  check?.(document.occurrences);
   try {
     // Stage beside the writable target so refreshing a shared symlink keeps the link and the target's permission bits.
     const entry = lstatSync(path, { throwIfNoEntry: false });
@@ -118,6 +117,7 @@ export function writeBaseline(path: string, findings: Finding[], declarationPosi
       if (!previous.isFile()) throw new BaselineFileError(`baseline ${path} is not a regular file`);
       accessSync(target, constants.W_OK);
     }
+    check?.(document.occurrences);
     const temporaryDirectory = mkdtempSync(join(dirname(target), ".gruff-baseline-"));
     try {
       const temporaryPath = join(temporaryDirectory, "baseline.json");

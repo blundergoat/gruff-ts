@@ -35,7 +35,7 @@
 - `docs.stale-param-tag` now accepts a tag for another overload's parameter, for a destructured key or for TypeScript's `this`. `docs.missing-param-tag` no longer asks for a tag on `this`.
 - Findings on a class method now point at the method. A decorated field directly above it, such as `@Input() data = [];`, used to pull the line up. Line-based fingerprints of these findings change.
 - `waste.unused-import` no longer reports `h`, `Fragment` or an `@jsx` function that JSX in the file uses.
-- `test-quality.global-state-mutation` now accepts a value that the test restores in `finally` or an after-hook.
+- `test-quality.global-state-mutation` now accepts a value that the test restores in a covering `finally` or a registered `afterEach` in its suite or file.
 - `modernisation.tsconfig-strict-disabled` knows that TypeScript 6 turns `strict` on by default. The three `tsconfig` checks skip solution files, which only list other projects.
 - `security.url-dependency` no longer reports a `file:` folder inside the project. Archives and folders outside it still report.
 - `security.new-function` no longer reports fixed text, `security.eval-call` no longer reports `page.$eval`, and `security.sql-concatenation` accepts a statement that inserts only names quoted by a helper such as `escapeId(table)`.

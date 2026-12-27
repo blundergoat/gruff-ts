@@ -7,7 +7,8 @@ import type { CallExpression, Expression, Node, SourceFile as SyntaxFile } from 
 import { blockFinding, blockFindingWithMetadata, type BlockFindingArgs, type FunctionBlock, hasAssertion } from "./blocks.ts";
 import { type SourceFile } from "./discovery.ts";
 import { escapeRegex } from "./findings-helpers.ts";
-import { isImportedCalleeShadowed } from "./security-flow-rules.ts";
+import { isImportedCalleeShadowed, statementBindsName } from "./security-flow-rules.ts";
+import { importAliases } from "./security-rubric-scopes.ts";
 import { pushStaticAnalysisRedundantTestFindings, type StaticAnalysisSourceContext } from "./static-analysis-redundant-rules.ts";
 import { countMatches, matchingCloseParen } from "./text-scans.ts";
 import type { Finding, Severity } from "./types.ts";
@@ -269,7 +270,7 @@ export function analyseTestBlock(file: SourceFile, block: FunctionBlock, finding
   const sourceContext = staticContext ?? { source: block.body, codeSource: block.codeBody, startLine: block.startLine };
   analyseAssertionQuality(file, block, body, sourceContext, findings, assertions?.selfComparison);
   analyseMockQuality(file, block, body, findings);
-  analyseGlobalStateMutation(file, block, sourceContext.codeSource, findings);
+  analyseGlobalStateMutation(file, block, findings);
   analyseTestStructureChecks(file, block, assertions?.structureBody ?? body, findings);
 }
 
@@ -340,12 +341,11 @@ function analyseMockQuality(file: SourceFile, block: FunctionBlock, body: string
  *
  * @param file - source file used to locate the warning
  * @param block - test block used to anchor and name the warning, and whose masked body is checked for assignments
- * @param fileCode - masked source of the whole file, whose after-hooks may restore the state
  * @param findings - caller's list that receives the warning when a mutation matches
  * @returns Nothing. On a match, appends a stable test-quality.global-state-mutation warning for the supplied file and block to findings.
  */
-function analyseGlobalStateMutation(file: SourceFile, block: FunctionBlock, fileCode: string, findings: Finding[]): void {
-  if (hasGlobalStateMutation(block.codeBody, fileCode)) {
+function analyseGlobalStateMutation(file: SourceFile, block: FunctionBlock, findings: Finding[]): void {
+  if (hasGlobalStateMutation(block)) {
     findings.push(blockFinding({ ruleId: "test-quality.global-state-mutation", message: `Test \`${block.name}\` mutates global process or runtime state.`, file, block, severity: "warning", pillar: "test-quality" }));
   }
 }
@@ -928,39 +928,151 @@ function unusedMockVariables(source: string): string[] {
   return names;
 }
 
-// Shared state a test can replace, written as a name so a write and its restore can be compared.
-const GLOBAL_STATE_NAME = /\b(?:process\.env\.\w+|globalThis\.[\w$]+|Date\.now|Math\.random)(?![\w$])/g;
+const GLOBAL_STATE_WRITE = /\b(?:process\.env\.\w+|globalThis\.[\w$]+|Date\.now|Math\.random)\s*=(?!=|>)/;
 
 /**
- * Checks whether a test assigns to process.env, globalThis, Date.now or Math.random without putting the value back.
- * A restore counts in a `finally` block of the test or an after-hook of its file, because both run when an assertion fails. A plain last statement does not.
- *
- * @param body - masked test body scanned for shared-state assignments
- * @param fileCode - masked source of the whole file, read for after-hooks
- * @returns True when no cleanup names one of the assigned targets, or the whole environment for a `process.env` target.
+ * Names the shared setting that a write can change.
+ * @param node - assignment or delete target
+ * @returns The shared property name when the source identifies it.
  */
-function hasGlobalStateMutation(body: string, fileCode: string): boolean {
-  const assigned = [...body.matchAll(GLOBAL_STATE_NAME)].filter((match) => /^\s*=(?!=)/.test(body.slice(match.index + match[0].length))).map((match) => match[0]);
-  if (assigned.length === 0) {
-    return false;
-  }
-  const cleanup = cleanupCode(body, /\bfinally\s*\{/g, matchingCloseBrace) + cleanupCode(fileCode, /\bafter(?:Each|All)?\s*\(/g, matchingCloseParen);
-  const restored = new Set<string>(cleanup.match(GLOBAL_STATE_NAME));
-  const restoresEnvironment = /\bprocess\.env(?![\w$]|\s*\.)/.test(cleanup);
-  return assigned.some((name) => !restored.has(name) && !(restoresEnvironment && name.startsWith("process.env.")));
+function stateName(node: Expression): string | undefined {
+  if (!syntax.isPropertyAccessExpression(node)) return undefined;
+  const owner = node.expression;
+  if (syntax.isPropertyAccessExpression(owner) && syntax.isIdentifier(owner.expression) && owner.expression.text === "process" && owner.name.text === "env") return 'process.env.' + node.name.text;
+  if (!syntax.isIdentifier(owner)) return undefined;
+  const name = owner.text + '.' + node.name.text;
+  return owner.text === "globalThis" || ["process.env", "Math.random", "Date.now"].includes(name) ? name : undefined;
 }
 
 /**
- * Joins the text inside every bracket a pattern opens, such as the block of a `finally` or the arguments of an `afterEach`.
- *
- * @param source - masked source to search
- * @param opener - global pattern that ends on the opening bracket
- * @param closingIndex - finds the bracket that closes the one at an index
- * @returns Text of those parts, without any whose bracket never closes.
+ * Looks only at direct cleanup statements, because a nested function or conditional might never run.
+ * @param body - callback body or finally block
+ * @returns Shared properties explicitly deleted or assigned a saved value.
  */
-function cleanupCode(source: string, opener: RegExp, closingIndex: (source: string, open: number) => number | undefined): string {
-  return [...source.matchAll(opener)].map((match) => {
-    const open = match.index + match[0].length - 1;
-    return source.slice(open, closingIndex(source, open) ?? open);
-  }).join("\n");
+function restoredState(body: Node): Set<string> {
+  const expressions = syntax.isBlock(body)
+    ? body.statements.filter(syntax.isExpressionStatement).map(statement => statement.expression)
+    : [body];
+  return new Set(expressions.map(resetName).filter((name): name is string => name !== undefined));
+}
+
+/**
+ * Identifies the target of a delete or assignment from a saved value.
+ * @param expression - proposed restoration expression
+ * @returns Its known state name, if the expression performs a reset.
+ */
+function resetName(expression: Node): string | undefined {
+  if (syntax.isDeleteExpression(expression)) return stateName(expression.expression);
+  if (!syntax.isBinaryExpression(expression) || expression.operatorToken.kind !== syntax.SyntaxKind.EqualsToken) return undefined;
+  const saved = expression.right;
+  return syntax.isIdentifier(saved) || syntax.isPropertyAccessExpression(saved) || syntax.isElementAccessExpression(saved) ? stateName(expression.left) : undefined;
+}
+
+/**
+ * Identifies the lexical scope where a suite actually registers its hooks.
+ * @param scope - syntax ancestor of a test
+ * @returns The file or suite's direct statements, because a hook registered in a sibling suite cannot protect this test.
+ */
+function suiteStatements(scope: Node): readonly import("typescript").Statement[] {
+  if (syntax.isSourceFile(scope)) return scope.statements;
+  if (!syntax.isBlock(scope) || !syntax.isFunctionLike(scope.parent)) return [];
+  const registration = scope.parent.parent;
+  return syntax.isCallExpression(registration) && /^(?:describe|suite|context)(?:\.(?:only|skip))?$/.test(registration.expression.getText()) ? scope.statements : [];
+}
+
+/**
+ * Searches each enclosing suite because nested tests also run their parent suites' per-test hooks.
+ * @param callback - test function whose registration determines the suite
+ * @returns Names directly reset by a registered afterEach hook.
+ */
+function registeredRestorations(callback: Node): Set<string> {
+  const restored = new Set<string>();
+  for (let scope: Node | undefined = callback.parent; scope; scope = scope.parent) {
+    for (const statement of suiteStatements(scope)) {
+      if (!syntax.isExpressionStatement(statement) || !syntax.isCallExpression(statement.expression)) continue;
+      const call = statement.expression;
+      if (!syntax.isIdentifier(call.expression) || call.expression.text !== "afterEach" || isImportedCalleeShadowed(call, "afterEach")) continue;
+      const hook = call.arguments[0];
+      if (hook && (syntax.isArrowFunction(hook) || syntax.isFunctionExpression(hook))) {
+        for (const name of restoredState(hook.body)) restored.add(name);
+      }
+    }
+  }
+  return restored;
+}
+
+/**
+ * Walks the write's enclosing statements because a finally before an unrelated write cannot restore it.
+ * @param write - assignment in the test
+ * @param name - shared property being assigned
+ * @param callback - test callback that bounds the walk
+ * @param hooks - names restored by per-test hooks
+ * @returns True if this occurrence has a matching cleanup.
+ */
+function writeIsRestored(write: import("typescript").BinaryExpression, name: string, callback: Node, hooks: Set<string>): boolean {
+  /**
+   * Checks a cleanup for an exact property or a saved copy of the environment.
+   * @param names - settings restored at one site
+   * @returns True when cleanup includes this write.
+   */
+  const covers = (names: Set<string>): boolean => names.has(name) || (name.startsWith("process.env.") && names.has("process.env"));
+  if (covers(hooks)) return true;
+  for (let node: Node = write; node !== callback; node = node.parent) {
+    if (syntax.isTryStatement(node.parent) && node.parent.finallyBlock) {
+      const cleanup = node.parent.finallyBlock;
+      const protectedWrite = node === cleanup
+        ? write.parent.parent === cleanup && resetName(write) === name
+        : covers(restoredState(cleanup));
+      if (protectedWrite) return true;
+    }
+    // An assignment immediately followed by try has no intervening statement that could skip its finally.
+    if (syntax.isExpressionStatement(node) && node.expression === write && syntax.isBlock(node.parent)) {
+      const next = node.parent.statements[node.parent.statements.indexOf(node) + 1];
+      if (next && syntax.isTryStatement(next) && next.finallyBlock && covers(restoredState(next.finallyBlock))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks the callback's own assignments against the cleanup that runs for the test.
+ * @param block - test callback and its masked source
+ * @returns True when a shared property assignment lacks a matching per-test restoration.
+ */
+function hasGlobalStateMutation(block: FunctionBlock): boolean {
+  if (!GLOBAL_STATE_WRITE.test(block.codeBody)) return false;
+  const callback = block.callableNode;
+  if (!callback || !(syntax.isArrowFunction(callback) || syntax.isFunctionExpression(callback))) return true;
+  const hooks = registeredRestorations(callback);
+  /**
+   * Stops at the first write that the test leaves behind.
+   * @param node - syntax subtree in the test
+   * @returns True for an unprotected write or undefined to continue the walk.
+   */
+  const unprotected = (node: Node): true | undefined => {
+    if (syntax.isFunctionLike(node) && !runsInsideTest(node)) return undefined;
+    if (syntax.isBinaryExpression(node) && node.operatorToken.kind === syntax.SyntaxKind.EqualsToken) {
+      const name = stateName(node.left);
+      if (name && !writeIsRestored(node, name, callback, hooks)) return true;
+    }
+    return node.forEachChild(unprotected);
+  };
+  return unprotected(callback.body) ?? false;
+}
+
+/**
+ * Identify a nested function whose caller runs it immediately. Merely constructing a generator leaves its body dormant.
+ * @param node - nested function-like syntax
+ * @returns True for a directly invoked function or the executor passed to the built-in Promise constructor.
+ */
+function runsInsideTest(node: Node): boolean {
+  if (!(syntax.isArrowFunction(node) || syntax.isFunctionExpression(node)) || node.asteriskToken) return false;
+  let callable: Node = node;
+  while (syntax.isParenthesizedExpression(callable.parent)) callable = callable.parent;
+  const parent = callable.parent;
+  if (syntax.isCallExpression(parent)) return parent.expression === callable;
+  if (!syntax.isNewExpression(parent) || parent.arguments?.[0] !== callable || !syntax.isIdentifier(parent.expression) || parent.expression.text !== "Promise") return false;
+  const source = parent.getSourceFile();
+  return !isImportedCalleeShadowed(parent, "Promise") && !source.statements.some(statement => statementBindsName(statement, "Promise"))
+    && !importAliases(source).has("Promise");
 }

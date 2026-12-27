@@ -538,6 +538,16 @@ test("summary and analyse keep bare and typed baseline destinations distinct bel
      */
     const run = (...args: string[]) => spawnSync(join(REPO_ROOT, "bin/gruff-ts"), [...args, "--no-config", "--fail-on=advisory"], { cwd, encoding: "utf8" });
     const name = "gruff-baseline.json";
+    writeFileSync(join(cwd, "settings.yaml"), "workers: 2\n");
+    for (const command of ["analyse", "summary"]) {
+      for (const operands of [["--generate-baseline", "settings.yaml"], ["settings.yaml", "--generate-baseline"]]) {
+        const saved = run(command, "--force", ...operands);
+        assert.equal(saved.status, 0, saved.stderr);
+        assert.match(saved.stdout, /Baseline saved to gruff-baseline\.json/);
+        assert.equal(readFileSync(join(cwd, "settings.yaml"), "utf8"), "workers: 2\n");
+        assert.ok(!existsSync(join(cwd, name)));
+      }
+    }
     const bare = run("summary", ".", "--generate-baseline");
     assert.equal(bare.status, 0, bare.stderr);
     assert.match(bare.stdout, /Baseline saved to gruff-baseline.json \([1-9]\d* accepted, 0 sensitive, 0 with #\)/);
@@ -625,7 +635,35 @@ test("a looser CLI profile cannot discard a finding still reported by the projec
     const narrowed = analyse({ ...save, profile: "./loose.yaml" });
     assert.match(narrowed.diagnostics[0]?.message ?? "", /unchecked reviews.*--force/);
     assert.deepEqual(readFileSync(path), before);
+    writeFileSync(".gruff-ts.yaml", readFileSync(".gruff-ts.yaml", "utf8") + "deepScanBudget:\n  enabled: true\n  maxLines: 1\n  maxBytes: 99\n");
+    writeFileSync("override.yaml", "schemaVersion: gruff-ts.config.v0.1\nprofile: ./loose.yaml\n");
+    const bounded = analyse({ ...save, config: "override.yaml" });
+    assert.match(bounded.diagnostics.find((note) => note.invalidatesRun !== false)?.message ?? "", /unchecked reviews.*--force/);
+    assert.deepEqual(readFileSync(path), before);
     assert.equal(analyse({ ...save, profile: "./loose.yaml", shouldForceBaselineOverwrite: true }).baseline?.generated, true);
+  } finally {
+    chdir(previous);
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("saving one module cannot retire a whole-project concentration review", () => {
+  const project = mkdtempSync(join(tmpdir(), "gruff-ts-module-review-"));
+  const previous = cwd();
+  try {
+    writeFixtureFiles(project, {
+      "large.ts": Array.from({ length: 92 }, (_, index) => `export const value${index} = ${index};\n`).join(""),
+      "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n", "c.ts": "export const c = 1;\n",
+    });
+    chdir(project);
+    const execution = { securityProfile: false, includeRules: ["design.large-module-concentration"], excludeRules: [], includePillars: [], excludePillars: [] };
+    const save = { ...baselineRoundTripOptions(), execution, generateBaseline: "reviews.json" };
+    const initial = analyse(save);
+    assert.equal(initial.findings.length, 1);
+    const reviewed = readFileSync(save.generateBaseline);
+    const partial = analyse({ ...save, paths: ["large.ts"] });
+    assert.match(partial.diagnostics[0]?.message ?? "", /unchecked reviews.*--force/);
+    assert.deepEqual(readFileSync(save.generateBaseline), reviewed);
   } finally {
     chdir(previous);
     rmSync(project, { recursive: true, force: true });

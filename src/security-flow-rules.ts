@@ -1050,7 +1050,7 @@ function loopOrCatchBindsName(node: TsNode, name: string): boolean {
  * @param name - identifier name tested against the statement's runtime bindings
  * @returns True if statement declares a runtime binding matching name; otherwise false.
  */
-function statementBindsName(statement: import("typescript").Statement, name: string): boolean {
+export function statementBindsName(statement: import("typescript").Statement, name: string): boolean {
   if (typescriptSyntax.isVariableStatement(statement)) {
     return variableDeclarationListBindsName(statement.declarationList, name);
   }

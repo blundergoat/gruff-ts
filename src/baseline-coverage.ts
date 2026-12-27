@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { BaselineFileError, readBaselineDocument, sameInode, type BaselineEntry } from "./baseline-file.ts";
 import { loadConfig, ruleEnabled } from "./config.ts";
+import { LARGE_MODULE_CONCENTRATION_RULE_ID } from "./project-rules.ts";
 import type { SourceDiscoveryResult } from "./discovery.ts";
 import type { AnalysisOptions, AnalysisReport, Config, Finding, RunDiagnostic } from "./types.ts";
 
@@ -22,10 +23,11 @@ export interface BaselineCoverage {
  * @param options - requested paths and temporary overrides
  * @param rows - the occurrences the normal or migration writer would persist
  * @param coverage - discovery and settings of this run
+ * @param wholeProject - whether a project-wide concentration result can be retired
  * @returns Nothing. Checks the previous baseline without changing it.
  * @throws {BaselineFileError} If the run would discard unchecked reviews.
  */
-export function checkReplacement(path: string, options: AnalysisOptions, rows: BaselineEntry[], coverage: BaselineCoverage): void {
+export function checkReplacement(path: string, options: AnalysisOptions, rows: BaselineEntry[], coverage: BaselineCoverage, wholeProject: boolean): void {
   if (!existsSync(path)) return;
   const previous = readBaselineDocument(path);
   const current = new Map(rows.map((row) => [row.identity, row.count]));
@@ -35,19 +37,19 @@ export function checkReplacement(path: string, options: AnalysisOptions, rows: B
   const { projectRoot, discovery, diagnostics, unreadablePaths } = coverage;
   const scanned = new Set(discovery.files.map((file) => file.displayPath));
   for (const file of unreadablePaths) scanned.delete(file);
-  for (const diagnostic of diagnostics) {
-    if (diagnostic.diagnosticType === "bounded-deep-scan" && diagnostic.filePath) scanned.delete(diagnostic.filePath);
-  }
   const { execution: _filters, profile: _profile, ...configured } = options;
   const overridden = options.config !== undefined || options.shouldSkipConfig;
   const normal = overridden || options.profile !== undefined ? projectCounts(options, coverage.analyse) : undefined;
-  const settings = { ...coverage, path, scanned, configured: loadConfig(projectRoot, configured), overridden };
+  for (const diagnostic of [...diagnostics, ...(normal?.diagnostics ?? [])]) {
+    if (diagnostic.diagnosticType === "bounded-deep-scan" && diagnostic.filePath) scanned.delete(diagnostic.filePath);
+  }
+  const settings = { ...coverage, path, scanned, configured: loadConfig(projectRoot, configured), overridden, wholeProject };
   let unchecked = 0;
   for (const row of lost) {
     const retainedCount = current.get(row.identity) ?? 0;
     const loss = row.count - retainedCount;
     // A skipped file or rule protects the full decrease. Otherwise protect only occurrences the project still reports above the retained count.
-    unchecked += unverified(row, settings) ? loss : Math.min(loss, Math.max(0, (normal?.get(row.identity) ?? 0) - retainedCount));
+    unchecked += unverified(row, settings) ? loss : Math.min(loss, Math.max(0, (normal?.counts.get(row.identity) ?? 0) - retainedCount));
   }
   if (unchecked > 0) {
     throw new BaselineFileError(`Refusing to drop ${unchecked} unchecked reviews from ${path}. Rerun the full scan or use --force.`);
@@ -60,18 +62,28 @@ export function checkReplacement(path: string, options: AnalysisOptions, rows: B
  * @param run - project settings before and after filters, plus paths checked in full
  * @returns true for unresolved coverage, including a parent review outside a nested project
  */
-function unverified(row: BaselineEntry, run: BaselineCoverage & { path: string; configured: Config; overridden: boolean; scanned: Set<string> }): boolean {
+function unverified(row: BaselineEntry, run: BaselineCoverage & { path: string; configured: Config; overridden: boolean; scanned: Set<string>; wholeProject: boolean }): boolean {
   const { path, ruleId } = row;
   if (!path || !ruleId) return true;
   const projectRule = ruleId === "docs.missing-readme";
   if (!projectRule && ancestorCopy(run.projectRoot, run.path, path)) return true;
   if (!projectRule && !existsSync(join(run.projectRoot, path))) return false;
   const active = ruleEnabled(run.config, ruleId);
-  if (!run.overridden) {
-    if (!active && !ruleEnabled(run.configured, ruleId)) return false;
-    if (run.discovery.ignoredPaths.some((dir) => path === dir || path.startsWith(dir.replace(/\/$/, "") + "/"))) return false;
-  }
-  return !active || (!projectRule && !run.scanned.has(path));
+  if (!run.overridden && retiredByProject(path, ruleId, active, run.configured, run.discovery)) return false;
+  return !active || (!projectRule && !run.scanned.has(path)) || (ruleId === LARGE_MODULE_CONCENTRATION_RULE_ID && !run.wholeProject);
+}
+
+/**
+ * A project can permanently disable a rule or ignore its source. A temporary selection cannot retire that review.
+ * @param path - saved project-relative source
+ * @param ruleId - saved rule
+ * @param active - whether this scan still checks the rule
+ * @param configured - project settings without temporary rule or profile selections
+ * @param discovery - ignored paths recorded by this scan
+ * @returns Whether the project deliberately stopped checking this occurrence.
+ */
+function retiredByProject(path: string, ruleId: string, active: boolean, configured: Config, discovery: SourceDiscoveryResult): boolean {
+  return (!active && !ruleEnabled(configured, ruleId)) || discovery.ignoredPaths.some((dir) => path === dir || path.startsWith(dir.replace(/\/$/, "") + "/"));
 }
 
 /**
@@ -96,10 +108,10 @@ function ancestorCopy(root: string, destination: string, path: string): boolean 
  * Compare a settings override to a scan with the project's normal thresholds.
  * @param options - original target paths
  * @param analyse - scan function called with no writes or baseline application
- * @returns counts from the ordinary scan
+ * @returns counts and coverage diagnostics from the ordinary scan
  * @throws {BaselineFileError} If the ordinary scan failed.
  */
-function projectCounts(options: AnalysisOptions, analyse: BaselineCoverage["analyse"]): Map<string, number> {
+function projectCounts(options: AnalysisOptions, analyse: BaselineCoverage["analyse"]) {
   const report = analyse({
     paths: options.paths, shouldSkipConfig: false, shouldSkipBaseline: true, shouldIncludeIgnored: options.shouldIncludeIgnored,
     format: options.format, failOn: options.failOn, changedScope: options.changedScope,
@@ -107,7 +119,7 @@ function projectCounts(options: AnalysisOptions, analyse: BaselineCoverage["anal
   if (report.diagnostics.some((d) => d.invalidatesRun !== false)) {
     throw new BaselineFileError("Cannot compare baseline reviews with the project settings.");
   }
-  return counts(report.findings);
+  return { counts: counts(report.findings), diagnostics: report.diagnostics };
 }
 
 /**

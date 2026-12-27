@@ -409,8 +409,13 @@ function analyseUnpinnedActions(file: SourceFile, lines: readonly WorkflowLine[]
  */
 function repositoryOwner(file: SourceFile): string | undefined {
   const repository = readManifest(join(file.absolutePath, "../../.."))?.repository;
-  const address = isString(repository) ? repository : String(objectValue(repository)?.url);
-  return /(?:\bgithub\.com[/:]|^github:|^(?=[\w-]+\/[\w.-]+$))([\w-]+)/i.exec(address)?.[1]?.toLowerCase();
+  const address = isString(repository) ? repository : objectValue(repository)?.url;
+  if (!isString(address)) return undefined;
+  const shorthand = /^(?:github:|git@github\.com:)?([\w-]+)\/[\w.-]+(?:#.*)?$/i.exec(address);
+  if (shorthand) return shorthand[1]?.toLowerCase();
+  if (!URL.canParse(address)) return undefined;
+  const url = new URL(address);
+  return url.hostname.toLowerCase() === "github.com" ? /^\/([\w-]+)\/[\w.-]+\/?$/.exec(url.pathname)?.[1]?.toLowerCase() : undefined;
 }
 
 /**

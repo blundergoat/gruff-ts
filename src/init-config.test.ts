@@ -112,7 +112,7 @@ test("gruff-ts init writes the default config, refuses to overwrite, and respect
   try {
     const firstRun = execFileSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init"], { cwd: projectRoot, encoding: "utf8" });
     const configPath = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
-    assert.match(firstRun, new RegExp(`^Wrote .*${DEFAULT_CONFIG_FILE_NAME}\\n\\nNext: generate an adoption baseline with:\\n  gruff-ts analyse \\. --generate-baseline --fail-on=none\\nThen gate new findings with:\\n  gruff-ts analyse \\.\\n$`));
+    assert.match(firstRun, new RegExp(`^Wrote .*${DEFAULT_CONFIG_FILE_NAME}\\n\\nNext: generate an adoption baseline with:\\n  gruff-ts analyse \\. --generate-baseline\\nThen gate new findings with:\\n  gruff-ts analyse \\.\\n$`));
     const firstContent = readFileSync(configPath, "utf8");
     assert.equal(firstContent, renderDefaultConfig());
     assert.match(firstContent, /# Recursive scans already respect \.gitignore/);
@@ -208,6 +208,22 @@ test("gruff-ts init --force lists redundant defaults and keeps explicit rule and
     }
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("gruff-ts init --force keeps a default-valued rule that masks a CLI profile threshold", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-init-cli-profile-"));
+  try {
+    const path = join(root, DEFAULT_CONFIG_FILE_NAME);
+    writeFileSync(path, "schemaVersion: gruff-ts.config.v0.1\nrules:\n  size.file-length:\n    enabled: true\n");
+    const options = { ...baseOptions(), profile: "gruff.strict" };
+    assert.equal(loadConfig(root, options).rules.get("size.file-length")?.threshold, undefined);
+    execFileSync(join(REPO_ROOT, "bin/gruff-ts"), ["init", "--force"], { cwd: root });
+    const rule = loadConfig(root, options).rules.get("size.file-length");
+    assert.ok(rule);
+    assert.equal(rule.threshold, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
