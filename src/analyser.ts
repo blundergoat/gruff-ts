@@ -903,7 +903,7 @@ function keepColumnsOnSharedLines(spans: DeclarationSpan[]): DeclarationSpan[] {
  *
  * @param block - discovered function or callable block; when `callableNode` is absent, only line bounds are returned
  * @param parsed - shared parsed syntax tree owning the block's AST offsets
- * @returns Declaration span with line bounds, plus 1-based start/end columns when `callableNode` is present.
+ * @returns Declaration span with line bounds, plus 1-based start/end columns and any name line when `callableNode` is present.
  */
 function blockDeclarationSpan(block: FunctionBlock, parsed: ParsedScript): DeclarationSpan {
   const endLine = block.startLine + block.lineCount - 1;
@@ -915,6 +915,9 @@ function blockDeclarationSpan(block: FunctionBlock, parsed: ParsedScript): Decla
   const anchorNode = declarationAnchorNode(block.callableNode);
   const startPos = parsed.sourceFile.getLineAndCharacterOfPosition(anchorNode.getStart(parsed.sourceFile));
   const endPos = parsed.sourceFile.getLineAndCharacterOfPosition(block.callableNode.getEnd());
+  // Record the name's line so a comment written below a decorator still counts as this function's comment.
+  const nameNode = (anchorNode as { name?: import("typescript").Node }).name;
+  if (nameNode) span.nameLine = parsed.sourceFile.getLineAndCharacterOfPosition(nameNode.getStart(parsed.sourceFile)).line + 1;
   // Preserve column precision when the declaration starts on the span's own opening line; leading JSDoc/decorators begin at column 1.
   span.startColumn = startPos.line + 1 === block.startLine ? startPos.character + 1 : 1;
   // Record the end column only when the syntax node ends on the block's last line, so a mismatch never narrows the span.

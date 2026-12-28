@@ -40,12 +40,14 @@ export interface FindingIdentity {
 }
 
 // One parsed declaration and the lines (plus optional 1-based columns) it covers, used to rank same-named declarations in one file.
+// `nameLine` can be later than `startLine`, because a decorator or an earlier doc block opens the span.
 export interface DeclarationSpan {
   name: string;
   startLine: number;
   endLine: number;
   startColumn?: number;
   endColumn?: number;
+  nameLine?: number;
 }
 
 // Columns are stored as the fraction after the line number, capped so a long line never reaches the next line's position.
@@ -230,11 +232,21 @@ function namedSymbol(finding: Finding): string | undefined {
   return finding.symbol && finding.symbol.length > 0 ? finding.symbol : undefined;
 }
 
+// Baseline v3 ranked these rules by the comment's own line, so one function could count as two declarations.
+// v4 ranks them with their function. Their v3 reviews need checking again, because a saved rank can name another function.
+export const COMMENT_RANKED_IN_V3_RULES: ReadonlySet<string> = new Set([
+  "docs.missing-error-behavior-doc",
+  "docs.missing-invariant-doc",
+  "docs.missing-side-effect-doc",
+  "docs.missing-why-for-complex-code",
+]);
+
 // Rules whose finding line anchors on a leading comment or tag above the callable declaration rather than inside its body span.
 const DOCBLOCK_COMMENT_ANCHORED_RULES = new Set([
   "docs.missing-param-tag",
   "docs.missing-return-tag",
   "docs.stale-param-tag",
+  ...COMMENT_RANKED_IN_V3_RULES,
 ]);
 
 /**
@@ -410,16 +422,17 @@ function singleLineSpanWidth(span: DeclarationSpan, hasColumn: boolean): number 
 /**
  * Checks whether a span starts before a doc comment's location; on a shared line only a real start column can put it earlier.
  * A span whose leading JSDoc starts its first line has no column, so an indented `/**` on that line still belongs to it.
+ * A comment between the span's first line and its name, such as one below a decorator, belongs to it too.
  *
  * @param span - candidate declaration span
  * @param line - one-based line of the doc comment the finding points at
  * @param column - optional one-based column of that doc comment; absent means only lines are compared
- * @returns True when the span starts on an earlier line, or earlier on the same line by a known column
+ * @returns True when the span starts and is named on earlier lines, or starts earlier on the same line by a known column
  */
 function startsBeforeLocation(span: DeclarationSpan, line: number, column: number | undefined): boolean {
   // Different lines settle order immediately without needing column coordinates.
   if (span.startLine !== line) {
-    return span.startLine < line;
+    return span.startLine < line && (span.nameLine === undefined || span.nameLine < line);
   }
   // Columns compare only when both are known, which is the case for two same-named declarations on one line.
   return column !== undefined && span.startColumn !== undefined && span.startColumn < column;

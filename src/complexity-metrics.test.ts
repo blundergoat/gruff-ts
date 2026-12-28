@@ -40,7 +40,7 @@ function visibleAccountLabels(settings?: {
   ];
 }
 `,
-    { fileName: "account-labels.ts" },
+    { fileName: "account-labels.ts", config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } },
   );
 
   const falseComplexity = report.findings.filter((finding) => finding.ruleId.startsWith("complexity.") || finding.ruleId === "docs.missing-why-for-complex-code");
@@ -65,6 +65,7 @@ function resultCards(items: Array<{ title: string }>): unknown[] {
     fileName: "result-cards.ts",
     config: {
       rules: {
+        "docs.missing-why-for-complex-code": { enabled: true },
         "complexity.cyclomatic": { enabled: true, threshold: 99 },
       },
     },
@@ -190,6 +191,7 @@ function routeVisibleResult(results: string[], isReady: boolean): string {
     fileName: "nested-routing.ts",
     config: {
       rules: {
+        "docs.missing-why-for-complex-code": { enabled: true },
         "complexity.cyclomatic": { enabled: true, threshold: 3, severity: "advisory" },
       },
     },

@@ -894,7 +894,7 @@ it("checks nested status combinations across all formats", () => {
 });
 `;
   assert.deepEqual(
-    analyseFixture(testCallbackSource, { fileName: "test/status.test.ts" }).findings.filter((entry) => entry.ruleId === "docs.missing-why-for-complex-code"),
+    analyseFixture(testCallbackSource, { fileName: "test/status.test.ts", config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } }).findings.filter((entry) => entry.ruleId === "docs.missing-why-for-complex-code"),
     [],
   );
 
@@ -905,7 +905,7 @@ export function computeScore(flags: { a: boolean; b: boolean; c: boolean; d: boo
 }
 `;
   assert.equal(
-    analyseFixture(helperSource, { fileName: "src/score.ts" }).findings.some((entry) => entry.ruleId === "docs.missing-why-for-complex-code" && entry.symbol === "computeScore"),
+    analyseFixture(helperSource, { fileName: "src/score.ts", config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } }).findings.some((entry) => entry.ruleId === "docs.missing-why-for-complex-code" && entry.symbol === "computeScore"),
     true,
   );
 });

@@ -21,14 +21,55 @@ For legacy YAML, run `npx gruff-ts migrate-config --config .gruff-ts.yaml --outp
 
 ## What breaks in `0.9.0`
 
-Your config and `gruff.baseline.v3` baseline from `0.8.0` still load.
+Your configuration still loads. If you use a baseline, keep the original file and the version of Gruff that wrote it.
 
+- **BREAKING: TypeScript now writes `gruff.baseline.v4`.** An older reader could silently assign a review to a different function with the same name. It rejects v4 with exit `2`. Version 0.9.0 can read your TypeScript `gruff.baseline.v3` file. It refuses to replace that file, even with `--force`. [Upgrade reviews separately](#upgrade-a-typescript-v3-baseline).
+- **The complex-function rationale check is now opt-in.** To keep receiving it, set `rules.docs.missing-why-for-complex-code.enabled` to `true` in `.gruff-ts.yaml`. An existing explicit setting still applies. If you enable it after saving with it off, expect unreviewed rationales to appear.
 - **BREAKING: a changed-line run can't save a baseline.** `--generate-baseline` exits with code `2` with a diff or line filter such as `--diff`, `--since` or `--changed-ranges`, even with `--force`. Save from a run without those options.
 - **A narrower scan can't replace a baseline.** `--generate-baseline` exits with code `2` if it would drop reviews that it did not check. Repeat the original scan, or pass `--force` to drop them.
 - **A bare `--generate-baseline` saves at the project root.** To keep saving in the current directory, type `--generate-baseline gruff-baseline.json`.
-- **Some findings in your baseline can come back as new.** A gate that used to pass can then fail. This affects `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Review them, then save the baseline again.
+- **Some findings in your baseline can come back as new.** A gate that used to pass can then fail. This affects `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Review them before saving to a separate path.
 
 Upgrade with `npm install --save-dev @blundergoat/gruff-ts@^0.9.0`.
+
+### Upgrade a TypeScript v3 baseline
+
+A leading comment used to count as another declaration. The same saved key could mean “the first
+function” in one revision and “the second method” in another. A line move alone still preserves a
+review. File-level matches and first declarations retain their counts, except for four checks that
+read the comment above a function: `docs.missing-error-behavior-doc`, `docs.missing-invariant-doc`,
+`docs.missing-side-effect-doc` and `docs.missing-why-for-complex-code`. For later ranks and all four
+checks, Gruff leaves uncertain findings visible as new. It reports `baseline-review-required` and
+leaves unverified reviews out of the resolved count. A gate such as `--fail-on-new` can therefore
+fail on the first scan.
+
+1. Keep the v3 file untouched. With the old tool, check out the exact reviewed revision and repeat
+   the original scan with the same paths, config, rule selection and limits. Compare the unfiltered
+   findings, files actually checked, skipped files and accepted counts. Reproducing the filename
+   or the current warning total alone cannot establish who was reviewed.
+2. On that revision, compare each changed finding with its declaration. Check both the prior rule
+   settings and the settings you plan to use. If you cannot reproduce the review, or coverage
+   differs, review the affected findings yourself. Saving the current branch without checking it
+   can also accept new warnings.
+3. With 0.9.0, save the verified selection to an unused file in the project. For a full-project
+   scan, run the commands below on the reviewed revision. Then repeat the second one on the
+   current branch.
+
+   ```bash
+   npx gruff-ts analyse . --generate-baseline gruff-baseline.v4.json
+   npx gruff-ts analyse . --baseline gruff-baseline.v4.json
+   ```
+
+4. Make the new file the default and commit both files. CI, hooks and plain scans then load v4.
+   If they pass another filename to `--baseline`, use that name instead of `gruff-baseline.json`.
+
+   ```bash
+   mv gruff-baseline.json gruff-baseline.v3.json
+   mv gruff-baseline.v4.json gruff-baseline.json
+   ```
+
+To roll back, restore the pinned earlier tool and move the v3 file back to its old name. Never change the
+schema label by hand. `--migrate-baseline` accepts only 0.5 files and writes a separate v4 file.
 
 ## What breaks in `0.8.0`
 

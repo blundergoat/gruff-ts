@@ -9,7 +9,7 @@ import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { applyBaseline, migrateBaseline, requireOverwritableDefaultPath, writeBaseline } from "./baseline-file.ts";
+import { applyBaseline, baselineReviewDiagnostics, migrateBaseline, requireOverwritableDefaultPath, writeBaseline } from "./baseline-file.ts";
 import { baselineSubject, computeIdentityFor, declarationPositionFromSpans, findingIdentities, normaliseMeasuredValues } from "./baseline-identity.ts";
 import { applyBaselineOptions } from "./baseline-options.ts";
 import { analyseProject } from "./test-fixtures.ts";
@@ -70,7 +70,7 @@ test("a generated baseline stores one line-free row per identity", () => {
     writeBaseline(path, [finding()]);
     const document = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
 
-    assert.equal(document.schemaVersion, "gruff.baseline.v3");
+    assert.equal(document.schemaVersion, "gruff.baseline.v4");
     assert.equal(document.toolLanguage, "ts");
     assert.deepEqual(document.occurrences, [
       { identity: computeIdentityFor("ts", "naming.short", "src/app.ts", "process#1"), count: 1, ruleId: "naming.short", path: "src/app.ts", subject: "process#1" },
@@ -115,6 +115,176 @@ test("an earlier same-named declaration that starts warning does not inherit the
     assert.equal(application.counts.new, 1);
   });
 });
+
+// Fastify's header and parameter warning both belong to routeHandler. Dropping the rationale warning used to reopen the parameter review.
+test("excluding or satisfying the rationale check keeps the reviewed parameter on its declaration", () => {
+  withProject((dir) => {
+    const path = join(dir, "baseline.json");
+    const resolve = declarationPositionFromSpans(new Map([["src/app.ts", [{ name: "routeHandler", startLine: 460, endLine: 590 }]]]));
+    const header = { pillar: "documentation" as const, symbol: "routeHandler", line: 459 };
+    const rationale = finding({ ...header, ruleId: "docs.missing-why-for-complex-code" });
+    const parameter = finding({ ...header, ruleId: "docs.missing-param-tag" });
+    writeBaseline(path, [rationale, parameter], resolve);
+
+    const excluded = applyBaseline(path, [parameter], resolve, false);
+    assert.deepEqual(excluded.findings, []);
+    assert.deepEqual(excluded.resolved, []);
+    const explained = applyBaseline(path, [parameter], resolve);
+    assert.deepEqual(explained.findings, []);
+    assert.deepEqual(explained.resolved.map((entry) => entry.ruleId), [rationale.ruleId]);
+  });
+});
+
+// Two declarations really do need two slots. Only the second result was reviewed before the first started warning.
+test("a new result warning on the first namesake cannot spend the second declaration's review", () => {
+  withProject((dir) => {
+    const path = join(dir, "baseline.json");
+    const resolve = declarationPositionFromSpans(new Map([["src/app.ts", [
+      { name: "process", startLine: 2, endLine: 20 },
+      { name: "process", startLine: 23, endLine: 24 },
+    ]]]));
+    const rationale = finding({ ruleId: "docs.missing-why-for-complex-code", pillar: "documentation", line: 1 });
+    const first = finding({ ruleId: "docs.missing-return-tag", pillar: "documentation", line: 1 });
+    const second = finding({ ruleId: first.ruleId, pillar: first.pillar, line: 22 });
+    writeBaseline(path, [rationale, second], resolve);
+
+    const replay = applyBaseline(path, [first, second], resolve);
+    assert.deepEqual(replay.findings, [first]);
+    assert.equal(replay.counts.unchanged, 1);
+  });
+});
+
+// 0.8.0 saved route#2 both for a lone function with a leading comment and for a second method.
+// Invariant: neither may inherit a review after filtering. Write both kinds of rows to a temporary file.
+test("the same v3 review cannot hide either possible owner, even after filtering", () => {
+  withProject((dir) => {
+    const path = join(dir, "original.json");
+    const parameter = { identity: "7881df8e7595db2d", count: 1, ruleId: "docs.missing-param-tag", path: "route.js", subject: "route#2" };
+    const rationale = { identity: "c7389986a5f3d634", count: 1, ruleId: "docs.missing-why-for-complex-code", path: "route.js", subject: "route#1" };
+    const both = routeWarnings(false, true).filter((item) => item.ruleId === parameter.ruleId);
+    assert.deepEqual(both.map((item) => item.line), [1, 22]);
+
+    for (const rows of [[parameter, rationale], [parameter], [{ identity: parameter.identity, count: 1 }]]) {
+      writeFileSync(path, JSON.stringify({ schemaVersion: "gruff.baseline.v3", toolLanguage: "ts", occurrences: rows }));
+      assert.deepEqual(applyBaseline(path, both).statuses, ["new", "new"]);
+      assert.deepEqual(applyBaseline(path, both.slice(1)).statuses, ["new"]);
+      assert.deepEqual(applyBaseline(path, both.slice(0, 1)).resolved, []);
+    }
+  });
+});
+
+// The old file may combine unaffected, ambiguous and edited rows. A label must never override
+// the live owner or claim an uncertain review was fixed. The fixture writes only to a temporary directory.
+test("v3 preserves file and first-declaration counts while later ranks and leading-comment rules require review", () => {
+  withProject((dir) => {
+    const path = join(dir, "gruff-baseline.json");
+    const file = finding({ symbol: "", message: "File has 1200 lines" });
+    const first = finding({ line: 2 });
+    const later = finding({ line: 23 });
+    const comments = LEADING_COMMENT_RULES.map((ruleId) => finding({ ruleId, line: 2 }));
+    const findings = [file, first, later, ...comments];
+    const rows = findingIdentities(findings).map((named, index) => ({
+      identity: named?.identity, count: 2, subject: named?.subject, path: "src/app.ts", ruleId: findings[index]?.ruleId,
+    }));
+    const header = { schemaVersion: "gruff.baseline.v3", toolLanguage: "ts" };
+    writeFileSync(path, JSON.stringify({ ...header, occurrences: rows }));
+
+    const result = applyBaseline(path, findings);
+    assert.deepEqual(result.statuses, ["unchanged", "unchanged", "new", ...comments.map(() => "new")]);
+    assert.deepEqual(result.resolved.map((row) => [row.subject, row.count]), [["File has # lines", 1], ["process#1", 1]]);
+    const diagnostics = baselineReviewDiagnostics(result.unverified, result.findings, "scan");
+    assert.equal(diagnostics.length, 1);
+    assert.equal(diagnostics[0]?.invalidatesRun, false);
+    assert.match(diagnostics[0]?.message ?? "", /for 10 TypeScript v3/);
+    const clean = applyBaseline(path, []);
+    assert.equal(clean.counts.absent, 4);
+    // With no finding left, the warning must not send the user looking for one.
+    const [notice] = baselineReviewDiagnostics(clean.unverified, clean.findings, "scan");
+    assert.match(notice?.message ?? "", /^10 TypeScript v3 review\(s\) match no current finding\. There is nothing to review/);
+
+    // Even plausible labels on the wrong digest cannot convert an older review to a first declaration.
+    const relabelled = rows.map((row) => ({ ...row, subject: "process#1", ruleId: first.ruleId }));
+    writeFileSync(path, JSON.stringify({ ...header, occurrences: relabelled }));
+    assert.deepEqual(applyBaseline(path, findings).statuses, result.statuses);
+    assert.equal(applyBaseline(path, []).counts.absent, 2);
+  });
+});
+
+// Replay the two real input shapes against the same edited file. Checking the number of warnings
+// would miss a reader that spent one review on the wrong declaration.
+test("a corrected save keeps the original parameter review when a namesake starts warning", () => {
+  withProject((dir) => {
+    const both = routeWarnings(false, true).filter((item) => item.ruleId === "docs.missing-param-tag");
+    for (const [history, expectedLine] of [[routeWarnings(false, false), 22], [routeWarnings(true, true), 1]] as const) {
+      const path = join(dir, "saved.json");
+      assert.deepEqual(history.map((item) => item.ruleId).sort(), ["docs.missing-param-tag", "docs.missing-why-for-complex-code"]);
+      writeBaseline(path, history);
+      assert.deepEqual(applyBaseline(path, both).findings.map((item) => item.line), [expectedLine]);
+    }
+  });
+});
+
+// Each of these rules points at the comment above a function, so each could take a declaration slot of its own.
+const LEADING_COMMENT_RULES = [
+  "docs.missing-error-behavior-doc",
+  "docs.missing-invariant-doc",
+  "docs.missing-side-effect-doc",
+  "docs.missing-why-for-complex-code",
+];
+
+// A decorator, or a second doc block, puts the start of the method above the comment that belongs to it.
+// Stable contract: every warning about one method carries that method's rank.
+test("warnings on a leading comment rank with their own method, whatever sits above the comment", () => {
+  const rules = [...LEADING_COMMENT_RULES, "size.parameter-count"];
+  const branches = [..."abcdefghijklmnop"].map((value) => `    if (key === "${value}") return ["${value}"];`);
+  const load = ["  load(key, b, c, d, e, f, g, h) {", "    if (!key) throw new Error(h);", "    writeFileSync(key, b);", ...branches, "    return [b, c, d, e, f, g].sort();", "  }"];
+  const [line, block] = ["// Loads the stored rows.", "/** Loads the stored rows. */"];
+  for (const header of [[line], ["@Bound()", line], ["@Bound()", block], ["/** Row helpers. */", block]]) {
+    const method = [...header.map((text) => `  ${text}`), ...load];
+    const source = ['import { writeFileSync } from "node:fs";', "class First {", ...method, "}", "class Second {", ...method, "}"].join("\n");
+    const { findings } = analyseProject({ "rows.ts": source }, {
+      config: { rules: Object.fromEntries(rules.map((ruleId) => [ruleId, { enabled: true }])) },
+      execution: { securityProfile: false, includeRules: rules, excludeRules: [], includePillars: [], excludePillars: [] },
+    });
+    const ranks = rules.map((ruleId) => [ruleId, ...findings.filter((item) => item.ruleId === ruleId).map((item) => item.baselineSubject)]);
+    assert.deepEqual(ranks, rules.map((ruleId) => [ruleId, "load#1", "load#2"]), header.join(" "));
+  }
+});
+
+// Default rules only. The comment above a lone function used to be saved as load#1 and its parameters as load#2,
+// so a second load inherited the parameter review once the first was fixed.
+test("a reviewed function that throws neither hides a namesake nor loses its review when documented", () => {
+  withProject((dir) => {
+    const path = join(dir, "saved.json");
+    // Scan one source text under the default rules and return its parameter-count findings.
+    const scan = (source: string) => analyseProject({ "rows.ts": source }).findings.filter((item) => item.ruleId === "size.parameter-count");
+    const body = '{ if (!a) throw new Error("missing row"); return [a, b, c, d, e, f, g, h]; }';
+    const wide = `load(a, b, c, d, e, f, g, h) ${body}`;
+    writeBaseline(path, analyseProject({ "rows.ts": `// Loads one row.\nfunction ${wide}\n` }).findings);
+
+    const documented = scan(`/** Loads one row.\n * @throws {Error} When the row is missing.\n */\nfunction ${wide}\n`);
+    assert.deepEqual(applyBaseline(path, documented).statuses, ["unchanged"]);
+    const namesake = scan(`// Loads one row.\nfunction load(a) { return a; }\nclass Other {\n  ${wide}\n}\n`);
+    assert.deepEqual(applyBaseline(path, namesake).statuses, ["new"]);
+  });
+});
+
+// Build the two histories with the analyser so filtered views reuse the identities assigned before selection.
+// Returns only the tag and rationale warnings, in source order.
+function routeWarnings(documentFirst: boolean, addMethod: boolean): Finding[] {
+  const tag = "docs.missing-param-tag";
+  const why = "docs.missing-why-for-complex-code";
+  const header = documentFirst ? "/** Routes known states to stable output.\n * @param value Incoming state.\n */" : "// Routes known states to stable output.";
+  const branches = [..."abcdefghijklmnop"].map((value) => `  if (value === "${value}") return "${value}";`);
+  const method = ["class Other {", "  /** Routes the incoming request to its destination. */", "  route(other) { return other; }", "}"];
+  const source = [header, "function route(value) {", ...branches, "  return value;", "}", ...(addMethod ? method : [])].join("\n");
+  const report = analyseProject({ "route.js": source }, {
+    config: { rules: { [why]: { enabled: true } } },
+    execution: { securityProfile: false, includeRules: [why, tag], excludeRules: [], includePillars: [], excludePillars: [] },
+  });
+  assert.deepEqual(report.diagnostics, []);
+  return report.findings;
+}
 
 // A later consumer handed a filtered subset (inline suppressions removed, one hook view) must not re-rank it: the
 // identity the analyser stamped over the whole scan is reused, and two findings on it count instead of colliding.
@@ -233,7 +403,8 @@ test("migration carries reviews forward and leaves its input byte-identical", ()
     const outputPath = join(dir, "migrated.json");
 
     const migration = migrateBaseline(join(dir, "legacy.json"), outputPath, [finding(), finding({ symbol: "unreviewed", line: 400 })]);
-    const migrated = JSON.parse(readFileSync(outputPath, "utf8")) as { occurrences: Array<{ identity: string }> };
+    const migrated = JSON.parse(readFileSync(outputPath, "utf8")) as { schemaVersion: string; occurrences: Array<{ identity: string }> };
+    assert.equal(migrated.schemaVersion, "gruff.baseline.v4");
 
     assert.equal(migration.accepted, 1);
     // The 0.5 digest named a line and this one does not, so the migration re-identifies rather than translates.
@@ -309,7 +480,7 @@ test("a generate at the default path keeps the retreat copy unless the user forc
     // The destructive case stays available and stays explicit.
     requireOverwritableDefaultPath(defaultPath, true);
 
-    // Regenerating v3 over v3 is not destructive, because v3 is what the tool now reads.
+    // The replacement is a current file, so its next refresh needs no force.
     writeBaseline(defaultPath, [finding()]);
     requireOverwritableDefaultPath(defaultPath, false);
   });
@@ -398,7 +569,7 @@ test("columns never split ordinals for findings outside spans or for a lone decl
 test("legacy migration prefers exact legacy line matches and solves complementary partial rows without starvation", () => {
   withProject((dir) => {
     const exactLineLegacy = join(dir, "exact-line.json");
-    const exactLineOutput = join(dir, "exact-line-v3.json");
+    const exactLineOutput = join(dir, "exact-line-v4.json");
     writeFileSync(
       exactLineLegacy,
       JSON.stringify({
@@ -415,7 +586,7 @@ test("legacy migration prefers exact legacy line matches and solves complementar
     assert.deepEqual(exactDoc.occurrences.map((entry) => entry.subject), ["process#2"]);
 
     const bipartiteLegacy = join(dir, "bipartite.json");
-    const bipartiteOutput = join(dir, "bipartite-v3.json");
+    const bipartiteOutput = join(dir, "bipartite-v4.json");
     writeFileSync(
       bipartiteLegacy,
       JSON.stringify({
@@ -455,7 +626,7 @@ interface FindingOverrides {
 }
 
 // Returns a baseline test finding with fixture defaults for fields the supplied overrides leave unset.
-// Stable contract: the fingerprint and stable identity are placeholders, because baseline v3 reads neither.
+// Stable contract: the fingerprint and stable identity are placeholders, because baseline matching reads neither.
 function finding(overrides: FindingOverrides = {}): Finding {
   const symbol = overrides.symbol ?? "process";
   return {

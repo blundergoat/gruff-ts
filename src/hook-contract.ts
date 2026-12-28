@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { chdir, cwd } from "node:process";
 import { tmpdir } from "node:os";
 import type { analyseHookReports } from "./analyser.ts";
-import { applyBaseline, BASELINE_SCHEMA_VERSION } from "./baseline-file.ts";
+import { applyBaseline, baselineReviewDiagnostics, type BaselineEntry } from "./baseline-file.ts";
 import type { DeclarationSpan } from "./baseline-identity.ts";
 import { ChangedRegionError } from "./changed-regions.ts";
 import { defaultConfigPath } from "./config.ts";
@@ -57,7 +57,7 @@ interface HookReport {
   // Audit data a consumer needs to trust the verdict: what ran, over what, and against which baseline.
   run: HookRun;
   findings: HookFinding[];
-  // File-scoped parse/read diagnostics relevant to the analysed change, reported in-band. A parse diagnostic keeps
+  // Parse, read and baseline diagnostics relevant to the analysed change appear in-band. A parse diagnostic keeps
   // the default hook exit at 0 unless --fail-on-diagnostics turns it into 1; a missing or unreadable input exits 2.
   diagnostics: HookDiagnostic[];
   suppressed: { count: number };
@@ -203,13 +203,15 @@ export function renderHookCapabilities(): string {
 export function renderHookReport(runAnalyse: HookAnalysisRunner, input: HookReportInput): string {
   const views = hookAnalysisViews(runAnalyse, input);
   const { scopedReport } = views;
-  const statuses = hookBaselineStatuses(views, input.baselinePath);
+  const { statuses, schemaVersion, unverified } = hookBaselineStatuses(views, input.baselinePath);
   const coveredOccurrences = hookDiffBaseIdentities(runAnalyse, input, views);
   const kept = hookFindings(views, input, coveredOccurrences, statuses);
   const suppressedCount = hookSuppressedCount(scopedReport, kept, input.hasChangedRegion);
   // A finding with no matching status stays new when the user supplied a baseline. Otherwise it has no review status.
   const findings = kept.map((finding) => toHookFinding(finding, statuses.get(hookOccurrenceKey(finding)) ?? (input.baselinePath === undefined ? null : "new")));
-  return JSON.stringify(hookReport(scopedReport, findings, suppressedCount, hookRun(scopedReport, input)), null, 2) + "\n";
+  const report = hookReport(scopedReport, findings, suppressedCount, hookRun(scopedReport, input, schemaVersion));
+  report.diagnostics.push(...baselineReviewDiagnostics(unverified, kept, "edit").map(toHookDiagnostic));
+  return JSON.stringify(report, null, 2) + "\n";
 }
 
 /**
@@ -235,23 +237,24 @@ function hookAnalysisViews(runAnalyse: HookAnalysisRunner, input: HookReportInpu
  *
  * @param views - Current and scoped reports whose findings need baseline classification.
  * @param baselinePath - Caller-selected baseline path, resolved from the working directory. Omission leaves the run unclassified.
- * @returns Statuses keyed by finding. A missing application status defaults to new. An omitted path yields an empty map.
+ * @returns Statuses, actual schema and uncertain reviews from one read. An omitted path yields an empty map and null schema.
  * @throws If the named baseline cannot be read or fails format, schema, or port validation.
  */
-function hookBaselineStatuses(views: HookAnalysisViews, baselinePath: string | undefined): HookBaselineStatuses {
+function hookBaselineStatuses(views: HookAnalysisViews, baselinePath: string | undefined): { statuses: HookBaselineStatuses; schemaVersion: string | null; unverified: BaselineEntry[] } {
   const statuses: HookBaselineStatuses = new Map();
   // With no baseline named, no finding carries a status a consumer could misread as reviewed.
   if (baselinePath === undefined) {
-    return statuses;
+    return { statuses, schemaVersion: null, unverified: [] };
   }
   const resolved = absolutize(cwd(), baselinePath);
   const findings = views.currentReport.findings;
-  const application = applyBaseline(resolved, findings);
+  // A hook can classify the edit but cannot resolve every missing review in the project.
+  const application = applyBaseline(resolved, findings, undefined, false);
   // A matching occurrence keeps the outcome of the original review. An unclassified occurrence stays visible as new.
   findings.forEach((finding, index) => {
     statuses.set(hookOccurrenceKey(finding), application.statuses[index] ?? "new");
   });
-  return statuses;
+  return { statuses, schemaVersion: application.schemaVersion, unverified: application.unverified };
 }
 
 /**
@@ -341,10 +344,11 @@ function hookReport(report: AnalysisReport, findings: HookFinding[], suppressedC
  *
  * @param report - Analysis report supplying the project root and analysed-file count.
  * @param input - Hook request supplying selectors, scoped paths, and optional baseline path.
+ * @param schemaVersion - version validated while classifying these findings, or null without a baseline
  * @returns Run audit detailing mode, scope, target paths, analysed-file count, and baseline metadata.
  */
-function hookRun(report: AnalysisReport, input: HookReportInput): HookRun {
-  const applied = input.baselinePath !== undefined;
+function hookRun(report: AnalysisReport, input: HookReportInput, schemaVersion: string | null): HookRun {
+  const applied = schemaVersion !== null;
   return {
     mode: hookRunMode(input),
     // Every changed-region hook run widens a changed line to its declaration; a full run reads whole files.
@@ -353,7 +357,7 @@ function hookRun(report: AnalysisReport, input: HookReportInput): HookRun {
     analysedFiles: report.paths.analysedFiles,
     baseline: {
       applied,
-      schemaVersion: applied ? BASELINE_SCHEMA_VERSION : null,
+      schemaVersion,
       path: applied ? displayPath(report.run.projectRoot, absolutize(cwd(), input.baselinePath ?? "")) : null,
     },
   };

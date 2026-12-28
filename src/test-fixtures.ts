@@ -861,6 +861,7 @@ function catalogueCoverageOptions(): AnalyseProjectOptions {
           // Off by default: their keyword lists cannot accept a comment written in other words.
           "docs.missing-side-effect-doc": { enabled: true },
           "docs.missing-invariant-doc": { enabled: true },
+          "docs.missing-why-for-complex-code": { enabled: true },
           // Exercise the fixture's empty catch block with swallowed-catch detection enabled.
           "waste.swallowed-catch": { enabled: true },
           "security.inner-html": { enabled: true },

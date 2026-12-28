@@ -373,9 +373,9 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .option("--changed-scope <scope>", "Changed-region scope: hunk, symbol, or file.", parseChangedScope, "symbol")
     .option("--history-file <path>", "Append score trend history to this JSON file (full scans only; incompatible with --diff, --since, and --changed-ranges, or rule/pillar execution selectors).")
     .option("--baseline [path]", "Suppress findings that match a gruff baseline JSON file.")
-    .option("--generate-baseline [path]", "Save eligible findings to gruff-baseline.json at the project root. A typed path starts in the current directory.")
+    .option("--generate-baseline [path]", "Save eligible findings in v4 to gruff-baseline.json at the project root. A typed path starts in the current directory.")
     .option("--migrate-baseline <path>", "Carry a 0.5 baseline's reviews into --generate-baseline; the original file is left untouched.")
-    .option("--force", "Allow dropping unchecked reviews or replacing another tool's or legacy baseline. Changed-line saves remain blocked.")
+    .option("--force", "Allow unchecked review loss or replacement of foreign or 0.5 files. Changed-line saves and in-place TypeScript v3 upgrades stay blocked.")
     .option("--no-baseline", "Skip auto-applying the default baseline file for this run.")
     .option("--fail-on-new", "Exit 1 when the applied baseline leaves any finding the user has not reviewed, whatever its severity.")
     .action(async (paths: string[], rawOptions: Record<string, unknown>, command: Command) => {
@@ -464,7 +464,7 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
     // Commander keeps the last value. Count parsed options so a second --diff cannot hide an incompatible selector.
     .on("option:diff", () => hook.setOptionValue("diffCount", Number(hook.getOptionValue("diffCount") ?? 0) + 1))
     .option("--baseline <path>", "Compare hook findings against a gruff baseline JSON file using stableIdentity.")
-    .option("--fail-on-diagnostics", "Exit 1 when parse diagnostics affect the analysed change; the default reports them in-band with exit 0. An unreadable input always exits 2.")
+    .option("--fail-on-diagnostics", "Exit 1 when a diagnostic affects the analysed change, such as a parse error or an uncertain baseline review; the default reports them in-band with exit 0. An unreadable input always exits 2.")
     .action((paths: string[], rawOptions: Record<string, unknown>) => {
       // An integration can discover supported options before sending any files to scan.
       if (rawOptions.capabilities === true) {
@@ -781,9 +781,9 @@ function registerSummaryCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .option("--diff [mode]", "Filter findings to changed files. Use working-tree, staged, unstaged, or a base ref.")
     .option("--history-file <path>", "Append score trend history to this JSON file (full scans only; incompatible with --diff).")
     .option("--baseline [path]", "Suppress findings that match a gruff baseline JSON file.")
-    .option("--generate-baseline [path]", "Save eligible findings to gruff-baseline.json at the project root. A typed path starts in the current directory.")
+    .option("--generate-baseline [path]", "Save eligible findings in v4 to gruff-baseline.json at the project root. A typed path starts in the current directory.")
     .option("--migrate-baseline <path>", "Carry a 0.5 baseline's reviews into --generate-baseline; the original file is left untouched.")
-    .option("--force", "Allow dropping unchecked reviews or replacing another tool's or legacy baseline. Changed-line saves remain blocked.")
+    .option("--force", "Allow unchecked review loss or replacement of foreign or 0.5 files. Changed-line saves and in-place TypeScript v3 upgrades stay blocked.")
     .option("--no-baseline", "Skip auto-applying the default baseline file for this run.")
     .action(async (paths: string[], rawOptions: Record<string, unknown>, command: Command) => {
       const outsideTarget = targetOutsideLaunchDirectory(paths);

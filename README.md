@@ -31,7 +31,7 @@ Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than 
 | Primary config | `.gruff-ts.yaml`; `.gruff.json`, `.gruff.yaml`, and `.gruff.yml` are fallback files |
 | Analysis schema | `gruff.analysis.v3` |
 | Summary schema | `gruff.summary.v3` |
-| Baseline schema | `gruff.baseline.v3` |
+| Baseline schema | `gruff.baseline.v4` for new saves, `gruff.baseline.v3` for older input |
 | Hotspot schema | `gruff.hotspot.v1` |
 | Agent-hook schema | `gruff.hook.v2` |
 | Config schema | `gruff-ts.config.v0.1` |
@@ -203,7 +203,7 @@ rules:
     severity: warning
 ```
 
-See [Configuration](docs/configuration.md) for the full config shape.
+To flag complex functions whose leading comment omits the reason for a decision, set `rules.docs.missing-why-for-complex-code.enabled` to `true`. The check is off by default. See [Configuration](docs/configuration.md) for the full config shape.
 
 ## Profiles
 
@@ -291,6 +291,11 @@ npx gruff-ts analyse . --no-baseline --fail-on=none
 
 Run `analyse . --generate-baseline` to save `gruff-baseline.json` at the project root. The next scan loads it automatically. In a folder shared with another Gruff tool, use a separate filename for each tool. For example, save with `--generate-baseline gruff-ts-baseline.json` and load with `--baseline gruff-ts-baseline.json`. Both paths start in the directory where you run the command.
 
+**Upgrading a TypeScript v3 baseline?** Keep the original. 0.9.0 reads it but cannot tell which
+function some reviews belonged to. Those findings stay visible. Verify the original review
+before saving to a separate v4 path. Even `--force` cannot replace the v3 file.
+See [Upgrade a TypeScript v3 baseline](UPGRADING.md#upgrade-a-typescript-v3-baseline).
+
 The receipt counts accepted occurrences. Sensitive findings and findings whose symbol contains `#` stay visible and count towards the exit status. Only these unsaved findings can trip `--fail-on` during a successful save.
 
 A narrower scan that would drop unchecked reviews exits `2` and leaves the file unchanged. Rerun the original scan or use `--force` if you intend to discard those reviews. Changed-line scans cannot save a baseline, even with `--force`.
@@ -338,7 +343,7 @@ Default scans read local source, config, and package metadata files only. TypeSc
 
 ## Stability Contract
 
-`gruff-ts` treats rule IDs, finding fingerprints, baseline identities, `gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v3`, `gruff.hotspot.v1`, `gruff.hook.v2`, `gruff-ts.config.v0.1`, SARIF output, and CLI exit codes as compatibility-sensitive. The three `v3` schemas arrive in `0.6.0` (replacing `gruff.analysis.v2`, `gruff.summary.v2`, and `gruff.baseline.v1` from `0.5.x`); see [Upgrading](UPGRADING.md) for every breaking change and migration step. Future breaking changes land only in coordinated releases and are documented in [CHANGELOG.md](CHANGELOG.md).
+`gruff-ts` treats rule IDs, finding fingerprints, baseline identities, `gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v4`, `gruff.hotspot.v1`, `gruff.hook.v2`, `gruff-ts.config.v0.1`, SARIF output, and CLI exit codes as compatibility-sensitive. Only the baseline format changes in `0.9.0`. The analysis and summary envelopes stay at v3. See [Upgrading](UPGRADING.md) for migration and rollback. Future breaking changes land only in coordinated releases and are documented in [CHANGELOG.md](CHANGELOG.md).
 
 Analysis JSON uses `file` for findings and top offenders (the legacy `filePath` alias was removed in `0.6.0`). See [Output formats](docs/output-formats.md) for the v2-to-v3 field mapping.
 

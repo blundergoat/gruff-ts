@@ -205,8 +205,10 @@ const printed = buildPattern("printed");
   assert.deepEqual(suppressionLines, [4, 8, 12, 15]);
 });
 
+// Sixteen branches put every rationale fixture above the same complexity threshold.
+const routingBranches = [..."abcdefghijklmnop"].map((value) => `  if (value === "${value}") return "${value}";`).join("\n");
+
 test("documentation context detector matrix covers why side-effect error-behavior invariant", () => {
-  const routingBranches = branchFixtureLines(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]);
   // Fixture covers context-doc rules for why, side effects, errors and invariants.
   const report = analyseFixture(`/**
  * Exercises maintainer-context documentation rules.
@@ -282,7 +284,7 @@ function undocumentedSideEffect(path: string): void {
   writeFileSync(path, "ok");
   spawn("node", []);
 }
-`, { config: { rules: { "docs.missing-side-effect-doc": { enabled: true }, "docs.missing-invariant-doc": { enabled: true } } } });
+`, { config: { rules: { "docs.missing-side-effect-doc": { enabled: true }, "docs.missing-invariant-doc": { enabled: true }, "docs.missing-why-for-complex-code": { enabled: true } } } });
   const findingsByRule = new Map<string, Set<string>>();
   // Every fixture finding must keep the source file and location a developer needs to act on the advice.
   report.findings.forEach((finding) => {
@@ -308,7 +310,7 @@ ${switchCases}
     default: return "unknown";
   }
 }
-`);
+`, { config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } });
   // A 10-case flat switch scored old-npath 2**10 = 1024 (well over the retired 200 default, so it tripped the missing-why complexity gate), but its
   //
   // cyclomatic (12), cognitive (13), and nesting all stay under threshold.
@@ -318,9 +320,8 @@ ${switchCases}
 
 // Stable fixture contract covers causal phrases, contiguous comments, and an unexplained control.
 test("missing-why accepts natural rationale phrases across contiguous line comments", () => {
-  const routingBranches = branchFixtureLines(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]);
   // This fixture covers accepted phrase shapes beside one deliberately unexplained function.
-  const report = analyseFixture(`// Required by the legacy wire-order contract.
+  const source = `// Required by the legacy wire-order contract.
 // Routes known states to stable output.
 function requiredByCompatibility(value: string): string {
 ${routingBranches}
@@ -338,7 +339,10 @@ function unexplainedRouting(value: string): string {
 ${routingBranches}
   return value;
 }
-`);
+`;
+  const defaults = analyseFixture(source, { shouldSkipConfig: true });
+  assert.equal(defaults.findings.some((finding) => finding.ruleId === "docs.missing-why-for-complex-code"), false);
+  const report = analyseFixture(source, { config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } });
   const warnings = report.findings.filter((finding) => finding.ruleId === "docs.missing-why-for-complex-code");
   assert.deepEqual(warnings.map((finding) => finding.symbol), ["unexplainedRouting"]);
   // A reader may already have the reason beside the branch, outside the leading comment this check reads.
@@ -352,7 +356,6 @@ ${routingBranches}
 // A comment that only names the arguments, and a constraint word beside a near-paraphrase of the function name, still fire, which is the rule's
 // contract for rationale that restates nothing.
 test("missing-why accepts constraint and contrast rationale that says more than the name", () => {
-  const routingBranches = branchFixtureLines(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]);
   // Fixture covers the brief's two sampled docblocks verbatim beside two controls that must still fire.
   const report = analyseFixture(`/**
  * Walks every claim of a schema-v2 note and tallies its review flags.
@@ -386,19 +389,13 @@ function routeValue(value: string): string {
 ${routingBranches}
   return value;
 }
-`);
+`, { config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } });
   const symbols = report.findings
     .filter((finding) => finding.ruleId === "docs.missing-why-for-complex-code")
     .map((finding) => finding.symbol)
     .sort();
   assert.deepEqual(symbols, ["namesItsArguments", "routeValue"]);
 });
-
-// Returns newline-separated comparison-and-return branches for the documentation-rule fixtures.
-// Each entry in values is inserted verbatim, so pass text safe inside a double-quoted TypeScript string.
-function branchFixtureLines(values: string[]): string {
-  return values.map((value) => `  if (value === "${value}") return "${value}";`).join("\n");
-}
 
 // List expected documentation advice so the matrix checks each developer-visible outcome.
 function documentationContextExpectations(): Array<[string, string, boolean]> {

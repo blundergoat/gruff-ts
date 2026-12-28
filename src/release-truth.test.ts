@@ -3,10 +3,12 @@
 // - Scans one unchanged project twice through the full analyser pipeline and expects reports that differ only by `run.generatedAt`.
 // - Pins which file kinds a scan accepts at all.
 // - Holds the documented rule counts and schema versions to the live catalogue and renderers.
+// - Runs the baseline upgrade commands from the guide.
 //
 // Maintainers reach it when report generation changes ordering, identity, or volatile run metadata.
 // They also reach it when they add or remove a discovery extension or a rule descriptor, or bump a schema.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -224,7 +226,7 @@ test("documented rule counts match the live catalogue", () => {
   assert.deepEqual(publishedPillars, expectedPillars, RULE_COUNT_SWEEP_NOTE);
 });
 
-// Files that state the current public output contract and nothing older. Decision records, the
+// Files that state the current public output contract and supported input. Decision records, the
 // changelog, upgrade notes, the README's migration paragraph and dated learning entries quote retired
 // versions on purpose, so they stay out of this list.
 const SCHEMA_CONTRACT_SURFACES = [
@@ -303,10 +305,39 @@ test("documented schema versions match the versions gruff-ts emits", () => {
   const live = liveSchemaVersions();
   assert.deepEqual([...live.keys()].sort(), PUBLIC_OUTPUT_FAMILIES, "every public output family must report a live version");
 
+  // Only an explicit read-only label can describe the older input. An unqualified v3 claim is still stale.
   const staleLiterals = SCHEMA_CONTRACT_SURFACES.flatMap((path) =>
-    [...readFileSync(join(REPO_ROOT, path), "utf8").matchAll(SCHEMA_LITERAL_PATTERN)]
+    [...readFileSync(join(REPO_ROOT, path), "utf8").replaceAll("read-only `gruff.baseline.v3`", "").matchAll(SCHEMA_LITERAL_PATTERN)]
       .map((match) => match[0])
       .filter((literal) => live.get(schemaFamily(literal)) !== literal)
       .map((literal) => `${path}: ${literal}`));
   assert.deepEqual(staleLiterals, [], SCHEMA_SWEEP_NOTE);
+});
+
+/*
+ * Runs the published upgrade commands in order in a temporary project that still has a v3 baseline.
+ * Invariant: following the guide leaves v4 where a plain scan and CI look for it, and keeps the v3 file for rollback.
+ */
+test("the documented TypeScript v3 upgrade makes v4 the default baseline", () => {
+  const projectRoot = mkdtempSync(join(tmpdir(), "gruff-ts-guide-"));
+  const section = readFileSync(join(REPO_ROOT, "UPGRADING.md"), "utf8").split("### Upgrade a TypeScript v3 baseline")[1]?.split("\n## ")[0] ?? "";
+  const commands = [...section.matchAll(/```bash\n([\s\S]*?)```/gu)].map((match) => match[1]).join("");
+  const original = JSON.stringify({ schemaVersion: "gruff.baseline.v3", toolLanguage: "ts", occurrences: [] });
+  // Runs guide commands in Bash inside the temporary project, with this checkout answering for the published package.
+  const terminal = (script: string) => spawnSync("bash", ["-ec", `npx() { shift; "$GRUFF" "$@"; }\n${script}`], {
+    cwd: projectRoot, encoding: "utf8", env: { ...process.env, GRUFF: join(REPO_ROOT, "bin/gruff-ts") },
+  });
+  try {
+    setupAnalyseProjectDirectory(projectRoot, { "rows.ts": DETERMINISM_FIXTURE_SOURCE, "gruff-baseline.json": original }, {});
+    const gate = "npx gruff-ts analyse . --fail-on-new";
+    assert.equal(terminal(gate).status, 1, "the v3 file must leave the finding new before the upgrade");
+    const upgrade = terminal(commands);
+    assert.equal(upgrade.status, 0, `${commands}\n${upgrade.stdout}${upgrade.stderr}`);
+    const scan = terminal(gate);
+    assert.equal(scan.status, 0, scan.stdout);
+    assert.match(readFileSync(join(projectRoot, "gruff-baseline.json"), "utf8"), /"gruff\.baseline\.v4"/u);
+    assert.equal(readFileSync(join(projectRoot, "gruff-baseline.v3.json"), "utf8"), original);
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
 });

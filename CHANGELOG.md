@@ -12,13 +12,14 @@
 - Text reports show scan status and reviewed counts. Security findings come first, and selected documentation rules show at most ten examples each. Use `analyse --format json` for the complete list.
 - When no script can be parsed, the composite grade is now `n/a` and the JSON score is `null`. The scan still exits 2 on parse failures.
 
+- **BREAKING: TypeScript baselines now use `gruff.baseline.v4`.** Older readers could hide a new warning on a different function with the same name. They refuse v4. Version 0.9.0 reads v3 conservatively and requires a separate file even with `--force`. Reviews of `docs.missing-error-behavior-doc` and of a second function with the same name come back as new. [Verify the original reviews before upgrading](UPGRADING.md#upgrade-a-typescript-v3-baseline).
 - `analyse` and `summary` refuse to overwrite a baseline if a narrower scan would discard unchecked reviews. Repeat the original scan or pass `--force` to discard them.
 - A successful baseline save exits `0` when it accepts all findings. Only unsaved findings can trip the exit gate.
 - A bare `--generate-baseline` now writes `gruff-baseline.json` at the project root. To keep saving in the current directory, type `--generate-baseline gruff-baseline.json`.
 - **BREAKING** Changed-line runs can no longer save a baseline, even with `--force`. Run `--generate-baseline` separately without a diff or line filter.
 - `sensitive-data.private-key` also reports private keys with a password and OpenPGP private keys.
 - `docs.todo-without-tracking` and `docs.fixture-purpose-missing` now give advice that clears the finding, such as adding a tracking URL, issue id, owner or date to a TODO.
-- `docs.missing-why-for-complex-code` now tells authors to keep a useful explanation beside the branch. The check still reads only the leading comment.
+- `docs.missing-why-for-complex-code` is now off by default. Set `rules.docs.missing-why-for-complex-code.enabled` to `true` to keep the check. It reads only the leading comment and now advises keeping useful explanations beside the branch.
 - `init` suggests `analyse . --generate-baseline` and then a plain `analyse .`, because `analyse` finds `gruff-baseline.json` on its own.
 - `hook --diff -` now reports whole-file findings, such as `size.file-length`, for files that the patch adds, renames or copies, so `--fail-on` can stop on them. For files that the patch only edits, they stay hidden.
 

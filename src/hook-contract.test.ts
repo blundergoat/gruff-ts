@@ -710,7 +710,7 @@ test("two secrets on one line reach the hook as separately trackable findings", 
   });
 });
 
-// Models the one baseline the hook reads: the same v3 file `analyse --generate-baseline` writes.
+// Use the same v4 file `analyse --generate-baseline` writes.
 // A secret is counted there and stored nowhere, so a generated baseline never hides one from the agent.
 // Stable contract: one review carries across analyse and hook, because both read the identical file.
 test("hook reads the same generated baseline analyse writes, and it hides no secret", () => {
@@ -728,7 +728,7 @@ test("hook reads the same generated baseline analyse writes, and it hides no sec
     assert.equal(secrets.length, 1);
     assert.equal(secrets[0]?.baselineStatus, "notEligible");
     assert.equal(filtered.run?.baseline.applied, true);
-    assert.equal(filtered.run?.baseline.schemaVersion, "gruff.baseline.v3");
+    assert.equal(filtered.run?.baseline.schemaVersion, "gruff.baseline.v4");
   });
 });
 

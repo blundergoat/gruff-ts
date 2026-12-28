@@ -4,7 +4,7 @@
 // They pin which reviewed findings a later `--baseline` run hides, reports as new or counts as resolved, and how an unusable baseline fails.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chdir, cwd } from "node:process";
@@ -524,6 +524,82 @@ test("a security-only scan leaves reviews from other pillars unresolved", () => 
   });
 });
 
+// Invariant: even an empty v3 file must survive an attempted upgrade through an alias.
+// Writes a temporary project and runs both public save commands, including the forced path.
+test("analyse and summary preserve TypeScript v3 destinations even with --force", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-upgrade-"));
+  try {
+    const original = JSON.stringify({ schemaVersion: "gruff.baseline.v3", toolLanguage: "ts", occurrences: [] });
+    const path = join(root, "gruff-baseline.json");
+    writeFileSync(path, original);
+    writeFileSync(join(root, "ok.ts"), "export const label = 1;\n");
+    linkSync(path, join(root, "hard.json"));
+    // Each command must protect both the original and the destination, even for a hard link.
+    // Run the save in the fixture and compare the bytes visible at both names after refusal.
+    const expectRefusal = (command: string, ...target: string[]) => {
+      const run = spawnSync(join(REPO_ROOT, "bin/gruff-ts"), [command, ".", "--no-config", "--force", "--generate-baseline", ...target, "--format", "json"], { cwd: root, encoding: "utf8" });
+      assert.equal(run.status, 2, `${command} ${target.join(" ")}: ${run.stderr}`);
+      assert.match(run.stdout, /separate output path/u);
+      assert.equal(readFileSync(path, "utf8"), original);
+      assert.equal(readFileSync(join(root, target[0] ?? "gruff-baseline.json"), "utf8"), original);
+    };
+    expectRefusal("analyse");
+    expectRefusal("summary", "hard.json");
+    if (process.platform !== "win32") {
+      symlinkSync(path, join(root, "alias.json"));
+      expectRefusal("analyse", "alias.json");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A filtered hook must leave a new method visible even when the previous tool issued its key
+// to another function. The fixture writes a sparse v3 review in a temporary project.
+test("a hook reports the input format and gates an uncertain v3 namesake as new", () => {
+  const source = [
+    "/** Routes one state.\n * @param value Incoming state.\n */",
+    "function route(value) { return value; }",
+    "class Other {",
+    "  /** Routes the incoming request to its destination. */",
+    "  route(other) { return other; }",
+    "}",
+  ].join("\n");
+  const review = { schemaVersion: "gruff.baseline.v3", toolLanguage: "ts", occurrences: [{ identity: "7881df8e7595db2d", count: 1 }] };
+  const root = mkdtempSync(join(tmpdir(), "gruff-ts-hook-review-"));
+  try {
+    writeFileSync(join(root, "route.js"), source);
+    writeFileSync(join(root, "review.json"), JSON.stringify(review));
+    const run = spawnSync(join(REPO_ROOT, "bin/gruff-ts"), [
+      "hook", "--format", "json", "--no-config", "--baseline", "review.json", "--changed-ranges", "6-7", "--fail-on-new", "route.js",
+    ], { cwd: root, encoding: "utf8" });
+    assert.equal(run.status, 1, run.stderr);
+    const payload = JSON.parse(run.stdout) as {
+      run: { baseline: { schemaVersion: string } };
+      findings: { ruleId: string; line: number; baselineStatus: string }[];
+      diagnostics: { type: string; severity: string }[];
+    };
+    assert.equal(payload.run.baseline.schemaVersion, "gruff.baseline.v3");
+    const method = payload.findings.find((item) => item.ruleId === "docs.missing-param-tag");
+    assert.equal(method?.baselineStatus, "new");
+    assert.equal(method.line, 6);
+    assert.equal(payload.diagnostics[0]?.type, "baseline-review-required");
+    assert.equal(payload.diagnostics[0]?.severity, "warning");
+    assert.ok(!run.stdout.includes(root));
+
+    // A change to the first function must not inherit the untouched method's recovery warning.
+    const separate = spawnSync(join(REPO_ROOT, "bin/gruff-ts"), [
+      "hook", "--format", "json", "--no-config", "--baseline", "review.json", "--changed-ranges", "4-4", "--fail-on-diagnostics", "route.js",
+    ], { cwd: root, encoding: "utf8" });
+    const first = JSON.parse(separate.stdout) as typeof payload;
+    assert.ok(first.findings.some((item) => item.line === 4));
+    assert.deepEqual(first.diagnostics, []);
+    assert.equal(separate.status, 0, separate.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("summary and analyse keep bare and typed baseline destinations distinct below the project root", () => {
   const root = mkdtempSync(join(tmpdir(), "gruff-save-"));
   try {
@@ -551,7 +627,7 @@ test("summary and analyse keep bare and typed baseline destinations distinct bel
     const bare = run("summary", ".", "--generate-baseline");
     assert.equal(bare.status, 0, bare.stderr);
     assert.match(bare.stdout, /Baseline saved to gruff-baseline.json \([1-9]\d* accepted, 0 sensitive, 0 with #\)/);
-    assert.ok(existsSync(join(root, name)));
+    assert.equal(readBaselineRoundTripFile(join(root, name)).schemaVersion, "gruff.baseline.v4");
     assert.ok(!existsSync(join(cwd, name)));
     assert.equal(run("analyse", ".").status, 0);
     const typed = run("analyse", ".", "--generate-baseline", name);
@@ -728,12 +804,12 @@ function withTwoFileBaseline(run: (baselinePath: string, projectDir: string) => 
 /**
  * Assert baseline schema and language plus target's identity format, numeric count and string subject; then narrow target.
  *
- * @param baseline - parsed baseline file, which must name schema `gruff.baseline.v3` and tool language `ts`
+ * @param baseline - parsed baseline file, which must name schema `gruff.baseline.v4` and tool language `ts`
  * @param target - first occurrence row, which must exist with a 16-hex-digit identity, a numeric count and a string subject
  * @returns nothing; once the checks pass, TypeScript treats `target` as a defined row for the caller
  */
 function assertBaselineEntryMetadata(baseline: BaselineRoundTripFile, target: BaselineRoundTripEntry | undefined): asserts target is BaselineRoundTripEntry {
-  assert.equal(baseline.schemaVersion, "gruff.baseline.v3");
+  assert.equal(baseline.schemaVersion, "gruff.baseline.v4");
   assert.equal(baseline.toolLanguage, "ts");
   assert.ok(target);
   assert.match(target.identity, /^[0-9a-f]{16}$/u);

@@ -5,7 +5,7 @@
 // action a run takes and what the report says about it.
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { applyBaseline, BaselineFileError, migrateBaseline, requireOverwritableDefaultPath, sensitiveCountOf, writeBaseline, type BaselineCollision, type BaselineEntry } from "./baseline-file.ts";
+import { applyBaseline, BaselineFileError, baselineReviewDiagnostics, migrateBaseline, requireOverwritableDefaultPath, sensitiveCountOf, writeBaseline, type BaselineCollision, type BaselineEntry } from "./baseline-file.ts";
 import { type DeclarationPositionResolver, declarationPositionFromSpans, type DeclarationSpan } from "./baseline-identity.ts";
 import { checkReplacement, type BaselineCoverage } from "./baseline-coverage.ts";
 import { DEFAULT_BASELINE } from "./baseline.ts";
@@ -147,7 +147,7 @@ function applySelectedBaseline(projectRoot: string, selected: BaselineSelection,
       unchangedFindings: application.counts.unchanged,
       resolvedFindings: application.counts.absent,
     },
-    diagnostics: application.collisions.map(collisionDiagnostic),
+    diagnostics: [...baselineReviewDiagnostics(application.unverified, application.findings, "scan"), ...application.collisions.map(collisionDiagnostic)],
   };
 }
 
