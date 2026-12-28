@@ -142,10 +142,29 @@ a different bound (see [Configuration](configuration.md)).
 - `docs.missing-public-doc` (advisory; medium confidence): Flags exported class, type, and enum APIs without a nearby doc comment. Named default and abstract class exports are included. A doc comment above a multi-line decorator counts.
 - `docs.missing-return-tag` (advisory; medium confidence; options: everyCallable): Asks what a documented callable returns, including `void`, `Promise<void>`, `asserts`, `never`, and `undefined`. Constructors and setters are exempt. JSDoc needs a described `@return` or `@returns` tag. Plain prose such as `// Returns the total in cents.` can describe a result. When both checks request tags on a plain comment, the stricter rule owns the request. Equal severities use `docs.missing-param-tag`. A return-only scan still checks exports. For internal helpers, filtering out the parameter rule hides its combined request. Disabling that rule in project settings leaves the return check active. A return tag outside JSDoc still needs correction. `everyCallable` includes private and nested functions, methods and arrow-function class fields. Test files are skipped and fixture directories are checked.
 - `docs.missing-side-effect-doc` (advisory; medium confidence): Flags commented functions that perform observable side effects without naming them. It looks in the function's body for file changes, started processes, environment changes and server responses. A comment passes when it names the change in ordinary words, such as `Saves the report` or `Runs the build`. Off by default, because it also reports functions that only run a read-only command such as `git status`: enable it with `rules.docs.missing-side-effect-doc.enabled: true`.
-- `docs.missing-why-for-complex-code` (advisory; low confidence): Flags comments on complex non-test functions that do not explain why the shape exists (`it`/`test` callbacks are skipped). Accepted rationale vocabulary includes `because`, `why`, `intentional`, `tradeoff`/`trade-off`, `compat`/`compatible`/`compatibility`, `avoid`, and `preserve`, plus the phrases `due to`, `so that`, `in order to`, and `required by`. A contiguous run of leading `//` lines is evaluated as one comment; block comments are already evaluated as one body.
+- `docs.missing-why-for-complex-code` (advisory; low confidence): Checks only the leading comment on a complex function. It skips test callbacks and reads consecutive `//` lines together. If a reason is missing, explain the constraint behind the decision. For example, `// Reject requests during shutdown because closing idle connections leaves pipelined requests in flight.` If the reason already appears beside the branch or in a table of outcomes, keep it there. Gruff can still flag it. Accepted rationale vocabulary includes `because`, `why`, `intentional`, `tradeoff`/`trade-off`, `compat`/`compatible`/`compatibility`, `avoid`, and `preserve`, plus the phrases `due to`, `so that`, `in order to`, and `required by`.
 - `docs.stale-param-tag` (advisory; medium confidence): Flags `@param` tags for parameters or destructured property keys no longer in the signature (accepting JSDoc object and matching dotted property tags for destructured parameters, the destructured key itself, `this`, and parameters of another overload); with `everyCallable` on `docs.missing-param-tag`, covers all non-test documented callables. This includes arrow-function class fields when `everyCallable` is enabled on `docs.missing-param-tag`.
 - `docs.suppression-without-rationale` (advisory; low confidence): Flags lint, formatter, coverage, or tool suppressions without a maintainer rationale; the rationale may sit on the directive or in the comment lines directly above it. A comment above counts when it mentions the tool, such as ESLint or Prettier, or gives a cue such as `because`, an issue number or a link. Three or more words after a standalone `--` or a colon count as rationale on the directive. Only a directive at the start of its comment counts, as the tools read it.
 - `docs.todo-without-tracking` (advisory; medium confidence): Flags comments introduced by a TODO, FIXME, HACK, or XXX marker without tracking context. The marker must start a comment body line (followed by `:`, `(`, `-`, whitespace, or end of line); quoted, backticked, mid-sentence, and fenced-example mentions are prose and stay quiet. One word in parentheses after the marker, such as `TODO(alex)`, counts as tracking, and so does a link on another line of the same comment. A project's own tracking references count when they match a regular expression listed under `allowlists.trackingTokens`; gruff-ts ships no project-specific token.
+
+### Explain what changes when an argument is omitted
+
+In Axios's `tokenizeSearchText`, a bare `@param {string} [fieldName]` hides the difference between indexing and querying. Keep the reason for that distinction when filling in the tags.
+
+```js
+/**
+ * Build search terms for indexing or querying.
+ * Index individual Han characters so single-character searches work.
+ * For longer runs of Han characters, queries use pairs to avoid broad matches.
+ *
+ * @param {string} text - Source text to split into search terms.
+ * @param {string} [fieldName] - Present during indexing and omitted for queries.
+ * @returns {string[]} Search terms with overlapping Han pairs. Individual Han
+ *   characters are included when indexing or when a run has just one character.
+ */
+```
+
+For a function returning `void`, describe what the call does. For `Promise<void>`, explain what has finished when the promise resolves. For `never`, tell the reader why the call cannot return normally.
 
 ## Maintainability
 

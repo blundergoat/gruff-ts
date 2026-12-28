@@ -117,7 +117,7 @@ function complexFunctionContextDocFinding(block: FunctionBlock, commentText: str
   if (block.isTest || !isComplexContextCandidate(block, config) || hasComplexWhyMarker(commentText, block.name)) {
     return undefined;
   }
-  return contextDocDetails(block.name, "docs.missing-why-for-complex-code", `Complex function \`${block.name}\` has a comment, but it does not explain why the control flow exists.`, "Explain the tradeoff, compatibility reason, or invariant behind the complex control flow.", "complex-code");
+  return contextDocDetails(block.name, "docs.missing-why-for-complex-code", `Complex function \`${block.name}\` has a comment, but it does not explain why the control flow exists.`, "Gruff checks only the leading comment. If a branch already explains the decision, keep that explanation there. Otherwise, describe the constraint or tradeoff behind the branch.", "complex-code");
 }
 
 /**

@@ -550,7 +550,7 @@ function indexFileReadScope(scope: TsNode, bindings: Map<string, Set<TsNode>>, w
   walk(scope, (node) => {
     if (budget-- <= 0) return false;
     if ((isFunctionLike(node) || typescriptSyntax.isClassStaticBlockDeclaration(node)) && node !== scope) return false;
-    recordHoistedFileReadBindings(node, scope, bindings);
+    recordHoistedVarBindings(node, scope, bindings);
     if (typescriptSyntax.isBinaryExpression(node) && node.operatorToken.kind >= typescriptSyntax.SyntaxKind.FirstAssignment && node.operatorToken.kind <= typescriptSyntax.SyntaxKind.LastAssignment) {
       writes.push(node.left);
     }
@@ -560,15 +560,15 @@ function indexFileReadScope(scope: TsNode, bindings: Map<string, Set<TsNode>>, w
 }
 
 /**
- * Record hoisted var declarations that shadow an imported reader root name in the enclosing scope.
+ * Record hoisted var declarations that shadow a tracked imported name in the enclosing scope.
  * Block-scoped let/const declarations and non-declaration nodes leave bindings unchanged.
  *
  * @param node - AST node inspected as a non-block-scoped variable declaration list
  * @param scope - enclosing scope boundary recorded when a reader root name matches
- * @param bindings - mutable reader-to-scope sets updated in place for matching reader root names
+ * @param bindings - mutable name-to-scope sets updated in place for matching root identifiers
  * @returns Nothing. Adds scope to matching entries in bindings when a var declaration binds a reader root name.
  */
-function recordHoistedFileReadBindings(node: TsNode, scope: TsNode, bindings: Map<string, Set<TsNode>>): void {
+export function recordHoistedVarBindings(node: TsNode, scope: TsNode, bindings: Map<string, Set<TsNode>>): void {
   if (!typescriptSyntax.isVariableDeclarationList(node) || (node.flags & typescriptSyntax.NodeFlags.BlockScoped)) return;
   for (const [callee, shadowedScopes] of bindings) {
     if (variableDeclarationListBindsName(node, callee.split(".", 1)[0] ?? "")) shadowedScopes.add(scope);

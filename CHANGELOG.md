@@ -18,6 +18,7 @@
 - **BREAKING** Changed-line runs can no longer save a baseline, even with `--force`. Run `--generate-baseline` separately without a diff or line filter.
 - `sensitive-data.private-key` also reports private keys with a password and OpenPGP private keys.
 - `docs.todo-without-tracking` and `docs.fixture-purpose-missing` now give advice that clears the finding, such as adding a tracking URL, issue id, owner or date to a TODO.
+- `docs.missing-why-for-complex-code` now tells authors to keep a useful explanation beside the branch. The check still reads only the leading comment.
 - `init` suggests `analyse . --generate-baseline` and then a plain `analyse .`, because `analyse` finds `gruff-baseline.json` on its own.
 - `hook --diff -` now reports whole-file findings, such as `size.file-length`, for files that the patch adds, renames or copies, so `--fail-on` can stop on them. For files that the patch only edits, they stay hidden.
 

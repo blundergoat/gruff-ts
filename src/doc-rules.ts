@@ -5,6 +5,7 @@
 import { commentTextAtLine, hasLeadingCommentBeforeLine } from "./comment-scanner.ts";
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
+import { PARAM_TAG_ADVICE, RETURN_TAG_ADVICE } from "./rules.ts";
 import { type DestructuredParameterSlot, directivePrologueEnd, documentedDefaultAndLaterExports, documentedExportConstants, documentedExportFunctions, documentedMethods, documentedPrivateCallables, type DocumentedExportFunction, type ParsedScript } from "./parsed-script.ts";
 import { isTestPath } from "./project-rules.ts";
 import { byteLine } from "./text-scans.ts";
@@ -51,6 +52,8 @@ interface DocFindingInput {
   line: number;
   symbol: string;
   parameter?: string;
+  // One request can cover both tags even when the return rule owns its severity.
+  combined?: boolean;
 }
 
 // One `@returns` or `@param` tag in a docblock, for the bare-tag checks: its line offset from the
@@ -503,7 +506,7 @@ function pushMissingParamFindings(file: SourceFile, block: DocumentedCallableBlo
   const message = block.hasJsDoc
     ? `Docblock for \`${block.name}\` is missing @param for ${quoted}.`
     : `Comment for \`${block.name}\` must be a JSDoc block (\`/** ... */\`) with @param for ${quoted}${combinedRule ? " and @returns" : ""}.`;
-  findings.push(docFinding({ ruleId: combinedRule ?? "docs.missing-param-tag", message, file, line: block.line, symbol: block.name, parameter: missing.join(", ") }));
+  findings.push(docFinding({ ruleId: combinedRule ?? "docs.missing-param-tag", message, file, line: block.line, symbol: block.name, parameter: missing.join(", "), combined: combinedRule !== undefined }));
 }
 
 /**
@@ -616,10 +619,18 @@ function firstBareTag<T extends DocTagOccurrence>(tags: T[]): T | undefined {
  * Builds an advisory docblock finding whose stable fingerprint derives from the rule, file path, line, and symbol.
  * Leaves the `parameter` metadata field unset under `exactOptionalPropertyTypes` when absent or empty.
  *
- * @param input - Rule identifier, message, source location, symbol, and optional parameter name.
+ * @param input - Rule identifier, message, source location, symbol, optional parameter name and whether both tags are required.
  * @returns Constructed advisory documentation finding.
  */
 function docFinding(input: DocFindingInput): Finding {
+  let remediation = "Update the JSDoc so it documents the current signature and return value.";
+  if (input.combined) {
+    remediation = `Keep the summary in a JSDoc block and explain what each @param controls. ${RETURN_TAG_ADVICE}`;
+  } else if (input.ruleId === "docs.missing-param-tag") {
+    remediation = PARAM_TAG_ADVICE;
+  } else if (input.ruleId === "docs.missing-return-tag") {
+    remediation = RETURN_TAG_ADVICE;
+  }
   return makeFinding({
     ruleId: input.ruleId,
     message: input.message,
@@ -629,7 +640,7 @@ function docFinding(input: DocFindingInput): Finding {
     pillar: "documentation",
     confidence: "medium",
     symbol: input.symbol,
-    remediation: "Update the JSDoc so it documents the current signature and return value.",
+    remediation,
     metadata: { ...(input.parameter ? { parameter: input.parameter } : {}) },
   });
 }

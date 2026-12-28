@@ -64,9 +64,9 @@ interface FunctionBlockScan {
 
 const FUNCTION_BLOCK_PATTERNS = functionBlockPatterns();
 
-// Test findings carry the catalogue's advice in JSON as well as hook output.
-const TEST_QUALITY_ADVICE = new Map(ruleDescriptors()
-  .filter((descriptor) => descriptor.pillar === "test-quality")
+// Only test and missing-function findings use the catalogue fallback. Other block rules supply their own advice.
+const BLOCK_ADVICE = new Map(ruleDescriptors()
+  .filter(({ pillar, ruleId }) => pillar === "test-quality" || ruleId === "docs.missing-exported-function-doc" || ruleId === "docs.missing-internal-function-doc")
   .map((descriptor) => [descriptor.ruleId, descriptor.remediation]));
 
 // Track an opened callable body while discovering the span used by scan rules.
@@ -121,11 +121,11 @@ export interface BlockFindingWithMetadataArgs extends BlockFindingArgs {
  * Use the metadata variant when the rule needs measurements; analysis then replaces the confidence with the rule's catalogue confidence.
  *
  * @param args - Rule details, severity, pillar, file, and block used for the stable source anchor.
- * @returns High-confidence finding anchored to the block span, with test-quality advice attached when available.
+ * @returns High-confidence finding anchored to the block span, with catalogue advice for test and missing-function rules.
  */
 export function blockFinding(args: BlockFindingArgs): Finding {
   const endLine = args.block.startLine + args.block.lineCount - 1;
-  const remediation = TEST_QUALITY_ADVICE.get(args.ruleId);
+  const remediation = BLOCK_ADVICE.get(args.ruleId);
   return makeFinding({ ruleId: args.ruleId, message: args.message, filePath: args.file.displayPath, line: args.block.startLine, endLine, severity: args.severity, pillar: args.pillar, confidence: "high", symbol: args.block.name, ...(remediation === undefined ? {} : { remediation }) });
 }
 
@@ -137,7 +137,7 @@ export function blockFinding(args: BlockFindingArgs): Finding {
  * @returns Medium-confidence finding anchored to the block span with metadata attached and resolved remediation.
  */
 export function blockFindingWithMetadata(args: BlockFindingWithMetadataArgs): Finding {
-  const remediation = args.remediation ?? TEST_QUALITY_ADVICE.get(args.ruleId);
+  const remediation = args.remediation ?? BLOCK_ADVICE.get(args.ruleId);
   return makeFinding({
     ruleId: args.ruleId,
     message: args.message,

@@ -525,6 +525,10 @@ test("fixture-purpose-missing treats JSDoc and // run purpose comments identical
 });
 
 test("a plain comment replaces one missing function comment with one request for both tags", () => {
+  for (const id of ["docs.missing-exported-function-doc", "docs.missing-internal-function-doc"]) {
+    const descriptor = ruleDescriptors().find((rule) => rule.ruleId === id);
+    assert.match(descriptor?.falsePositiveShapes?.[0]?.mitigation ?? "", /JSDoc.*@param.*@returns/, id);
+  }
   const untaggedBody = `export function formatLabel(value: string): string {
   return value.trim();
 }`;
@@ -534,12 +538,16 @@ test("a plain comment replaces one missing function comment with one request for
   const tags = analyseFixture(variants.lineRun).findings.filter((entry) => entry.symbol === "formatLabel" && entry.ruleId.startsWith("docs."));
   assert.deepEqual(tags.map((entry) => entry.ruleId), ["docs.missing-param-tag"]);
   assert.match(tags[0]?.message ?? "", /JSDoc block.*@param for `value`.*@returns/);
+  assert.match(tags[0]?.remediation ?? "", /JSDoc.*@param.*controls.*@returns/);
   const returnOnly = analyseFixture(variants.lineRun, { config: { rules: { "docs.missing-param-tag": { options: { everyCallable: false } } } } });
   assert.deepEqual(returnOnly.findings.filter((row) => row.symbol === "formatLabel").map((row) => row.ruleId), ["docs.missing-return-tag"]);
 });
 
 test("a single JSDoc request respects disabled rules and the stronger configured severity", () => {
-  const source = "// Formats a label.\nexport function formatLabel(value: string) { return value.trim(); }";
+  const source = `// Flush pending entries asynchronously.
+export async function flushAsync(target: string): Promise<void> {
+  await Promise.resolve(target);
+}`;
   const param = "docs.missing-param-tag";
   const result = "docs.missing-return-tag";
   /** Compare the two tag checks on the same public function.
@@ -552,9 +560,13 @@ test("a single JSDoc request respects disabled rules and the stronger configured
   const paramOnly = scan({ [result]: { enabled: false } });
   assert.deepEqual(paramOnly.map((row) => row.ruleId), [param]);
   assert.doesNotMatch(paramOnly[0]?.message ?? "", /@returns/);
+  assert.match(paramOnly[0]?.remediation ?? "", /@param.*controls/);
+  assert.doesNotMatch(paramOnly[0]?.remediation ?? "", /@returns/);
   const strict = scan({ [result]: { severity: "error" } });
   assert.deepEqual(strict.map((row) => [row.ruleId, row.severity]), [[result, "error"]]);
   assert.match(strict[0]?.message ?? "", /@param.*@returns/);
+  assert.match(strict[0]?.remediation ?? "", /JSDoc.*@param.*controls.*@returns/);
+  assert.match(strict[0]?.remediation ?? "", /Promise<void>.*resolves/);
 });
 
 test("return-only scans check exports and preserve the single replacement for internal helpers", () => {
@@ -977,10 +989,12 @@ export class LabelStore {
 }
 `;
   const returnFindings = analyseFixture(source, { fileName: "src/returns.ts" }).findings
-    .filter((entry) => entry.ruleId === "docs.missing-return-tag")
-    .map((entry) => `${entry.symbol}: ${entry.message}`)
-    .sort();
-  assert.deepEqual(returnFindings, [
+    .filter((entry) => entry.ruleId === "docs.missing-return-tag");
+  const advice = new Map(returnFindings.map(row => [row.symbol, row.remediation]));
+  assert.match(advice.get("emitLog") ?? "", /void.*does/);
+  assert.match(advice.get("flushAsync") ?? "", /Promise<void>.*resolves/);
+  assert.match(advice.get("failAlways") ?? "", /never.*control/);
+  assert.deepEqual(returnFindings.map(row => `${row.symbol}: ${row.message}`).sort(), [
     "assertText: Docblock for `assertText` is missing @returns.",
     "clear: Docblock for `clear` has no description for @returns.",
     "clearSlot: Docblock for `clearSlot` is missing @returns.",

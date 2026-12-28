@@ -85,7 +85,7 @@ function parseDiagnostics(file: DiagnosticSourceFile, source: string): string {
 `);
   assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-file-overview"), true);
   assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-interface-doc" && finding.symbol === "DiagnosticSourceFile"), true);
-  assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-internal-function-doc" && finding.symbol === "parseDiagnostics"), true);
+  assert.match(report.findings.find(row => row.ruleId === "docs.missing-internal-function-doc" && row.symbol === "parseDiagnostics")?.remediation ?? "", /JSDoc.*@param.*@returns/);
 
   // Fixture covers documented code that should clear file, interface, and function doc findings.
   const documentedReport = analyseFixture(`/**
@@ -339,10 +339,10 @@ ${routingBranches}
   return value;
 }
 `);
-  const symbols = report.findings
-    .filter((finding) => finding.ruleId === "docs.missing-why-for-complex-code")
-    .map((finding) => finding.symbol);
-  assert.deepEqual(symbols, ["unexplainedRouting"]);
+  const warnings = report.findings.filter((finding) => finding.ruleId === "docs.missing-why-for-complex-code");
+  assert.deepEqual(warnings.map((finding) => finding.symbol), ["unexplainedRouting"]);
+  // A reader may already have the reason beside the branch, outside the leading comment this check reads.
+  assert.match(warnings[0]?.remediation ?? "", /only the leading comment.*keep that explanation there.*constraint or tradeoff/);
 });
 
 // A docblock that states a constraint or a contrast explains the control
@@ -557,7 +557,7 @@ export function loadValue(): string {
   assert.equal(report.findings.filter((finding) => finding.ruleId === "docs.missing-public-doc" && finding.symbol === "PublicValue").length, 1);
   assert.equal(report.findings.filter((finding) => finding.ruleId === "docs.missing-public-doc" && finding.symbol === "PublicMode").length, 1);
   assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-public-doc" && finding.symbol === "loadValue"), false);
-  assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-exported-function-doc" && finding.symbol === "loadValue"), true);
+  assert.match(report.findings.find(row => row.ruleId === "docs.missing-exported-function-doc" && row.symbol === "loadValue")?.remediation ?? "", /JSDoc.*@param.*@returns/);
 });
 
 test("size file-length skips generated lockfiles", () => {
@@ -1058,6 +1058,13 @@ export function logTyped(label: string): void {
  */
 export const pickTyped = (label: string) => label;
 `;
+
+test("bare input and result tags get distinct advice while stale names keep their own repair", () => {
+  const log = analyseFixture(BARE_TAG_SOURCE).findings.filter(row => row.symbol === "logTyped");
+  assert.match(log.find(row => row.ruleId === "docs.missing-param-tag")?.remediation ?? "", /@param.*controls/);
+  assert.match(log.find(row => row.ruleId === "docs.missing-return-tag")?.remediation ?? "", /@returns.*void/);
+  assert.equal(log.find(row => row.ruleId === "docs.stale-param-tag")?.remediation, "Update the JSDoc so it documents the current signature and return value.");
+});
 
 // Runs BARE_TAG_SOURCE with the supplied analysis options so that tests can compare the two tag rules' output.
 // Returns stable, sorted line severity message strings, or an empty list when neither rule emits a finding.
