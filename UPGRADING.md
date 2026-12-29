@@ -171,10 +171,10 @@ Upgrade with `npm install --save-dev @blundergoat/gruff-ts@^0.8.0`.
 If now is not the right time to upgrade, pin the line you came from:
 
 ```bash
-npm install --save-dev @blundergoat/gruff-ts@~0.7
+npm install --save-dev @blundergoat/gruff-ts@~0.8
 ```
 
-Use `@~0.6` or `@~0.5` if you came from one of those. Keep the config and baseline files you had before the upgrade: the version that wrote them still reads them, and the migration commands still convert `0.5` files when you return.
+Use `@~0.7`, `@~0.6` or `@~0.5` if you came from one of those. Keep the config and baseline files you had before the upgrade: the version that wrote them still reads them, and the migration commands still convert `0.5` files when you return.
 
 ## Reporting an upgrade regression
 
