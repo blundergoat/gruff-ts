@@ -24,7 +24,8 @@ For legacy YAML, run `npx gruff-ts migrate-config --config .gruff-ts.yaml --outp
 Your configuration still loads. If you use a baseline, keep the original file and the version of Gruff that wrote it.
 
 - **BREAKING: TypeScript now writes `gruff.baseline.v4`.** An older reader could silently assign a review to a different function with the same name. It rejects v4 with exit `2`. Version 0.9.0 can read your TypeScript `gruff.baseline.v3` file. It refuses to replace that file, even with `--force`. [Upgrade reviews separately](#upgrade-a-typescript-v3-baseline).
-- **The complex-function rationale check is now opt-in.** To keep receiving it, set `rules.docs.missing-why-for-complex-code.enabled` to `true` in `.gruff-ts.yaml`. An existing explicit setting still applies. If you enable it after saving with it off, expect unreviewed rationales to appear.
+- **The complex-function rationale check is now opt-in.** To keep receiving it, set `rules.docs.missing-why-for-complex-code.enabled` to `true` in `.gruff-ts.yaml`. Only an explicit `enabled: true` keeps it running. An entry that sets just its `severity` no longer does. If you enable it after saving with it off, expect unreviewed rationales to appear.
+- **A few code-scanning alerts can close and reopen once.** The corrected numbers also identify SARIF results. In eight projects, 244 of 42,540 identities changed.
 - **BREAKING: a changed-line run can't save a baseline.** `--generate-baseline` exits with code `2` with a diff or line filter such as `--diff`, `--since` or `--changed-ranges`, even with `--force`. Save from a run without those options.
 - **A narrower scan can't replace a baseline.** `--generate-baseline` exits with code `2` if it would drop reviews that it did not check. Repeat the original scan, or pass `--force` to drop them.
 - **A bare `--generate-baseline` saves at the project root.** To keep saving in the current directory, type `--generate-baseline gruff-baseline.json`.
@@ -34,12 +35,15 @@ Upgrade with `npm install --save-dev @blundergoat/gruff-ts@^0.9.0`.
 
 ### Upgrade a TypeScript v3 baseline
 
-A leading comment used to count as another declaration. The same saved key could mean “the first
-function” in one revision and “the second method” in another. A line move alone still preserves a
+A leading comment, or a warning on a variable or type, used to take a number from the functions with
+the same name. The same saved key could mean “the first function” in one revision and “the second
+method” in another. Version 0.9.0 numbers functions first, in the order they appear. A line move alone still preserves a
 review. File-level matches and first declarations retain their counts, except for four checks that
 read the comment above a function: `docs.missing-error-behavior-doc`, `docs.missing-invariant-doc`,
-`docs.missing-side-effect-doc` and `docs.missing-why-for-complex-code`. For later ranks and all four
-checks, Gruff leaves uncertain findings visible as new. It reports `baseline-review-required` and
+`docs.missing-side-effect-doc` and `docs.missing-why-for-complex-code`. A name is also uncertain when it
+belongs to a function stored in a class field, such as `load = () => {}`, or when a function shares it
+with a variable or type that has a warning. For all of these and for later ranks, Gruff leaves uncertain
+findings visible as new. It reports `baseline-review-required` and
 leaves unverified reviews out of the resolved count. A gate such as `--fail-on-new` can therefore
 fail on the first scan.
 

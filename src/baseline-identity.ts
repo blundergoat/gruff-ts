@@ -10,6 +10,7 @@
 // - a finding naming no symbol falls back to its message with measured values normalised, so a grown file keeps its review;
 // - a sensitive finding receives no identity at all, because a stored identity is what would let a review hide a secret.
 import { createHash } from "node:crypto";
+import type { ParsedScript } from "./parsed-script.ts";
 import type { Finding } from "./types.ts";
 
 // Token gruff-ts contributes to every identity, so the same rule on the same path never collides with another port's finding.
@@ -37,6 +38,7 @@ export interface FindingIdentity {
   identity: string;
   subject: string;
   declarationKey: string;
+  rankMoved: boolean;
 }
 
 // One parsed declaration and the lines (plus optional 1-based columns) it covers, used to rank same-named declarations in one file.
@@ -48,6 +50,7 @@ export interface DeclarationSpan {
   startColumn?: number;
   endColumn?: number;
   nameLine?: number;
+  isClassField?: boolean;
 }
 
 // Columns are stored as the fraction after the line number, capped so a long line never reaches the next line's position.
@@ -60,11 +63,47 @@ const MAX_COLUMN_OFFSET = 999_999;
  *
  * The list is what makes the ordinal count declarations rather than findings. Without it a clean earlier
  * declaration takes no slot, so the day it first warns it takes the later declaration's ordinal and stored review.
- * Stable contract: with the list present, a declaration's ordinal does not depend on which findings this run emitted.
+ * Stable contract: with the list present, a function's ordinal does not depend on which findings this run emitted.
+ * A variable or type is numbered after the functions, and only while it has a finding.
  */
 export interface DeclarationPositionResolver {
   (finding: Finding): number;
   sameNamedPositions?: (finding: Finding) => readonly number[];
+  // Whether a function in a class field has this name. Those had no position in v3.
+  namesClassField?: (finding: Finding) => boolean;
+}
+
+/**
+ * Lists functions stored in class fields, such as `load = () => {}`. No size or complexity rule measures them, so
+ * they have no block, but the documentation rules do report them.
+ *
+ * @param root - syntax node searched with everything below it
+ * @param parsed - shared parsed syntax tree for the script
+ * @returns One span for each class field whose value is a function, in no particular order.
+ */
+export function classFieldSpans(root: import("typescript").Node, parsed: ParsedScript): DeclarationSpan[] {
+  const spans: DeclarationSpan[] = [];
+  const members: import("typescript").PropertyDeclaration[] = [];
+  // A loop, because a function that calls itself runs out of stack on long generated call chains.
+  const pending = [root];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    for (const member of (node as { members?: Iterable<import("typescript").PropertyDeclaration> }).members ?? []) members.push(member);
+    node.forEachChild((child) => {
+      pending.push(child);
+    });
+  }
+  for (const member of members) {
+    const name = (member.name as { text?: string } | undefined)?.text;
+    // An enum member or a plain field also has an initializer, but only a function has both parameters and a body.
+    const callable = member.initializer as { parameters?: unknown; body?: unknown } | undefined;
+    if (name && callable?.parameters && callable.body) {
+      const start = parsed.sourceFile.getLineAndCharacterOfPosition(member.getStart(parsed.sourceFile));
+      const end = parsed.sourceFile.getLineAndCharacterOfPosition(member.getEnd());
+      const nameLine = parsed.sourceFile.getLineAndCharacterOfPosition(member.name.getStart(parsed.sourceFile)).line + 1;
+      spans.push({ name, startLine: start.line + 1, startColumn: start.character + 1, endLine: end.line + 1, endColumn: end.character, nameLine, isClassField: true });
+    }
+  }
+  return spans;
 }
 
 /** Raised when a finding cannot be given a durable name, so the run reports a baseline failure instead of guessing. */
@@ -139,17 +178,18 @@ export function computeIdentityFor(toolLanguage: string, ruleId: string, path: s
  * @returns One identity record per input finding in order. Ineligible findings and findings with no usable subject receive undefined.
  */
 export function findingIdentities(findings: Finding[], declarationPosition: DeclarationPositionResolver = declarationPositionByLine): Array<FindingIdentity | undefined> {
-  const ordinals = symbolOrdinals(findings, declarationPosition);
-  return findings.map((finding, index) => {
+  const slots = symbolSlots(findings, declarationPosition);
+  return findings.map((finding) => {
     // Findings classified as sensitive get no baseline identity, so a stored review cannot suppress them.
     if (!isBaselineEligible(finding)) {
       return undefined;
     }
     // Reuse a name assigned across the full scan so a filtered consumer preserves the declaration's original ordinal.
     if (finding.baselineIdentity !== undefined && finding.baselineSubject !== undefined) {
-      return { identity: finding.baselineIdentity, subject: finding.baselineSubject, declarationKey: storedDeclarationKey(finding, finding.baselineSubject) };
+      return { identity: finding.baselineIdentity, subject: finding.baselineSubject, declarationKey: storedDeclarationKey(finding, finding.baselineSubject), rankMoved: finding.baselineRankMoved === true };
     }
-    const subject = baselineSubject(finding, ordinals[index] ?? 0);
+    const named = slots.get(symbolKey(finding) ?? "");
+    const subject = baselineSubject(finding, (named?.positions.indexOf(declarationPosition(finding)) ?? -1) + 1);
     // An unusable subject leaves the finding without a stable match key, so baseline matching cannot hide it.
     if (subject === undefined) {
       return undefined;
@@ -158,42 +198,57 @@ export function findingIdentities(findings: Finding[], declarationPosition: Decl
       identity: computeIdentityFor(TOOL_LANGUAGE, finding.ruleId, finding.filePath, subject),
       subject,
       declarationKey: declarationKey(finding, declarationPosition),
+      rankMoved: named?.isMoved ?? false,
     };
   });
 }
 
-/**
- * Rank same-named declarations within each file so stable baseline identities distinguish namesakes.
- *
- * @param findings - current findings whose file and symbol define each ranking group
- * @param declarationPosition - resolves declaration positions and can supply additional same-name positions
- * @returns One ordinal per finding in input order. Named declarations rank from one, and zero marks a finding with no eligible symbol.
- */
-function symbolOrdinals(findings: Finding[], declarationPosition: DeclarationPositionResolver): number[] {
-  const positionsBySymbol = new Map<string, Set<number>>();
-  for (const finding of findings) {
-    const symbol = namedSymbol(finding);
-    if (symbol !== undefined) {
-      const key = `${finding.filePath}\0${symbol}`;
-      const positions = positionsBySymbol.get(key) ?? new Set<number>();
-      positions.add(declarationPosition(finding));
-      // Include any extra positions supplied by the resolver so declarations without findings can still reserve their slots.
-      for (const position of declarationPosition.sameNamedPositions?.(finding) ?? []) {
-        positions.add(position);
-      }
-      positionsBySymbol.set(key, positions);
-    }
-  }
+// The numbering order for one name in one file: functions first, then variables and types with a finding.
+interface SymbolSlots {
+  positions: number[];
+  isMoved: boolean;
+}
 
-  return findings.map((finding) => {
-    const symbol = namedSymbol(finding);
-    // With no eligible symbol, zero signals that there is no declaration rank to use.
-    if (symbol === undefined) {
-      return 0;
+/**
+ * Identify the numbering group a finding belongs to.
+ *
+ * @param finding - finding whose file and symbol name the group
+ * @returns The file and symbol joined, or undefined for a finding with no eligible symbol.
+ */
+function symbolKey(finding: Finding): string | undefined {
+  const symbol = namedSymbol(finding);
+  return symbol === undefined ? undefined : `${finding.filePath}\0${symbol}`;
+}
+
+/**
+ * Order same-named declarations within each file so stable baseline identities distinguish namesakes.
+ * Functions come first because every one is listed. A variable or type is listed only while it has a finding, so
+ * numbering it among them moved a saved review to the next function as soon as someone fixed the variable.
+ *
+ * @param findings - current findings whose file and symbol define each group
+ * @param declarationPosition - resolves declaration positions and can supply the positions of every same-named function
+ * @returns Positions in numbering order for each group, and whether v3 could have numbered that group differently.
+ */
+function symbolSlots(findings: Finding[], declarationPosition: DeclarationPositionResolver): Map<string, SymbolSlots> {
+  const groups = new Map<string, { functions: Set<number>; reported: Set<number>; isMoved: boolean }>();
+  for (const finding of findings) {
+    const key = symbolKey(finding);
+    if (key === undefined) {
+      continue;
     }
-    const positions = [...(positionsBySymbol.get(`${finding.filePath}\0${symbol}`) ?? new Set<number>())].sort((left, right) => left - right);
-    return positions.indexOf(declarationPosition(finding)) + 1;
-  });
+    const group = groups.get(key) ?? { functions: new Set<number>(), reported: new Set<number>(), isMoved: false };
+    group.reported.add(declarationPosition(finding));
+    for (const position of declarationPosition.sameNamedPositions?.(finding) ?? []) {
+      group.functions.add(position);
+    }
+    group.isMoved ||= declarationPosition.namesClassField?.(finding) ?? false;
+    groups.set(key, group);
+  }
+  return new Map([...groups].map(([key, { functions, reported, isMoved }]) => {
+    const others = [...reported].filter((position) => !functions.has(position));
+    const positions = [functions, others].flatMap((group) => [...group].sort((left, right) => left - right));
+    return [key, { positions, isMoved: isMoved || (functions.size > 0 && others.length > 0) }];
+  }));
 }
 
 /**
@@ -293,6 +348,8 @@ export function declarationPositionFromSpans(spansByFile: Map<string, Declaratio
     }
     return (spansByFile.get(finding.filePath) ?? []).filter((span) => span.name === symbol).map(spanPosition);
   };
+  resolver.namesClassField = (finding: Finding) =>
+    (spansByFile.get(finding.filePath) ?? []).some((span) => span.isClassField === true && span.name === namedSymbol(finding));
   return resolver;
 }
 

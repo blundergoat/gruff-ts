@@ -4,15 +4,17 @@
 // The upgrade cases protect the earlier review file if regeneration or migration cannot read it.
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { applyBaseline, baselineReviewDiagnostics, migrateBaseline, requireOverwritableDefaultPath, writeBaseline } from "./baseline-file.ts";
-import { baselineSubject, computeIdentityFor, declarationPositionFromSpans, findingIdentities, normaliseMeasuredValues } from "./baseline-identity.ts";
+import { baselineSubject, classFieldSpans, computeIdentityFor, declarationPositionFromSpans, findingIdentities, normaliseMeasuredValues } from "./baseline-identity.ts";
 import { applyBaselineOptions } from "./baseline-options.ts";
-import { analyseProject } from "./test-fixtures.ts";
+import { parseScript } from "./parsed-script.ts";
+import { analyseProject, REPO_ROOT } from "./test-fixtures.ts";
 import type { AnalysisOptions, Finding } from "./types.ts";
 
 // The digests the family case file pins for other ports; reproducing them is the only proof the rule is one rule.
@@ -269,6 +271,78 @@ test("a reviewed function that throws neither hides a namesake nor loses its rev
   });
 });
 
+// One documented and one summary-only `load`, as a class field and as a function. Only the summary-only one warns.
+// Returns the parameter warnings, in source order.
+function loadWarnings(isFieldDocumented: boolean): Finding[] {
+  const [bare, full] = ["/** Loads the rows. */", "/**\n * Loads the rows.\n * @param id Row id.\n * @returns The rows.\n */"];
+  const [field, callable] = isFieldDocumented ? [full, bare] : [bare, full];
+  const source = `class Store {\n${field}\nload = (id) => { return id; };\n}\n${callable}\nfunction load(id) { return id; }\n`;
+  return analyseProject({ "rows.js": source }).findings.filter((item) => item.ruleId === "docs.missing-param-tag");
+}
+
+// A function kept in a class field had no recorded position, so a review of `function load` also hid the field's own warning.
+test("a review of a function never hides the same warning on a class field with its name", () => {
+  withProject((dir) => {
+    const path = join(dir, "saved.json");
+    const [reviewed, introduced] = [loadWarnings(true), loadWarnings(false)];
+    assert.deepEqual([reviewed.length, introduced.length], [1, 1]);
+    writeBaseline(path, reviewed);
+    assert.deepEqual(applyBaseline(path, reviewed).statuses, ["unchanged"]);
+    assert.deepEqual(applyBaseline(path, introduced).statuses, ["new"]);
+  });
+});
+
+// 0.8.0 saved the function as load#1, the position the class field holds now. This writes such a file, whose review
+// must stay unmatched because it names either one.
+test("a v3 review of a name that a class field shares needs checking again", () => {
+  withProject((dir) => {
+    const path = join(dir, "original.json");
+    const row = { identity: computeIdentityFor("ts", "docs.missing-param-tag", "rows.js", "load#1"), count: 1, ruleId: "docs.missing-param-tag", path: "rows.js", subject: "load#1" };
+    writeFileSync(path, JSON.stringify({ schemaVersion: "gruff.baseline.v3", toolLanguage: "ts", occurrences: [row] }));
+    const older = applyBaseline(path, loadWarnings(false));
+    assert.deepEqual([older.statuses, older.unverified.length, older.counts.absent], [["new"], 1, 0]);
+    // The clean field has the first position, so the function's warning has another number. A hook must still mention the review.
+    const renumbered = applyBaseline(path, loadWarnings(true), undefined, false);
+    assert.deepEqual([renumbered.statuses, baselineReviewDiagnostics(renumbered.unverified, renumbered.findings, "edit").length], [["new"], 1]);
+    // With no warning left on either one, the review is resolved whichever it was.
+    assert.equal(applyBaseline(path, []).counts.absent, 1);
+  });
+});
+
+// The other rules can scan a long generated call chain, so this search must not be the first to run out of stack.
+test("the search for class fields does not depend on how deeply the source nests", () => {
+  const source = `class Store {\n  load = (id) => id;\n}\nstart()${".then()".repeat(20_000)};\n`;
+  const parsed = parseScript({ displayPath: "rows.js", isScript: true }, source);
+  assert.ok(parsed);
+  assert.deepEqual(classFieldSpans(parsed.sourceFile, parsed).map((span) => span.name), ["load"]);
+});
+
+// Fixing a warning on `const cb` used to renumber the functions named cb, so the next one took over a saved review.
+// This writes reviews in both formats and checks that each function must keep its own.
+test("fixing a variable's warning leaves the reviews of same-named functions in place", () => {
+  withProject((dir) => {
+    const path = join(dir, "saved.json");
+    const wide = "a, b, c, d, e, f, g, h";
+    // Scans one variable and two functions named cb. A function warns only when its parameter list is the wide one.
+    // Returns the findings on cb.
+    const rows = (name: string, first: string, second: string) => analyseProject({
+      "rows.js": `function total() {\n  const ${name} = 3;\n  return ${name};\n}\nfunction cb(${first}) { return first; }\nclass Other {\n  cb(${second}) { return first; }\n}\n`,
+    }).findings.filter((item) => ["size.parameter-count", "naming.short-variable"].includes(item.ruleId) && item.symbol === "cb");
+    const saved = rows("cb", wide, "first");
+    assert.deepEqual(saved.map((item) => item.baselineSubject).sort(), ["cb#1", "cb#3"]);
+    writeBaseline(path, saved);
+    assert.deepEqual(applyBaseline(path, rows("count", "first", wide)).statuses, ["new"]);
+    assert.deepEqual(applyBaseline(path, rows("count", wide, "first")).statuses, ["unchanged"]);
+
+    // In v3 the variable came first, so its saved cb#1 is neither the function now numbered cb#1 nor a fixed warning.
+    const entry = { ruleId: "naming.short-variable", path: "rows.js", subject: "cb#1" };
+    const occurrence = { ...entry, identity: computeIdentityFor("ts", entry.ruleId, entry.path, entry.subject), count: 1 };
+    writeFileSync(path, JSON.stringify({ schemaVersion: "gruff.baseline.v3", toolLanguage: "ts", occurrences: [occurrence] }));
+    const older = applyBaseline(path, saved);
+    assert.deepEqual([older.statuses, older.unverified.length, older.counts.absent], [["new", "new"], 1, 0]);
+  });
+});
+
 // Build the two histories with the analyser so filtered views reuse the identities assigned before selection.
 // Returns only the tag and rationale warnings, in source order.
 function routeWarnings(documentFirst: boolean, addMethod: boolean): Finding[] {
@@ -349,9 +423,18 @@ test("a baseline written by another port is refused", () => {
     const path = join(dir, "baseline.json");
     writeBaseline(path, [finding()]);
     const document = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    writeFileSync(path, JSON.stringify({ ...document, toolLanguage: "go" }));
+    // Another tool can also use a format this version does not know. Its writer still explains the refusal best.
+    for (const schemaVersion of ["gruff.baseline.v3", "gruff.baseline.v4", "gruff.baseline.v5"]) {
+      const bytes = JSON.stringify({ ...document, schemaVersion, toolLanguage: "go" });
+      writeFileSync(path, bytes);
 
-    assert.throws(() => applyBaseline(path, [finding()]), /written by go/u);
+      // Only a save can replace the file, so only its refusal offers --force.
+      assert.throws(() => applyBaseline(path, [finding()]), (error: Error) => /written by gruff-go.*separate filename/u.test(error.message) && !error.message.includes("--force"));
+      const save = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "analyse", ".", "--no-config", "--generate-baseline=baseline.json"], { cwd: dir, encoding: "utf8" });
+      assert.equal(save.status, 2, save.stdout);
+      assert.match(`${save.stdout}${save.stderr}`, /written by gruff-go.*separate filename.*--force/u);
+      assert.equal(readFileSync(path, "utf8"), bytes);
+    }
   });
 });
 

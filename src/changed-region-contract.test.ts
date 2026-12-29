@@ -570,6 +570,8 @@ test("a same-named function crossing its limit is reported only when both versio
       [classWithRun("First", 5) + grown, [9]],
       [grown, []],
       [classWithRun("First", 5) + grown + classWithRun("Third", 5), []],
+      // No size rule measures a class field, so adding one cannot make the measured functions incomparable.
+      [`${classWithRun("First", 5)}${grown}class Third {\n  run = () => 1;\n}\n`, [9]],
     ];
     for (const [source, expected] of versions) {
       writeFixtureFiles(repoDir, { "tasks.ts": source });

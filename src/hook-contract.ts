@@ -923,8 +923,9 @@ function measuredFunctions(report: AnalysisReport, spans?: Map<string, Declarati
     if (finding.ruleId !== "size.function-length" || !finding.symbol) {
       continue;
     }
+    // No size rule measures a class field, so it cannot make two versions of a function incomparable.
     const namesakes = (spans?.get(finding.filePath) ?? [])
-      .filter((span) => span.name === finding.symbol)
+      .filter((span) => span.name === finding.symbol && !span.isClassField)
       .sort(bySourceOrder);
     const matches = namesakes.filter((span) => span.startLine === finding.line && span.endLine === finding.endLine);
     if (matches.length === 1) {

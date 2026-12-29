@@ -249,6 +249,8 @@ export interface Finding {
    * Absent wherever `baselineIdentity` is, because the two are computed together or not at all.
    */
   baselineSubject?: string;
+  // True when a v3 file could have numbered this name differently, so its saved reviews need checking again.
+  baselineRankMoved?: boolean;
 }
 
 /**

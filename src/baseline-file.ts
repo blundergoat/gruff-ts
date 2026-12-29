@@ -188,14 +188,15 @@ export function applyBaseline(path: string, findings: Finding[], declarationPosi
   const document = readBaselineDocument(path);
   const identities = findingIdentities(findings, declarationPosition);
   const groups = groupByIdentity(findings, identities);
-  const { reviewed, unverified } = verifiedReviews(document, groups, countResolved);
+  const { reviewed, unverified } = verifiedReviews(document, groups, movedNames(findings, identities));
   const statuses = classify(findings, identities, groups, reviewed);
   // Only a whole-project scan can tell that a reviewed finding is gone rather than unread.
   const resolved = countResolved ? resolvedSurplus([...reviewed.values()], groups, statuses) : [];
 
   return {
     schemaVersion: document.schemaVersion,
-    unverified,
+    // A partial scan cannot tell whether a review with no matching finding still applies.
+    unverified: countResolved ? unverified : reviewsOf(unverified, findings.map((finding, index) => ({ finding, named: identities[index] }))),
     findings: findings.filter((_, index) => statuses[index] !== "unchanged"),
     statuses,
     counts: {
@@ -334,11 +335,21 @@ export class BaselineFileError extends Error {}
  * Reads and validates the v3 or v4 baseline at path for this tool language, including every occurrence row.
  *
  * @param path - baseline file path to read and validate
+ * @param isSave - true when the caller wants to replace the file, so that refusing another tool's file also offers --force
  * @returns Validated baseline document with checked occurrence rows.
  * @throws {BaselineFileError} - the file is unreadable, malformed, from an unsupported schema or port, or contains an invalid row
  */
-export function readBaselineDocument(path: string): BaselineDocument {
+export function readBaselineDocument(path: string, isSave = false): BaselineDocument {
   const parsed = parsedBaselineFile(path);
+  const isReadable = parsed.schemaVersion === BASELINE_SCHEMA_VERSION || parsed.schemaVersion === PREVIOUS_BASELINE_SCHEMA_VERSION;
+  // A baseline names its writer, so another port's file is refused instead of reporting every row resolved.
+  // This comes first, because another port's own format is neither old nor something to migrate.
+  if (parsed.toolLanguage !== TOOL_LANGUAGE && (isReadable || FAMILY_TOOL_LANGUAGES.has(String(parsed.toolLanguage)))) {
+    throw new BaselineFileError(
+      `baseline ${path} was written by ${writerName(parsed.toolLanguage)} and this run is gruff-${TOOL_LANGUAGE}; baselines are not shared across languages. ` +
+        `Use a separate filename for each tool${isSave ? ", or pass --force to overwrite it" : ""}`,
+    );
+  }
   // A 0.5 file fails closed and names the command that carries its reviews forward, so nothing is silently dropped.
   if (parsed.schemaVersion === LEGACY_BASELINE_SCHEMA_VERSION) {
     throw new BaselineFileError(
@@ -346,12 +357,8 @@ export function readBaselineDocument(path: string): BaselineDocument {
     );
   }
   // Reject files whose review format this version cannot interpret.
-  if (parsed.schemaVersion !== BASELINE_SCHEMA_VERSION && parsed.schemaVersion !== PREVIOUS_BASELINE_SCHEMA_VERSION) {
+  if (!isReadable) {
     throw new BaselineFileError(`unsupported baseline schema in ${path}`);
-  }
-  // A baseline names its writer, so another port's file is refused instead of reporting every row resolved.
-  if (parsed.toolLanguage !== TOOL_LANGUAGE) {
-    throw new BaselineFileError(`baseline ${path} was written by ${writerName(parsed.toolLanguage)} and this run is ${TOOL_LANGUAGE}; baselines are not shared across languages`);
   }
   // A review with no entries can use an empty list. An omitted list cannot establish what was reviewed.
   if (!parsed.occurrences) {
@@ -416,10 +423,10 @@ function unreadableReason(error: unknown): string {
  * Names the port that wrote a refused baseline without quoting arbitrary file input.
  *
  * @param toolLanguage - raw toolLanguage field read from the baseline document
- * @returns Family port language name when recognized, or "an unrecognised port" otherwise.
+ * @returns Tool name such as "gruff-go" when recognized, or "an unrecognised port" otherwise.
  */
 function writerName(toolLanguage: unknown): string {
-  return typeof toolLanguage === "string" && FAMILY_TOOL_LANGUAGES.has(toolLanguage) ? toolLanguage : "an unrecognised port";
+  return typeof toolLanguage === "string" && FAMILY_TOOL_LANGUAGES.has(toolLanguage) ? `gruff-${toolLanguage}` : "an unrecognised port";
 }
 
 /**
@@ -505,44 +512,82 @@ function groupByIdentity(findings: Finding[], identities: Array<FindingIdentity 
 }
 
 /**
- * In v3, a warning on a leading comment could take a declaration slot before any rule on the same symbol.
- * A file-level key has no slot and a later declaration could never have moved down to rank one.
+ * Lists the names whose first position may have belonged to something else in a v3 file.
+ *
+ * @param findings - current findings, in the order their identities were computed
+ * @param identities - identity for each finding, undefined where it has none
+ * @returns One key per affected name: its file and the subject of its first position.
+ */
+function movedNames(findings: Finding[], identities: Array<FindingIdentity | undefined>): Set<string> {
+  return new Set(findings.flatMap((finding, index) => identities[index]?.rankMoved ? [`${finding.filePath}\0${finding.symbol}#1`] : []));
+}
+
+/**
+ * In v3, a warning on a leading comment could take a declaration slot before any rule on the same symbol. So could a
+ * warning on a variable or type, and a function in a class field had no slot of its own.
+ * A file-level key has no slot. A first position stays unless its name has one of the last two causes now.
  *
  * @param entry - saved review, possibly limited to identity and count
  * @param group - current matches for that identity, absent when the old key disappeared
+ * @param moved - names v3 could have numbered differently, each as a file and first subject
  * @returns True when the owner is unaffected. Only a missing key needs verified row details to resolve.
  */
-function hasVerifiedV3Owner(entry: BaselineEntry, group: IdentityGroup | undefined): boolean {
+function hasVerifiedV3Owner(entry: BaselineEntry, group: IdentityGroup | undefined, moved: ReadonlySet<string>): boolean {
   // A live match must stand on the analyser's own subject. Saved labels never grant a review.
   const ruleId = group ? group.ruleId : entry.ruleId;
   const subject = group ? group.subjects[0] : entry.subject;
   if (!ruleId || !subject || COMMENT_RANKED_IN_V3_RULES.has(ruleId)) return false;
   if (/#\d+$/u.test(subject) && !subject.endsWith("#1")) return false;
+  if (moved.has(`${group ? group.path : entry.path}\0${subject}`)) return false;
   return group !== undefined || (entry.path !== undefined && computeIdentityFor(TOOL_LANGUAGE, ruleId, entry.path, subject) === entry.identity);
 }
 
 /**
  * Invariant: an uncertain v3 review can neither suppress a warning nor count as resolved.
- * Partial scans do not assess missing rows, so an unrelated review cannot block an edit.
  *
  * @param document - validated review file for this run
  * @param groups - current eligibility and declaration ownership by identity
- * @param countResolved - whether the scan can account for absent reviews
+ * @param moved - names v3 could have numbered differently, each as a file and first subject
  * @returns Usable review counts and the uncertain rows, kept separate until the caller knows which findings to report.
  */
-function verifiedReviews(document: BaselineDocument, groups: Map<string, IdentityGroup>, countResolved: boolean) {
+function verifiedReviews(document: BaselineDocument, groups: Map<string, IdentityGroup>, moved: ReadonlySet<string>) {
   const reviewed = new Map<string, BaselineEntry>();
   const unverified: BaselineEntry[] = [];
   for (const entry of document.occurrences) {
     const group = groups.get(entry.identity);
-    if (group === undefined && !countResolved) continue;
-    if (document.schemaVersion === PREVIOUS_BASELINE_SCHEMA_VERSION && !hasVerifiedV3Owner(entry, group)) {
+    if (document.schemaVersion === PREVIOUS_BASELINE_SCHEMA_VERSION && !hasVerifiedV3Owner(entry, group, moved)) {
       unverified.push(entry);
       continue;
     }
     reviewed.set(entry.identity, entry);
   }
   return { reviewed, unverified };
+}
+
+/**
+ * Identify a rule's warning on a name, whichever declaration of that name has it.
+ *
+ * @param ruleId - rule that reported the warning
+ * @param path - file that declares the name
+ * @param subject - baseline subject, whose declaration number is left out
+ * @returns One key per rule, file and name.
+ */
+function ruleNameKey(ruleId: string, path: string, subject: string): string {
+  return `${ruleId}\0${path}\0${subject.replace(/#\d+$/u, "")}`;
+}
+
+/**
+ * Select the uncertain reviews that could be about one of the findings. A review's number may have changed, so its rule
+ * and name decide. A row whose descriptive fields do not reproduce its identity has only that identity.
+ *
+ * @param unverified - v3 rows whose owner the baseline could not establish
+ * @param current - findings with their identity and subject, undefined where a finding has none
+ * @returns The matching rows in their original order.
+ */
+function reviewsOf(unverified: BaselineEntry[], current: { finding: Finding; named: Pick<FindingIdentity, "identity" | "subject"> | undefined }[]): BaselineEntry[] {
+  const known = new Set(current.flatMap(({ finding, named }) => named ? [named.identity, ruleNameKey(finding.ruleId, finding.filePath, named.subject)] : []));
+  return unverified.filter(({ identity, ruleId, path, subject }) => known.has(identity) || (ruleId !== undefined && path !== undefined && subject !== undefined
+    && known.has(ruleNameKey(ruleId, path, subject)) && computeIdentityFor(TOOL_LANGUAGE, ruleId, path, subject) === identity));
 }
 
 /**
@@ -555,11 +600,11 @@ function verifiedReviews(document: BaselineDocument, groups: Map<string, Identit
  * @returns One nonfatal warning for all affected occurrences, or none when no uncertain review applies.
  */
 export function baselineReviewDiagnostics(unverified: BaselineEntry[], visible: Finding[], scope: "edit" | "scan"): RunDiagnostic[] {
-  const reported = new Set(visible.map((finding) => finding.baselineIdentity));
-  let withheld = 0;
-  for (const entry of unverified) {
-    if (scope === "scan" || reported.has(entry.identity)) withheld += entry.count;
-  }
+  const shown = visible.map((finding) => {
+    const { baselineIdentity: identity, baselineSubject: subject } = finding;
+    return { finding, named: identity !== undefined && subject !== undefined ? { identity, subject } : undefined };
+  });
+  const withheld = (scope === "scan" ? unverified : reviewsOf(unverified, shown)).reduce((total, entry) => total + entry.count, 0);
   if (!withheld) return [];
   return [{
     diagnosticType: "baseline-review-required",

@@ -7,7 +7,7 @@ import { readFileSync, statSync } from "node:fs";
 import { cwd } from "node:process";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { recordHistory, sortedUniqueFindings } from "./baseline.ts";
-import { declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
+import { classFieldSpans, declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
 import { scanFilesWithWorkers, type FileScanMessage } from "./file-scan-workers.ts";
 import { applyBaselineOptions, type BaselineApplication } from "./baseline-options.ts";
 import { CHANGED_REGION_DIAGNOSTIC_TYPE, ChangedRegionError, changedRegionScope, filterChangedFindings, filterScopedDiagnostics, refuseLinksLeavingProject, type ChangedRegionScope } from "./changed-regions.ts";
@@ -852,7 +852,7 @@ function withBaselineIdentities(findings: Finding[], spansByFile: Map<string, De
   return findings.map((finding, index) => {
     const named = identities[index];
     // Publishing the subject beside the identity is what lets the hook state the ordinal instead of re-deriving it.
-    return named === undefined ? finding : { ...finding, baselineIdentity: named.identity, baselineSubject: named.subject };
+    return named === undefined ? finding : { ...finding, baselineIdentity: named.identity, baselineSubject: named.subject, baselineRankMoved: named.rankMoved };
   });
 }
 
@@ -862,13 +862,13 @@ function withBaselineIdentities(findings: Finding[], spansByFile: Map<string, De
  *
  * @param source - raw UTF-8 source text of the script
  * @param parsed - shared parsed syntax tree for the script
- * @returns Declaration spans covering named functions, methods, callable bindings, and measured-only inline callables.
+ * @returns Declaration spans covering named functions, methods, callable bindings, class-field functions, and measured-only inline callables.
  */
 function fileDeclarationSpans(source: string, parsed: ParsedScript): DeclarationSpan[] {
   const blocks = functionBlocks(source, source, parsed);
   // Keep positions for measured inline functions too, so two functions named `<iife>` can have separate baseline entries.
   const measuredOnly = measuredOnlyFunctionBlocks(source, maskNonCode(source), parsed);
-  return keepColumnsOnSharedLines([...blocks, ...measuredOnly].map((block) => blockDeclarationSpan(block, parsed)));
+  return keepColumnsOnSharedLines([...blocks, ...measuredOnly].map((block) => blockDeclarationSpan(block, parsed)).concat(classFieldSpans(parsed.sourceFile, parsed)));
 }
 
 /**
