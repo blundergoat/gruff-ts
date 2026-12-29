@@ -29,7 +29,7 @@ export interface BaselineCoverage {
  */
 export function checkReplacement(path: string, options: AnalysisOptions, rows: BaselineEntry[], coverage: BaselineCoverage, wholeProject: boolean): void {
   if (!existsSync(path)) return;
-  const previous = readBaselineDocument(path);
+  const previous = readBaselineDocument(path, true);
   const current = new Map(rows.map((row) => [row.identity, row.count]));
   const lost = previous.occurrences.filter((row) => row.count > (current.get(row.identity) ?? 0));
   if (lost.length === 0) return;

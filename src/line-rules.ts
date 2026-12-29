@@ -333,7 +333,8 @@ function literalCheckExemption(ruleId: string, context: LineRuleContext): ((inde
 
 /**
  * Checks for SQL whose only runtime parts are quoted table or column names, such as `DELETE FROM ${mysql.escapeId(table)}`.
- * A driver cannot bind a name as a parameter, so quoting is the safe way to insert one.
+ * A driver cannot bind a name as a parameter, so quoting is the safe way to insert one. Inside a text such as `'${quoteName(name)}'` the
+ * value can still end that text, because such a helper escapes another kind of quote.
  *
  * @param call - source line from the start of the query call
  * @returns True when one template on this line is the whole statement and every insertion is one call to an identifier-quoting helper.
@@ -341,7 +342,10 @@ function literalCheckExemption(ruleId: string, context: LineRuleContext): ((inde
 function insertsOnlyQuotedIdentifiers(call: string): boolean {
   const template = /^\w+\s*\(\s*`([^`]*)`\s*[,)]/.exec(call)?.[1] ?? "";
   const insertions = [...template.matchAll(/\$\{([^}]*)\}/g)].map((match) => match[1] ?? "");
-  return insertions.length > 0 && insertions.every((insertion) => /^\s*(?:[\w$]+\.)*(?:escape|quote)(?:Path|Identifiers?|Id|Name|Table(?:Name)?|Column(?:Name)?)\([^()]*\)\s*$/.test(insertion));
+  // The text before an insertion inside a SQL string has an odd number of single quotes. The insertions themselves do not count.
+  const texts = template.split(/\$\{[^}]*\}/);
+  const isInsideText = texts.slice(0, -1).some((_, index) => texts.slice(0, index + 1).join("").split("'").length % 2 === 0);
+  return insertions.length > 0 && !isInsideText && insertions.every((insertion) => /^\s*(?:[\w$]+\.)*(?:escape|quote)(?:Path|Identifiers?|Id|Name|Table(?:Name)?|Column(?:Name)?)\([^()]*\)\s*$/.test(insertion));
 }
 
 /**
@@ -397,7 +401,7 @@ const WINDOW_LINK_NAME = /^(?:global|self|top|parent)$/;
  * Brackets and type assertions are looked through, and one side of a choice such as `window || global` is enough.
  *
  * @param receiver - Expression whose `eval` method is called.
- * @returns True for names such as `window`, `parent` and `frame.contentWindow`; false for other objects, such as `redis` and `node.parent`.
+ * @returns True for names such as `window`, `parent`, `frame.contentWindow` and `window["parent"]`; false for other objects, such as `redis` and `node.parent`.
  */
 function isWindowObject(receiver: TsNode): boolean {
   const owner = unwrap(receiver);
@@ -407,8 +411,10 @@ function isWindowObject(receiver: TsNode): boolean {
   if (typescriptSyntax.isBinaryExpression(owner)) {
     return isWindowObject(owner.left) || isWindowObject(owner.right);
   }
-  if (typescriptSyntax.isPropertyAccessExpression(owner)) {
-    return WINDOW_NAME.test(owner.name.text) || (WINDOW_LINK_NAME.test(owner.name.text) && isWindowObject(owner.expression));
+  const isFixedKey = typescriptSyntax.isElementAccessExpression(owner) && typescriptSyntax.isStringLiteralLike(owner.argumentExpression);
+  if (typescriptSyntax.isPropertyAccessExpression(owner) || isFixedKey) {
+    const name = typescriptSyntax.isPropertyAccessExpression(owner) ? owner.name.text : (owner.argumentExpression as import("typescript").StringLiteralLike).text;
+    return WINDOW_NAME.test(name) || (WINDOW_LINK_NAME.test(name) && isWindowObject(owner.expression));
   }
   return typescriptSyntax.isIdentifier(owner) && (WINDOW_NAME.test(owner.text) || WINDOW_LINK_NAME.test(owner.text));
 }

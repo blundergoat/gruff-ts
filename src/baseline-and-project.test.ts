@@ -1023,7 +1023,7 @@ test("analyse reports an unusable baseline as an exit-2 diagnostic in the report
       ["null-row.json", /occurrences\[0\] must be an object/],
       ["bad-row.json", /occurrences\[0\]\.identity must be 16 lowercase hex characters/],
       ["not-json.txt", /cannot be read: the file is not valid JSON/],
-      ["foreign.json", /was written by an unrecognised port and this run is ts/],
+      ["foreign.json", /was written by an unrecognised port and this run is gruff-ts/],
     ] as const) {
       const result = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "analyse", ".", "--baseline", baselinePath, "--format", "json", "--fail-on", "none", "--no-config"], {
         cwd: projectRoot,

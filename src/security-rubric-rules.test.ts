@@ -745,6 +745,10 @@ run(...eval(script)); // fires
 (redis || memcached).eval(script);
 (window.parent as any).eval(script); // fires
 (self as any).eval(script); // fires
+window["parent"].eval(script); // fires
+frame["contentWindow"].eval(script); // fires
+redis["parent"].eval(script);
+window[name].eval(script);
 (node.parent as Scope).eval(scope);
 (node.parent ?? node).eval(scope);
 (compiler.global as any).eval(scope);

@@ -1071,8 +1071,10 @@ test("sql-concatenation excludes statements that insert only quoted identifiers"
     "db.query(`DELETE FROM ${this.escapePath(table)}` + where);",
     "db.query(\"SELECT * FROM \" + table + ` ORDER BY ${mysql.escapeId(column)}`);",
     "db.query(`DELETE FROM ${this.escapePath(table)} WHERE id = ?`, [id]);",
+    "db.query(`SELECT * FROM users WHERE name = '${quoteIdentifier(name)}'`);",
+    "db.query(`SELECT * FROM ${quoteIdentifier(table)} WHERE state = 'open' ORDER BY ${quoteIdentifier(column)}`);",
   ].join("\n"));
-  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.sql-concatenation").map((finding) => finding.line), [2, 3, 5, 6, 7, 8]);
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "security.sql-concatenation").map((finding) => finding.line), [2, 3, 5, 6, 7, 8, 10]);
 });
 
 test("eval-call retains text fallback when parsing fails", () => {
