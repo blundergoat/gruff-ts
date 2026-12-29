@@ -1,6 +1,6 @@
 ---
 category: rule-scanners
-last_reviewed: 2026-11-25
+last_reviewed: 2026-12-25
 ---
 
 # Rule scanner footguns
@@ -38,20 +38,18 @@ When implementing or extending this rule, require static evidence before emittin
 ## Footgun: per-line walkers miss multi-line conditional context
 
 **Status:** active | **Created:** 2026-05-26 | **Evidence:** ACTUAL_MEASURED
-**Decision changed:** When a rule needs a structural property of a declaration, read it from the shared parse instead of inspecting lines; a line walker only sees the shape the first line happens to show.
+**Decision changed:** Read structural facts from the shared parse, not from lines, whenever a rule needs nesting, statement order or whether a declaration has a body; a line walker only sees the shape the first line happens to show.
 **Trigger phase:** ACT
-**Incident count:** 2
-**Latest occurrence:** 2026-08-08
+**Incident count:** 3
+**Latest occurrence:** 2026-12-25
 
-`analyseUnreachable` (`src/dead-code-rules.ts`, search: `function analyseUnreachable`) walks lines one at a time and originally tracked "previous line was a braceless conditional opener" as a single boolean. That works for `if (x)\n  return;\nnext` (single-line predicate), but for the multi-line variant - `if (\n  a &&\n  b\n)\n  return;\nnext` - the boolean only set true on line 1 and was already false by the time the walker reached `return;`, so the next line got falsely flagged as unreachable.
+**Prevention:** Read nesting and statement order from the shared parse, and report nothing when the file does not parse cleanly. Do not repair a line walker with a better line heuristic, because it fails again on the next layout. Test the rule on repositories it was never tuned on. The usual test projects can all be quiet while the rule is wrong.
 
-The fix in `src/dead-code-rules.ts` (search: `isConsequentPending`) tracks open-paren depth across lines plus a `isConsequentPending` flag for the one-line consequent that follows the closing `)`. Both states must be active for `isInConditionalBranch` to be true.
+`analyseUnreachable` in `src/dead-code-rules.ts` used to walk lines and keep one flag for "the previous line opened a conditional without braces". That worked for `if (x)\n  return;\nnext`. In `if (\n  a &&\n  b\n)\n  return;\nnext` the flag was already false at `return;`, so the next line was reported as unreachable. The first repair counted open parentheses across lines.
 
-Second occurrence, 2026-08-08: `isBodyLessDeclaration` in `src/blocks.ts`, removed with both rules it served by precision-floor M02 (ADR-021), decided whether a callable had an implementation by testing the first non-comment line for `)...;`. A single-line interface method matched, but a multi-line one starts at `findMany(`, so the walker called it an implementation and `waste.empty-function` plus `waste.unused-parameter` fired on a signature that cannot have a body. Reported on PR #9 and reproduced with a two-parameter interface method.
+**Recurrence 2026-08-08:** `isBodyLessDeclaration` in `src/blocks.ts`, removed with both rules it served by precision-floor M02 (ADR-021), decided whether a callable had an implementation by testing the first non-comment line for `)...;`. A single-line interface method matched, but a multi-line one starts at `findMany(`, so the walker called it an implementation and `waste.empty-function` plus `waste.unused-parameter` fired on a signature that cannot have a body. Reported on PR #9 and reproduced with a two-parameter interface method. The repair reads the parse: `CallableMatchPoint` (`src/parsed-script.ts`, search: `function callableNodeHasBody`) carries `hasBody`, and the text walk survives only as the legacy regex-block fallback.
 
-That fix threads AST truth instead of improving the heuristic: `CallableMatchPoint` (`src/parsed-script.ts`, search: `function callableNodeHasBody`) carries `hasBody`, and the text walk survives only as the legacy regex-block fallback. When the shared parse already knows a property, a better line heuristic is the wrong repair - it will fail again on the next multi-line shape.
-
-When writing or extending a per-line walker that depends on the prior line being part of a control-flow construct, account for the construct spanning multiple lines. Single-line opener-detection booleans WILL miss multi-line predicates. Use paren-depth or brace-depth tracking, scoped to the construct; the masked `codeSource` already blanks parens inside string literals, so its count is reliable.
+**Recurrence 2026-12-25:** the parenthesis count in `analyseUnreachable` failed on two more layouts. A condition holding a callback with its own `if` without braces reset the count, and a guard that began with `} else if (` was never recognised as one. Measured that day on 18 repositories the rule was never tuned on, 71 of its 86 findings were wrong, 68 of them from these two layouts. It had reported nothing on the 12 projects in `test-scan-repos/ts`. The rule now reads parsed statements (`src/dead-code-rules.ts`, search: `function alwaysLeaves`), and both layouts are in `src/false-positive-fixes.test.ts` (search: `waste.unreachable-code reads statements, not lines`).
 
 ## Footgun: widening any rule's suppression criteria breaks coverage fixtures
 
@@ -174,6 +172,8 @@ blanked every nested function in the classified expression, and its second blank
 **Decision changed:** Match JavaScript and TypeScript identifiers with explicit `[A-Za-z0-9_$]` lookarounds (and guard `${` when a name ends with `$`) instead of `\b`.
 **Trigger phase:** ACT
 **Caught at:** VERIFY
+**Incident count:** 2
+**Latest occurrence:** 2026-12-25
 
 **Prevention:** Never wrap an arbitrary JavaScript or TypeScript identifier in `\b...\b` in a regex scanner. Use `(?<![A-Za-z0-9_$])` and `(?![A-Za-z0-9_$])`, and for names ending in `$`, add `|\{` to the trailing negative lookahead so template-literal `${...}` interpolations cannot count as uses of `$`.
 
@@ -182,6 +182,8 @@ blanked every nested function in the classified expression, and its second blank
 **Why it happens:** Regex `\w` covers `[A-Za-z0-9_]` and excludes `$`, so `\b` before or after `$` matches only when an adjacent character is `\w` - the exact opposite of a JavaScript identifier boundary.
 
 **Evidence:** `src/dead-code-rules.ts` (search: `function isUnusedImportBinding`) and `src/finding-actionability.test.ts` (search: `waste.unused-import recognises $-bearing bindings`).
+
+**Recurrence 2026-12-25:** `test-quality.unused-mock` still used `\b`, so a mock named `$fetch` counted as unused however often the test used it. A hand-written case showed it. The fix and its test are in `src/test-block-rules.ts` (search: `function unusedMockVariables`) and `src/test-block-rules.test.ts` (search: `uses of a mock whose name starts with a dollar sign are counted`).
 
 ## Resolved Entries
 

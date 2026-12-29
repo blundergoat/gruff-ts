@@ -493,7 +493,7 @@ function pruneJsonSensitiveExclusions(parsed: Record<string, unknown>, changes: 
  * @returns True when `minimumSeverity` defines command threshold overrides; false otherwise.
  * @throws {ConfigLoadError} if the two gate spellings conflict.
  */
-function hasLegacyCommandGate(parsed: Record<string, unknown>): boolean {
+export function hasLegacyCommandGate(parsed: Record<string, unknown>): boolean {
   const hasCommandThresholds = objectValue(parsed.minimumSeverity) !== undefined;
   // A user who started upgrading by hand needs to reconcile both gate settings before continuing.
   if (hasCommandThresholds && "failOn" in parsed) {

@@ -1,7 +1,12 @@
 // Project config and gruff config parser regression tests kept separate from security fixtures.
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { platform } from "node:process";
 import test from "node:test";
-import { analyseProject } from "./test-fixtures.ts";
+import { analyseProject, REPO_ROOT, writeFixtureFiles } from "./test-fixtures.ts";
 
 // Fixture purpose: tsconfig with all three strictness flags disabled so the rule pack should flag each one.
 const RELAXED_TSCONFIG_FIXTURE = {
@@ -38,6 +43,55 @@ test("tsconfig health detects disabled strictness without changing diagnostics",
   });
   const malformedReport = analyseProject({ "package.json": "{ not json" });
   assert.deepEqual(malformedReport.diagnostics, []);
+});
+
+test("tsconfig strictness follows the TypeScript version and skips files that compile nothing", () => {
+  /**
+   * Scans one project and lists the strictness options it is asked to turn on.
+   *
+   * @param version - TypeScript version the manifest asks for
+   * @param tsconfig - contents of a tsconfig one folder below the manifest
+   * @returns option names in a stable alphabetical order
+   */
+  const reportedOptions = (version: string, tsconfig: object): unknown[] => analyseProject({
+    "package.json": JSON.stringify({ devDependencies: { typescript: version } }),
+    "app/tsconfig.json": JSON.stringify(tsconfig),
+  }).findings.filter((finding) => finding.ruleId.startsWith("modernisation.tsconfig-")).map((finding) => finding.symbol).sort();
+
+  // TypeScript 6 turns on `strict` when it is omitted. The other two options still default to off.
+  assert.deepEqual(reportedOptions("^6.0.2", { compilerOptions: {} }), ["exactOptionalPropertyTypes", "noUncheckedIndexedAccess"]);
+  assert.deepEqual(reportedOptions("^6.0.2", { compilerOptions: { strict: false } }), ["exactOptionalPropertyTypes", "noUncheckedIndexedAccess", "strict"]);
+  assert.deepEqual(reportedOptions("~5.9.0", { compilerOptions: {} }), ["exactOptionalPropertyTypes", "noUncheckedIndexedAccess", "strict"]);
+  assert.deepEqual(reportedOptions("~5.9.0", { files: [], references: [{ path: "./core" }] }), []);
+});
+
+// Git can store a link to a device or a pipe under this name, and reading one may never end. A child process with a time limit keeps such a hang out of this file.
+test("a package.json that is not a regular file does not block the scan", { skip: platform === "win32" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-ts-manifest-pipe-"));
+  try {
+    writeFixtureFiles(dir, { "tsconfig.json": JSON.stringify({ compilerOptions: {} }) });
+    execFileSync("mkfifo", [join(dir, "package.json")]);
+    const scan = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "analyse", ".", "--no-config", "--fail-on=none", "--format=json"], { cwd: dir, encoding: "utf8", timeout: 30_000 });
+    assert.equal(scan.status, 0, `${scan.error ?? scan.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// tsx reads the tsconfig.json of the launch directory unless gruff-ts names another. Its `paths` would then load the scanned project's file
+// in place of gruff-ts's own dependency.
+test("the scanned project's tsconfig.json does not change how gruff-ts loads its own code", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-ts-tsconfig-paths-"));
+  try {
+    writeFixtureFiles(dir, {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { commander: ["./stand-in.ts"] } } }),
+      "stand-in.ts": 'throw new Error("gruff-ts loaded a file of the scanned project");\n',
+    });
+    const scan = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "analyse", ".", "--no-config", "--fail-on=none", "--format=json"], { cwd: dir, encoding: "utf8", timeout: 30_000 });
+    assert.equal(scan.status, 0, `${scan.error ?? scan.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("project config health parses JSONC tsconfigs and non-default tsconfig names", () => {
@@ -258,6 +312,20 @@ rules:
   const noBuildFindings = noBuildScriptReport.findings.filter((entry) => entry.ruleId === "design.package-bin-missing");
   assert.equal(noBuildFindings.length, 1);
   assert.equal(noBuildFindings[0]?.severity, "warning");
+});
+
+test("url-dependency accepts a folder of the scanned project but not an archive or a path outside it", () => {
+  const dependencies = {
+    shared: "file:../shared",
+    root: "file:../..",
+    archive: "file:../shared.tgz",
+    outside: "file:../../../outside",
+    absolute: "file:/opt/tool",
+    home: "file:~/tool",
+  };
+  const report = analyseProject({ "packages/app/package.json": JSON.stringify({ dependencies }) });
+  const reported = report.findings.filter((finding) => finding.ruleId === "security.url-dependency").map((finding) => finding.symbol);
+  assert.deepEqual(reported.sort(), ["absolute", "archive", "home", "outside"]);
 });
 
 test("multiline package dependency specs anchor to their own dependency section line", () => {

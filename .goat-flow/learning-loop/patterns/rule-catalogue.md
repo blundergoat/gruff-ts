@@ -54,42 +54,10 @@ last_reviewed: 2026-10-03
 ## Pattern: preserving user customisations across config regeneration
 **Created:** 2026-05-24
 
-**When to use:** any flow that overwrites `.gruff-ts.yaml` from defaults (`gruff-ts init --force`, future migrate flows). The naive approach — render defaults and write — silently destroys user-curated `paths.ignore`, `allowlists.acceptedAbbreviations`, per-rule `threshold`/`severity`/`options` tuning, and disabled-rule states.
+**Approach:** When regenerating `.gruff-ts.yaml`, find the incumbent with `defaultConfigPath` even if it has a different supported filename. In `src/init-config.ts` (search: `function writeDefaultConfig`), leave the incumbent alone unless the user requested `--force`.
 
-**Shape** (see `src/init-config.ts`, search: `function readExistingPreservedConfig`):
+1. Read the full mapping with `src/config-preservation.ts` (search: `export function extractPreservedConfigFields`). Preserve an explicit empty ignore list and translate the old gate key only if it is unambiguous. In `src/init-config.ts` (search: `function readOverrides`), supply a missing schema version and validate the result.
+2. Record the paths of redundant settings removed by `removeDefaults`. Preserve the local rule entries when a profile is present because a local entry can mask a profile override.
+3. Parse the rendered YAML, validate it and compare it with the expected settings using `isDeepStrictEqual` before writing. A failed conversion must leave the original bytes intact.
 
-```ts
-function writeDefaultConfig(projectRoot: string, shouldOverwrite: boolean): InitResult {
-  const path = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
-  const fileExists = existsSync(path);
-  if (fileExists && !shouldOverwrite) {
-    return { path, status: "exists" };
-  }
-  const preservedIgnoredPaths = fileExists ? readExistingIgnoredPaths(projectRoot) : [];
-  writeFileSync(path, renderDefaultConfig(preservedIgnoredPaths));
-  return { path, status: fileExists ? "overwritten" : "written" };
-}
-
-function readExistingIgnoredPaths(projectRoot: string): readonly string[] {
-  try {
-    const config = loadConfig(projectRoot, { /* minimal AnalysisOptions */ });
-    return config.ignoredPaths;
-  } catch {
-    return [];
-  }
-}
-```
-
-The sketch above is the original 2026-05-24 shape and is kept because it shows the pattern at its simplest. The live reader is now `readExistingPreservedConfig` (`src/init-config.ts`, search: `function readExistingPreservedConfig`), which delegates to `extractPreservedConfigFields` (`src/config-preservation.ts`, search: `export function extractPreservedConfigFields`) and returns a `PreservedInitConfig` carrying `ignoredPaths`, `failOn`, and `sensitiveExclusions`. Preserve the shape, not the signature.
-
-Three invariants:
-
-1. **Default parameters on the renderer.** Every preserved field is an optional `renderDefaultConfig` parameter that defaults to empty, so tests calling `renderDefaultConfig()` still produce the fresh-project output. The preserved path is opt-in by passing the extracted values.
-
-2. **Read permissively, never through the strict loader.** `extractPreservedConfigFields` parses with the shared YAML subset (`parseConfigFile`), so the grammar stays single-sourced, but skips `loadConfig`'s schema validation: there is no `schemaVersion` gate, and malformed entries are dropped one by one. Routing this read through `loadConfig` once threw on every pre-`schemaVersion` config, and the catch-all fallback silently erased the user's entries (`.goat-flow/learning-loop/footguns/schema-and-cli.md`, search: `routing migration-path reads through the strict schema validator`). Keep the outer try/catch that falls back to empty preserved fields when the file itself cannot be read or parsed.
-
-3. **Render real block sequences, not inline `[a, b]`.** `JSON.stringify(value)` produces a YAML-safe double-quoted scalar that round-trips through `loadConfig`. Inline arrays are valid YAML but visually break the comments-above-list style the init renderer uses.
-
-**Extending to other fields:** the same shape applies to `allowlists.acceptedAbbreviations`, `allowlists.bannedGenericNames`, per-rule overrides, etc. Today only `paths.ignore`, `failOn`, and `sensitiveExclusions` survive regeneration; extending requires (a) a permissive extractor in `src/config-preservation.ts` beside `extractIgnoredPaths`, (b) a matching `PreservedInitConfig` field and renderer parameter that defaults to empty, (c) a test in `src/init-config.test.ts` mirroring `test("gruff-ts init --force preserves the existing paths.ignore entries")`, and (d) keying the preservation gate on `existingConfigPath !== undefined` (precedence-aware via `defaultConfigPath`), not `targetExists` — otherwise `init --force` against a `.gruff.yaml`/`.yml`/`.json` incumbent silently drops the field (the 2026-05-24 regression, covered by `test("gruff-ts init --force preserves paths.ignore from a non-canonical supported config")`).
-
-**Footgun this defuses:** `gruff-ts init --force regenerates the whole YAML and can wipe user customisations` in `.goat-flow/learning-loop/footguns/schema-and-cli.md`. Cross-link if the preservation surface area grows.
+**Verification:** In `src/init-config.test.ts`, exercise `preserves paths.ignore from a non-canonical supported config`, `preserves paths.ignore from a pre-schemaVersion config` and `lists redundant defaults and keeps explicit rule and project settings`.

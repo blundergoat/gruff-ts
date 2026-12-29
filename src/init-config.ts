@@ -1,14 +1,14 @@
-// Renders the starter `.gruff-ts.yaml` file from the rule descriptor registry when the user runs `gruff-ts init`.
-//
-// Gives a new project the analyser's effective defaults and preserves existing ignore paths, gates, and exclusions on `--force`.
-// Also drives the interactive first-run init prompt before a terminal scan when no config file exists yet.
-import { existsSync, writeFileSync } from "node:fs";
+// Writes a small project configuration and preserves overrides when regenerating an older starter.
+// A scan only offers setup interactively when the project has no config.
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { defaultConfigPath } from "./config.ts";
+import { isDeepStrictEqual } from "node:util";
+import { ConfigLoadError } from "./config-load-error.ts";
+import { objectValue, parseYamlConfig } from "./config-parse.ts";
+import { DEEP_SCAN_DEFAULT_MAX_BYTES, DEEP_SCAN_DEFAULT_MAX_LINES, defaultConfigPath, validateParsedConfig } from "./config.ts";
 import { extractPreservedConfigFields } from "./config-preservation.ts";
 import { ruleDescriptors } from "./rules.ts";
-import type { FailThreshold, MinimumSeverityCommand, RuleDescriptor } from "./types.ts";
 
 const DEFAULT_CONFIG_FILE_NAME = ".gruff-ts.yaml";
 
@@ -36,10 +36,11 @@ const DEFAULT_IGNORED_PATHS: readonly string[] = [
   ".goat-flow/**",
 ];
 
-// Result of an init write attempt, including the no-clobber branch for existing config files.
+// Result of an init write attempt, including the no-clobber branches for existing config files and for a device or a pipe.
 interface InitResult {
+  removed?: string[];
   path: string;
-  status: "written" | "overwritten" | "exists";
+  status: "written" | "overwritten" | "exists" | "not-a-file";
 }
 
 // Inputs `analyse` and `summary` pass before deciding whether to prompt the user to run `gruff-ts init`.
@@ -58,152 +59,122 @@ interface InitPromptContext {
 }
 
 /**
- * Bundle of values that survive an `init --force` regeneration. `paths.ignore` is preserved
- * verbatim, the per-command `failOn` gate is replayed entry-by-entry; the schemaVersion field is fixed for now
- * because there is only one supported version.
- */
-interface PreservedInitConfig {
-  ignoredPaths: readonly string[];
-  hasIgnoredPaths: boolean;
-  failOn: ReadonlyMap<MinimumSeverityCommand, FailThreshold>;
-  sensitiveExclusions: readonly PreservedSensitiveExclusionEntry[];
-}
-
-// One reviewed suppression carried through regeneration, in the ratified key order.
-interface PreservedSensitiveExclusionEntry {
-  rule: string;
-  path: string;
-  symbol?: string;
-  reason: string;
-}
-
-const EMPTY_PRESERVED_CONFIG: PreservedInitConfig = {
-  ignoredPaths: [],
-  hasIgnoredPaths: false,
-  failOn: new Map(),
-  sensitiveExclusions: [],
-};
-
-/**
- * Render the default .gruff-ts.yaml content from the rule descriptor registry. Output order is schemaVersion → failOn → paths → allowlists →
- * sensitiveExclusions → rules so the highest-impact CI behaviour (gating threshold per command) sits near the top of the file. Sections are separated
- * by blank lines for readability.
+ * Builds a starter that inherits rule defaults.
+ * The scan scope is invariant on refresh. Only new projects get the starter ignores.
  *
- * @param ignoredPaths - path exclusions kept by gruff-ts init --force, defaulting to `DEFAULT_IGNORED_PATHS`. An explicit empty list emits `ignore: []`.
- * @param preservedFailOn - existing command gates. Missing entries default to advisory for analyse and none for summary and report.
- * @param preservedSensitiveExclusions - existing reviewed suppressions, re-emitted below the guidance comments; an empty list emits only the comments
- * @returns A YAML document string terminated by a trailing newline.
+ * @param ignoredPaths - local ignores or the agent directories seeded on first use
+ * @param settings - validated overrides from an existing file
+ * @returns YAML ready for the project loader
  */
 function renderDefaultConfig(
   ignoredPaths: readonly string[] = DEFAULT_IGNORED_PATHS,
-  preservedFailOn: ReadonlyMap<MinimumSeverityCommand, FailThreshold> = new Map(),
-  preservedSensitiveExclusions: readonly PreservedSensitiveExclusionEntry[] = [],
+  settings: Record<string, unknown> = {},
 ): string {
+  const { schemaVersion = "gruff-ts.config.v0.1", paths, allowlists, ...overrides } = settings;
+  const { acceptedAbbreviations = DEFAULT_ACCEPTED_ABBREVIATIONS, ...otherLists } = objectValue(allowlists) ?? {};
+  const abbreviations = isDeepStrictEqual(acceptedAbbreviations, DEFAULT_ACCEPTED_ABBREVIATIONS)
+    ? ["  acceptedAbbreviations:", ...DEFAULT_ACCEPTED_ABBREVIATIONS.map((word) => `    - ${word}`)]
+    : renderFields({ acceptedAbbreviations }, "  ");
   return [
-    renderSchemaVersionSection(),
-    "",
-    renderFailOnSection(preservedFailOn),
+    `schemaVersion: ${schemaVersion}`,
     "",
     renderPathsSection(ignoredPaths),
     "",
-    renderAllowlistsSection(),
+    "allowlists:",
+    "  # Abbreviations listed here are accepted in identifiers without a naming finding.",
+    "  # Replace this list with the short terms reviewers accept in this project.",
+    ...abbreviations,
+    ...renderFields(otherLists, "  "),
     "",
-    renderSensitiveExclusionsSection(preservedSensitiveExclusions),
-    "",
-    renderRulesSection(),
+    ...renderFields(overrides, ""),
+    ...(overrides.rules === undefined ? [
+      "# Uncomment to override the file length limit and severity.",
+      "# rules:",
+      "#   size.file-length:",
+      "#     threshold: 800",
+      "#     severity: warning",
+    ] : []),
   ].join("\n") + "\n";
 }
 
 /**
- * Render the reviewed sensitive-data exclusions described in FAMILY-CONTRACT.md section 13a.
- * Guidance stays commented so fresh projects suppress nothing here. Active entries come from prior manual review.
+ * Formats the loader's mappings and lists, including the mappings in sensitiveExclusions.
  *
- * @param preservedEntries - reviewed exclusions carried forward from the existing config
- * @returns YAML section text with guidance and any preserved entries, or only commented guidance when the list is empty
+ * @param fields - validated configuration entries
+ * @param indent - space prefix at this mapping depth
+ * @returns block YAML with quoted strings, including strings that look like numbers or booleans
  */
-function renderSensitiveExclusionsSection(preservedEntries: readonly PreservedSensitiveExclusionEntry[]): string {
-  const guidance = [
-    "# Reviewed suppressions for sensitive-data findings. Written by hand only - gruff never",
-    "# converts a detected value, a preview, or a finding message into an exclusion.",
-    "#",
-    "# Each entry names exactly one rule id and one project-relative path, and must carry a",
-    "# non-empty reason. `symbol:` narrows further where a rule stamps one. Nothing else is",
-    "# suppressed: the same rule in another file and another rule in the same file keep reporting.",
-    "# Every entry reports its own count in the report's `suppressions` array and in the text",
-    "# `Suppressed findings:` line, so a suppression is always visible in review.",
-    "#",
-    "# Test, fixture and example paths automatically suppress sensitive-data findings",
-    "# except sensitive-data.pii-test-fixture; real credentials there are skipped too.",
-    "# Add entries only for reviewed findings that still report.",
-    "# Use the finding's rule id and replace the path/reason placeholders.",
-    "# sensitiveExclusions:",
-    "#   - rule: sensitive-data.aws-access-key",
-    "#     path: <reviewed-project-relative-path>",
-    "#     reason: <reviewed-rationale>",
-  ];
-  // Regeneration must never silently re-enable a finding a reviewer accepted in writing, so any
-  // existing entries are serialized as active YAML below the guidance comment.
-  if (preservedEntries.length === 0) {
-    return guidance.join("\n");
+function renderFields(fields: Record<string, unknown>, indent: string): string[] {
+  return Object.entries(fields).flatMap(([key, value]) => {
+    const label = `${indent}${key}:`;
+    const block = objectValue(value);
+    if (block && Object.keys(block).length > 0) {
+      return [label, ...renderFields(block, indent + "  ")];
+    }
+    if (Array.isArray(value) && value.length > 0) {
+      const lines = value.flatMap((entry: unknown) => {
+        const mapping = objectValue(entry);
+        if (!mapping) return [`${indent}  - ${JSON.stringify(entry)}`];
+        const [first, ...rest] = renderFields(mapping, indent + "    ");
+        return [`${indent}  - ${first?.trimStart()}`, ...rest];
+      });
+      return [label, ...lines];
+    }
+    return [`${label} ${JSON.stringify(value)}`];
+  });
+}
+
+/**
+ * Removes settings equal to installed defaults and records their full names for the user.
+ *
+ * @param fields - editable mapping from the current file
+ * @param defaults - values inherited when the corresponding keys are absent
+ * @param removed - names to report after a successful write
+ * @param prefix - path to this mapping in the file
+ * @returns Nothing. Changes only matching leaves and their emptied parents.
+ */
+function removeDefaults(fields: Record<string, unknown>, defaults: Record<string, unknown>, removed: string[], prefix = ""): void {
+  for (const [key, fallback] of Object.entries(defaults)) {
+    if (!Object.hasOwn(fields, key)) continue;
+    const child = objectValue(fields[key]);
+    const inherited = objectValue(fallback);
+    if (child && inherited) {
+      if (Object.keys(child).length === 0 && prefix !== "rules.") removed.push(prefix + key);
+      removeDefaults(child, inherited, removed, `${prefix}${key}.`);
+      // Even an empty rule mapping masks that rule in a subsequently selected CLI profile.
+      if (Object.keys(child).length === 0 && prefix !== "rules.") delete fields[key];
+    } else if (isDeepStrictEqual(fields[key], fallback)) {
+      removed.push(prefix + key);
+      delete fields[key];
+    }
   }
-  return [...guidance, "sensitiveExclusions:", ...preservedEntries.flatMap(renderPreservedExclusionEntry)].join("\n");
 }
 
 /**
- * Format one preserved sensitive exclusion as block-sequence YAML lines in the expected key order.
- * An entry without a symbol keeps that selector unset in the generated YAML.
+ * Reads project overrides before regeneration.
+ * Profile precedence is invariant. An explicit rule masks the whole corresponding profile entry,
+ * even when the rule matches the registry.
  *
- * @param entry - reviewed exclusion containing rule, path, reason, and optional symbol
- * @returns YAML lines for the entry in rule, path, optional symbol, and reason order
+ * @param path - selected config file, including supported aliases
+ * @param projectRoot - directory for resolving any referenced profile
+ * @param removed - settings that will inherit their current values after regeneration
+ * @returns validated settings and ignore globs to render in the canonical file
  */
-function renderPreservedExclusionEntry(entry: PreservedSensitiveExclusionEntry): string[] {
-  const lines = [`  - rule: ${JSON.stringify(entry.rule)}`, `    path: ${JSON.stringify(entry.path)}`];
-  if (entry.symbol !== undefined) {
-    lines.push(`    symbol: ${JSON.stringify(entry.symbol)}`);
-  }
-  lines.push(`    reason: ${JSON.stringify(entry.reason)}`);
-  return lines;
-}
-
-/**
- * Build the required top-level schema version field for the generated config.
- *
- * @returns YAML comment and `schemaVersion: gruff-ts.config.v0.1` line joined by a newline
- */
-function renderSchemaVersionSection(): string {
-  return [
-    "# Config-schema version. Required as of gruff-ts 0.2.0. See ADR-004 (decision log).",
-    "schemaVersion: gruff-ts.config.v0.1",
-  ].join("\n");
-}
-
-/**
- * Build the `failOn` YAML section using preserved command thresholds when present.
- * Missing analyse defaults to advisory; missing summary and report default to none. Dashboard has no entry.
- *
- * @param preserved - existing per-command fail thresholds recovered from a prior config
- * @returns YAML header comments and `failOn:` block with analyse, summary, and report entries
- */
-function renderFailOnSection(preserved: ReadonlyMap<MinimumSeverityCommand, FailThreshold>): string {
-  const header = [
-    "# Per-command default for `--fail-on`. CLI flag > this block > binary default.",
-    "# `dashboard` is intentionally NOT a valid key - it has no --fail-on flag. See ADR-004.",
-    "# `minimumSeverity:` is a different setting: one severity that hides quieter findings from the",
-    "# report without changing the score or the exit code.",
-    "#",
-    "# Values:",
-    "#   error    - exit non-zero only when an error-severity finding fires (strictest gate).",
-    "#   warning  - exit non-zero on warning or error findings (advisory findings pass).",
-    "#   advisory - exit non-zero on any finding at all (advisory, warning, or error).",
-    "#   none     - never exit non-zero from findings (use for raw reporting / baseline generation).",
-    "failOn:",
-  ];
-  const entries: Array<[MinimumSeverityCommand, FailThreshold]> = [
-    ["analyse", preserved.get("analyse") ?? "advisory"],
-    ["summary", preserved.get("summary") ?? "none"],
-    ["report", preserved.get("report") ?? "none"],
-  ];
-  return [...header, ...entries.map(([command, severity]) => `  ${command}: ${severity}`)].join("\n");
+function readOverrides(path: string, projectRoot: string, removed: string[]) {
+  const { raw, ignoredPaths } = extractPreservedConfigFields(path);
+  const settings: Record<string, unknown> = { schemaVersion: "gruff-ts.config.v0.1", ...raw };
+  validateParsedConfig(settings, projectRoot);
+  const rules = Object.fromEntries(ruleDescriptors().map(({ ruleId, isEnabledByDefault, severity, threshold }) => [
+    ruleId, { enabled: isEnabledByDefault !== false, severity, threshold, options: RULE_OPTION_DEFAULTS[ruleId] },
+  ]));
+  removeDefaults(settings, {
+    failOn: { analyse: "advisory", summary: "none", report: "none" },
+    sensitiveExclusions: [],
+    allowlists: { acceptedClassFilePairs: [], trackingTokens: [] },
+    deepScanBudget: { enabled: true, maxLines: DEEP_SCAN_DEFAULT_MAX_LINES, maxBytes: DEEP_SCAN_DEFAULT_MAX_BYTES },
+    ...(raw.profile === undefined ? { rules } : {}),
+  }, removed);
+  return { settings, ignoredPaths: Object.keys(raw).length === 0 ? DEFAULT_IGNORED_PATHS : ignoredPaths };
 }
 
 /**
@@ -212,7 +183,10 @@ function renderFailOnSection(preserved: ReadonlyMap<MinimumSeverityCommand, Fail
  *
  * @param projectRoot - directory to search for the incumbent config and write the canonical file
  * @param shouldOverwrite - allows a canonical write even when a supported config already exists
- * @returns the incumbent path with exists when skipped, or the canonical path with written or overwritten after a write
+ * @returns the incumbent path with exists when skipped, or the canonical path with written or overwritten after a write,
+ * and with not-a-file when it is not a regular file
+ * @throws {ConfigLoadError} when the original or regenerated config fails validation before writing
+ * @throws {Error} when the filesystem cannot read or write the selected file
  */
 function writeDefaultConfig(projectRoot: string, shouldOverwrite: boolean): InitResult {
   const targetPath = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
@@ -221,30 +195,25 @@ function writeDefaultConfig(projectRoot: string, shouldOverwrite: boolean): Init
     return { path: existingConfigPath, status: "exists" };
   }
   const targetExists = existsSync(targetPath);
-  // Carry forward paths.ignore, command gates, and reviewed sensitive exclusions so a forced write preserves the selected scan policy.
-  //
-  // An existing alias can supply that policy when the project has no canonical file.
-  // If the existing settings cannot be read, regeneration uses defaults.
-  const preserved = existingConfigPath !== undefined ? readExistingPreservedConfig(existingConfigPath) : EMPTY_PRESERVED_CONFIG;
-  const ignoredPaths = preserved.hasIgnoredPaths ? preserved.ignoredPaths : DEFAULT_IGNORED_PATHS;
-  writeFileSync(targetPath, renderDefaultConfig(ignoredPaths, preserved.failOn, preserved.sensitiveExclusions));
-  return { path: targetPath, status: targetExists ? "overwritten" : "written" };
-}
-
-/**
- * Recover ignore paths, command gates, and reviewed sensitive exclusions from an existing config file.
- * Uses the permissive extractor so configs without schemaVersion can retain their readable settings.
- * Read or parse failures silently return empty settings because forced regeneration permits replacing unreadable content.
- *
- * @param existingConfigPath - path to the incumbent config file to read and extract settings from
- * @returns recovered preserved config settings, or empty settings if extraction throws
- */
-function readExistingPreservedConfig(existingConfigPath: string): PreservedInitConfig {
-  try {
-    return extractPreservedConfigFields(existingConfigPath);
-  } catch {
-    return EMPTY_PRESERVED_CONFIG;
+  // A device or a pipe cannot hold the config, and opening one may never end.
+  if (targetExists && !statSync(targetPath).isFile()) {
+    return { path: targetPath, status: "not-a-file" };
   }
+  const removed: string[] = [];
+  const existing = existingConfigPath ? readOverrides(existingConfigPath, projectRoot, removed) : undefined;
+  const yaml = renderDefaultConfig(existing?.ignoredPaths, existing?.settings);
+  const parsed = parseYamlConfig(yaml);
+  validateParsedConfig(parsed, projectRoot);
+  // Refuse lossy conversions from an alias or a value outside the supported YAML subset.
+  if (existing && !isDeepStrictEqual(parsed, {
+    ...existing.settings,
+    paths: { ignore: existing.ignoredPaths },
+    allowlists: { acceptedAbbreviations: DEFAULT_ACCEPTED_ABBREVIATIONS, ...objectValue(existing.settings.allowlists) },
+  })) {
+    throw new ConfigLoadError("Cannot preserve the existing settings in YAML.", "Review the config before regenerating it.");
+  }
+  writeFileSync(targetPath, yaml);
+  return { path: targetPath, status: targetExists ? "overwritten" : "written", removed };
 }
 
 /**
@@ -261,10 +230,6 @@ function renderPathsSection(ignoredPaths: readonly string[]): string {
     "  # such as .git, node_modules, build, dist, coverage, and vendor.",
     "  # (.git, dist, and vendor are always skipped; node_modules, build, and coverage apply as fallback when no .gitignore governs.)",
     "  # Add project-specific generated or local outputs here when Git does not ignore them.",
-    "  # Examples:",
-    "  #   - \"out/**\"",
-    "  #   - \".next/**\"",
-    "  #   - \"src/generated/**\"",
   ];
   if (ignoredPaths.length === 0) {
     return [...header, "  ignore: []"].join("\n");
@@ -274,68 +239,6 @@ function renderPathsSection(ignoredPaths: readonly string[]): string {
     "  ignore:",
     ...ignoredPaths.map((ignoredPath) => `    - ${JSON.stringify(ignoredPath)}`),
   ].join("\n");
-}
-
-/**
- * Build the starter YAML naming allowlists, listing the default abbreviations accepted in identifiers.
- * The other naming allowlists stay commented so users can discover them without changing defaults.
- *
- * @returns YAML `allowlists:` section with `acceptedAbbreviations` and commented optional settings
- */
-function renderAllowlistsSection(): string {
-  return [
-    "allowlists:",
-    "  # Abbreviations listed here are accepted in identifiers without a naming finding.",
-    "  # Replace this list with the short terms reviewers accept in this project.",
-    "  acceptedAbbreviations:",
-    ...DEFAULT_ACCEPTED_ABBREVIATIONS.map((abbreviation) => `    - ${abbreviation}`),
-    "  # Exact fileBase:ClassName pairs accepted by naming.class-file-mismatch.",
-    "  # Default: []",
-    "  # acceptedClassFilePairs: [focusModeTranscript:TranscriptFocusController]",
-    "  # Placeholder words flagged as generic by naming.identifier-quality. The",
-    "  # numbered-suffix branch (foo1, value2) stays active even when this is empty.",
-    "  # Default: [foo, bar, baz, tmp, temp, thing, stuff, data, value, item]",
-    "  # placeholderNames: [foo, bar, baz, tmp, temp, thing, stuff, data, value, item]",
-  ].join("\n");
-}
-
-/**
- * Walk the rule registry in its canonical (sorted) order so the generated YAML is byte-stable.
- *
- * @returns YAML `rules:` section containing formatted entries for all registered rule descriptors
- */
-function renderRulesSection(): string {
-  const lines = ["rules:"];
-  for (const descriptor of ruleDescriptors()) {
-    lines.push(...renderRuleEntry(descriptor));
-  }
-  return lines.join("\n");
-}
-
-/**
- * Format YAML lines for a rule descriptor, including its description, id, and default enabled state.
- * A numeric threshold adds threshold and severity; option fields come from RULE_OPTION_DEFAULTS when registered.
- *
- * @param descriptor - rule metadata entry from the registry to serialize
- * @returns indented YAML comment and configuration lines for the rule
- */
-function renderRuleEntry(descriptor: RuleDescriptor): string[] {
-  const lines: string[] = [];
-  lines.push(`  # ${descriptor.pillar}/${descriptor.severity}: ${descriptor.description}`);
-  lines.push(`  ${descriptor.ruleId}:`);
-  lines.push(`    enabled: ${descriptor.isEnabledByDefault !== false}`);
-  if (typeof descriptor.threshold === "number") {
-    lines.push(`    threshold: ${descriptor.threshold}`);
-    lines.push(`    severity: ${descriptor.severity}`);
-  }
-  const optionDefaults = RULE_OPTION_DEFAULTS[descriptor.ruleId];
-  if (optionDefaults) {
-    lines.push("    options:");
-    for (const [key, value] of Object.entries(optionDefaults)) {
-      lines.push(`      ${key}: ${value}`);
-    }
-  }
-  return lines;
 }
 
 /**

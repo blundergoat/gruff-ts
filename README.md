@@ -22,16 +22,16 @@ Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than 
 
 | Field | Value |
 | --- | --- |
-| Release line | `0.8.0` |
+| Release line | `0.9.0` |
 | Runtime | Node.js `22.12+`; release CI covers 22, 24, and 26 |
 | Runtime dependencies | `commander`, `tsx`, and `typescript` |
 | Package | `@blundergoat/gruff-ts` |
 | Binary | `gruff-ts` |
-| Rule catalogue | 84 rules across 11 pillars |
+| Rule catalogue | 85 rules across 11 pillars |
 | Primary config | `.gruff-ts.yaml`; `.gruff.json`, `.gruff.yaml`, and `.gruff.yml` are fallback files |
 | Analysis schema | `gruff.analysis.v3` |
 | Summary schema | `gruff.summary.v3` |
-| Baseline schema | `gruff.baseline.v3` |
+| Baseline schema | `gruff.baseline.v4` for new saves, `gruff.baseline.v3` for older input |
 | Hotspot schema | `gruff.hotspot.v1` |
 | Agent-hook schema | `gruff.hook.v2` |
 | Config schema | `gruff-ts.config.v0.1` |
@@ -75,11 +75,17 @@ npx gruff-ts analyse . --fail-on=none
 # Gate on warning and error findings.
 npx gruff-ts analyse . --fail-on=warning
 
+# Check your unstaged edits. If git fails, the command fails too, instead of passing on an empty patch.
+(set -o pipefail; git diff | npx gruff-ts analyse --diff - --fail-on=warning)
+
+# Check a coding agent's edits. Low-confidence findings are reported but do not fail the check.
+npx gruff-ts hook --diff working-tree --fail-on=warning --min-confidence=medium .
+
 # Emit SARIF for code scanning.
 npx gruff-ts analyse . --format=sarif --fail-on=none > gruff-ts.sarif
 
 # Generate a fresh-start baseline.
-npx gruff-ts analyse . --generate-baseline gruff-baseline.json --fail-on=none
+npx gruff-ts analyse . --generate-baseline
 
 # Start the local dashboard.
 npx gruff-ts dashboard
@@ -94,7 +100,7 @@ Open `http://127.0.0.1:8767/` for the dashboard.
 | `analyse [paths...]` | Run the analyser and print findings. |
 | `summary [paths...]` | Print compact score, pillar, rule, and file summaries. |
 | `report [paths...]` | Render an HTML or JSON report to stdout or `--output`. |
-| `init` | Write the default `.gruff-ts.yaml` to the current directory (`--force` to overwrite). |
+| `init` | Write a compact [`.gruff-ts.yaml`](docs/configuration.md) that inherits rule defaults. |
 | `migrate-config` | Rewrite a 0.5 config for the current version (pruning retired rules, allowlists, and exclusions and validating output), writing to a different file. |
 | `list-rules` | Print rule metadata as text or JSON. |
 | `list-profiles` | Print the built-in profiles (`gruff.minimal`, `gruff.recommended`, `gruff.strict`) with their rule-count summary, as text or JSON. |
@@ -123,6 +129,8 @@ In the JSON analysis report, `paths.extensions.ts.paths.scanned` lists the proje
 | `sarif` | SARIF 2.1.0 for code scanning. |
 
 `report --format <fmt>` accepts `html` and `json`.
+
+Both `analyse` and `summary` use the project’s `gruff-baseline.json`. To see reviewed findings, run `gruff-ts summary --no-baseline .`. To use another file, run `gruff-ts summary --baseline reviews.json .`.
 
 ## Exit Codes
 
@@ -195,11 +203,11 @@ rules:
     severity: warning
 ```
 
-See [Configuration](docs/configuration.md) for the full config shape.
+To flag complex functions whose leading comment omits the reason for a decision, set `rules.docs.missing-why-for-complex-code.enabled` to `true`. The check is off by default. See [Configuration](docs/configuration.md) for the full config shape.
 
 ## Profiles
 
-On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables all `security` and `sensitive-data` rules — including rules that are off by default in the catalogue or disabled in project settings. Only pillars with active rules count toward the grade. On `analyse`, CLI filters then narrow the selection. The command exits with code `2` if they remove every rule or `--include-rule` names a rule outside the profile. Don't save your usual baseline with `--profile security` or `--include-rule`. The save replaces the whole file with only what that run found, so every other review is lost. Use a separate file name instead.
+On `analyse` and `report`, `--profile default` keeps the configured rules and score, just like omitting the flag. `--profile security` enables all `security` and `sensitive-data` rules — including rules that are off by default in the catalogue or disabled in project settings. Only pillars with active rules count toward the grade. On `analyse`, CLI filters then narrow the selection. The command exits with code `2` if they remove every rule or `--include-rule` names a rule outside the profile. If a filtered save would discard unchecked reviews, it exits `2` and preserves the baseline. Use a separate filename for the filtered scan, or pass `--force` to discard those reviews.
 
 To load a profile file, include its extension, for example `--profile ./default.json` or `--profile ./security.yaml`.
 
@@ -245,7 +253,7 @@ Semantics:
 
 ## Rules And Pillars
 
-The current catalogue contains 84 rules:
+The current catalogue contains 85 rules:
 
 | Pillar | Rules |
 | --- | ---: |
@@ -259,7 +267,7 @@ The current catalogue contains 84 rules:
 | `security` | 26 |
 | `sensitive-data` | 8 |
 | `size` | 3 |
-| `test-quality` | 6 |
+| `test-quality` | 7 |
 
 Use `npx gruff-ts list-rules --format=json` for exact rule IDs, severities, confidence levels, remediation text, thresholds, and options.
 
@@ -276,10 +284,21 @@ Baselines suppress reviewed findings by a line-free identity and the count each 
 unrelated edit that shifts line numbers does not re-open reviewed debt:
 
 ```bash
-npx gruff-ts analyse . --generate-baseline gruff-baseline.json --fail-on=none
+npx gruff-ts analyse . --generate-baseline
 npx gruff-ts analyse . --baseline gruff-baseline.json --fail-on=warning
 npx gruff-ts analyse . --no-baseline --fail-on=none
 ```
+
+Run `analyse . --generate-baseline` to save `gruff-baseline.json` at the project root. The next scan loads it automatically. In a folder shared with another Gruff tool, use a separate filename for each tool. For example, save with `--generate-baseline gruff-ts-baseline.json` and load with `--baseline gruff-ts-baseline.json`. Both paths start in the directory where you run the command.
+
+**Upgrading a TypeScript v3 baseline?** Keep the original. 0.9.0 reads it but cannot tell which
+function some reviews belonged to. Those findings stay visible. Verify the original review
+before saving to a separate v4 path. Even `--force` cannot replace the v3 file.
+See [Upgrade a TypeScript v3 baseline](UPGRADING.md#upgrade-a-typescript-v3-baseline).
+
+The receipt counts accepted occurrences. Sensitive findings and findings whose symbol contains `#` stay visible and count towards the exit status. Only these unsaved findings can trip `--fail-on` during a successful save.
+
+A narrower scan that would drop unchecked reviews exits `2` and leaves the file unchanged. Rerun the original scan or use `--force` if you intend to discard those reviews. Changed-line scans cannot save a baseline, even with `--force`.
 
 Changed-file scans use Git only when requested:
 
@@ -324,7 +343,7 @@ Default scans read local source, config, and package metadata files only. TypeSc
 
 ## Stability Contract
 
-`gruff-ts` treats rule IDs, finding fingerprints, baseline identities, `gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v3`, `gruff.hotspot.v1`, `gruff.hook.v2`, `gruff-ts.config.v0.1`, SARIF output, and CLI exit codes as compatibility-sensitive. The three `v3` schemas arrive in `0.6.0` (replacing `gruff.analysis.v2`, `gruff.summary.v2`, and `gruff.baseline.v1` from `0.5.x`); see [Upgrading](UPGRADING.md) for every breaking change and migration step. Future breaking changes land only in coordinated releases and are documented in [CHANGELOG.md](CHANGELOG.md).
+`gruff-ts` treats rule IDs, finding fingerprints, baseline identities, `gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v4`, `gruff.hotspot.v1`, `gruff.hook.v2`, `gruff-ts.config.v0.1`, SARIF output, and CLI exit codes as compatibility-sensitive. Only the baseline format changes in `0.9.0`. The analysis and summary envelopes stay at v3. See [Upgrading](UPGRADING.md) for migration and rollback. Future breaking changes land only in coordinated releases and are documented in [CHANGELOG.md](CHANGELOG.md).
 
 Analysis JSON uses `file` for findings and top offenders (the legacy `filePath` alias was removed in `0.6.0`). See [Output formats](docs/output-formats.md) for the v2-to-v3 field mapping.
 

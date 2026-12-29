@@ -3,31 +3,15 @@
 // They also protect parser round-trips and the command's no-clobber contract for existing projects.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { loadConfig } from "./config.ts";
 import { DEFAULT_CONFIG_FILE_NAME, DEFAULT_IGNORED_PATHS, RULE_OPTION_DEFAULTS, renderDefaultConfig, shouldPromptForInit } from "./init-config.ts";
 import type { InitPromptContext } from "./init-config.ts";
-import { ruleDescriptors } from "./rules.ts";
 import { REPO_ROOT } from "./test-fixtures.ts";
-import type { AnalysisOptions, Config } from "./types.ts";
-
-test("renderDefaultConfig includes every descriptor rule id", () => {
-  const yaml = renderDefaultConfig();
-  assertDefaultConfigIncludesEveryDescriptor(yaml);
-});
-
-test("renderDefaultConfig seeds each rule's enabled state from its registry default", () => {
-  const yaml = renderDefaultConfig();
-  assertDefaultConfigOptInStates(yaml);
-});
-
-test("renderDefaultConfig emits threshold and severity only for rules with descriptor thresholds", () => {
-  const yaml = renderDefaultConfig();
-  assertDefaultConfigThresholdFields(yaml);
-});
+import type { AnalysisOptions } from "./types.ts";
 
 // A newly initialized project should see the shared family vocabulary and understand how this
 // allowlist affects naming findings before it edits the generated YAML.
@@ -59,11 +43,6 @@ test("renderDefaultConfig explains and seeds the family abbreviation allowlist",
   assert.equal(generatedConfig.includes(expectedFamilyAbbreviationBlock), true);
 });
 
-test("renderDefaultConfig documents the exact class-file pair allowlist", () => {
-  const generatedConfig = renderDefaultConfig();
-  assert.match(generatedConfig, /acceptedClassFilePairs: \[focusModeTranscript:TranscriptFocusController\]/);
-});
-
 test("RULE_OPTION_DEFAULTS mirrors live optionNumber and optionBoolean call-site defaults", () => {
   // The init renderer hardcodes option defaults because RuleDescriptor only carries optionKeys,
   // not values. Drift between this table and the rule implementations would make `gruff-ts init`
@@ -71,12 +50,6 @@ test("RULE_OPTION_DEFAULTS mirrors live optionNumber and optionBoolean call-site
   const implementationSources = ["src/analyser.ts", "src/project-rules.ts"].map((path) => readFileSync(join(REPO_ROOT, path), "utf8")).join("\n");
   const implementationDefaults = parseOptionDefaults(implementationSources);
   assert.deepEqual(normalizeOptionDefaults(RULE_OPTION_DEFAULTS), implementationDefaults);
-});
-
-test("renderDefaultConfig seeds the tag rules' everyCallable switch on", () => {
-  const generatedConfig = renderDefaultConfig();
-  assert.match(generatedConfig, /\n {2}docs\.missing-param-tag:\n {4}enabled: true\n {4}options:\n {6}everyCallable: true\n/);
-  assert.match(generatedConfig, /\n {2}docs\.missing-return-tag:\n {4}enabled: true\n {4}options:\n {6}everyCallable: true\n/);
 });
 
 // Guards the init contract: the generated allowlist must mirror the runtime defaults, so a fresh
@@ -101,12 +74,17 @@ test("renderDefaultConfig seeds the same abbreviations as the runtime defaults",
   }
 });
 
-test("renderDefaultConfig round-trips through loadConfig with every rule registered", () => {
+test("renderDefaultConfig inherits rule settings and loads with the example uncommented", () => {
   const projectRoot = mkdtempSync(join(tmpdir(), "gruff-init-"));
   try {
     writeFileSync(join(projectRoot, DEFAULT_CONFIG_FILE_NAME), renderDefaultConfig());
     const config = loadConfig(projectRoot, baseOptions());
-    assertLoadedConfigContainsEveryRule(config.rules);
+    assert.equal(config.rules.size, 0);
+    const example = renderDefaultConfig().replace(/^# (rules:|  .*)$/gm, "$1");
+    writeFileSync(join(projectRoot, DEFAULT_CONFIG_FILE_NAME), example);
+    const rule = loadConfig(projectRoot, baseOptions()).rules.get("size.file-length");
+    assert.equal(rule?.threshold, 800);
+    assert.equal(rule?.severity, "warning");
     assert.deepEqual(config.ignoredPaths, [...DEFAULT_IGNORED_PATHS]);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
@@ -134,11 +112,10 @@ test("gruff-ts init writes the default config, refuses to overwrite, and respect
   try {
     const firstRun = execFileSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init"], { cwd: projectRoot, encoding: "utf8" });
     const configPath = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
-    assert.match(firstRun, new RegExp(`^Wrote .*${DEFAULT_CONFIG_FILE_NAME}\\n\\nNext: generate an adoption baseline with:\\n  gruff-ts analyse \\. --generate-baseline gruff-baseline\\.json --fail-on=none\\nThen gate new findings with:\\n  gruff-ts analyse \\. --baseline gruff-baseline\\.json --fail-on=advisory\\n$`));
+    assert.match(firstRun, new RegExp(`^Wrote .*${DEFAULT_CONFIG_FILE_NAME}\\n\\nNext: generate an adoption baseline with:\\n  gruff-ts analyse \\. --generate-baseline\\nThen gate new findings with:\\n  gruff-ts analyse \\.\\n$`));
     const firstContent = readFileSync(configPath, "utf8");
     assert.equal(firstContent, renderDefaultConfig());
     assert.match(firstContent, /# Recursive scans already respect \.gitignore/);
-    assert.match(firstContent, /#   - "src\/generated\/\*\*"/);
 
     writeFileSync(configPath, "# user edits\n");
     const refused = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init"], { cwd: projectRoot, encoding: "utf8" });
@@ -150,6 +127,20 @@ test("gruff-ts init writes the default config, refuses to overwrite, and respect
     const overwritten = execFileSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot, encoding: "utf8" });
     assert.match(overwritten, new RegExp(`^Overwrote .*${DEFAULT_CONFIG_FILE_NAME}\\n\\nNext: generate an adoption baseline with:`));
     assert.equal(readFileSync(configPath, "utf8"), renderDefaultConfig());
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+// Reading a device may never end, and a config written to it would be lost. The null device stands in for an endless one.
+test("gruff-ts init --force refuses a .gruff-ts.yaml that links to a device", { skip: process.platform === "win32" }, () => {
+  const projectRoot = mkdtempSync(join(tmpdir(), "gruff-init-device-"));
+  try {
+    symlinkSync("/dev/null", join(projectRoot, DEFAULT_CONFIG_FILE_NAME));
+    const refused = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot, encoding: "utf8" });
+    assert.equal(refused.status, 1);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, /Refusing to overwrite .*\.gruff-ts\.yaml: it is not a regular file/);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
   }
@@ -175,6 +166,65 @@ test("gruff-ts init refuses to write .gruff-ts.yaml when a non-canonical support
 test("renderDefaultConfig preserves passed paths.ignore entries as a block sequence", () => {
   const yaml = renderDefaultConfig([".agents/**", ".claude/**", "fixtures/**"]);
   assert.match(yaml, /paths:\n(?:  #.*\n)+  ignore:\n    - "\.agents\/\*\*"\n    - "\.claude\/\*\*"\n    - "fixtures\/\*\*"\n/);
+});
+
+// An old starter mixed copied defaults with deliberate overrides. The reload checks both directions
+// of enablement. The test writes the old file and a malformed retry in a temporary directory, then removes it.
+test("gruff-ts init --force lists redundant defaults and keeps explicit rule and project settings", () => {
+  const projectRoot = mkdtempSync(join(tmpdir(), "gruff-init-overrides-"));
+  try {
+    const configPath = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
+    const previous = [
+      "schemaVersion: gruff-ts.config.v0.1",
+      "failOn:", "  analyse: advisory", "  report: error",
+      "allowlists:", "  acceptedAbbreviations: [cli]",
+      "rules:", "  size.file-length:", "    threshold: 77", "    enabled: true",
+      "  docs.missing-param-tag:", "    enabled: false", "    options:", "      everyCallable: true",
+      "  complexity.cyclomatic:", "    enabled: true", "",
+    ].join("\n");
+    writeFileSync(configPath, previous);
+    const output = execFileSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot, encoding: "utf8" });
+    const loaded = loadConfig(projectRoot, baseOptions());
+    assert.deepEqual(loaded.ignoredPaths, []);
+    assert.deepEqual([...loaded.acceptedAbbreviations], ["cli"]);
+    assert.equal(loaded.minimumSeverity.get("report"), "error");
+    assert.equal(loaded.rules.get("size.file-length")?.threshold, 77);
+    assert.equal(loaded.rules.get("size.file-length")?.enabled, undefined);
+    assert.equal(loaded.rules.get("docs.missing-param-tag")?.enabled, false);
+    assert.equal(loaded.rules.get("complexity.cyclomatic")?.enabled, true);
+    assert.match(output, /failOn\.analyse/);
+    assert.match(output, /rules\.size\.file-length\.enabled/);
+    assert.match(output, /rules\.docs\.missing-param-tag\.options\.everyCallable/);
+    for (const invalid of [
+      previous.replace("threshold: 77", "threshold: wrong"),
+      "minimumSeverity:\n  analyse: error\nfailOn:\n  report: warning\n",
+      "minimumSeverity:\n  analyse: typo\n",
+    ]) {
+      writeFileSync(configPath, invalid);
+      const refused = spawnSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot });
+      assert.equal(refused.status, 2);
+      assert.match(refused.stderr.toString(), /^gruff-ts: config error\n/);
+      assert.equal(readFileSync(configPath, "utf8"), invalid);
+    }
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("gruff-ts init --force keeps a default-valued rule that masks a CLI profile threshold", () => {
+  const root = mkdtempSync(join(tmpdir(), "gruff-init-cli-profile-"));
+  try {
+    const path = join(root, DEFAULT_CONFIG_FILE_NAME);
+    writeFileSync(path, "schemaVersion: gruff-ts.config.v0.1\nrules:\n  size.file-length:\n    enabled: true\n");
+    const options = { ...baseOptions(), profile: "gruff.strict" };
+    assert.equal(loadConfig(root, options).rules.get("size.file-length")?.threshold, undefined);
+    execFileSync(join(REPO_ROOT, "bin/gruff-ts"), ["init", "--force"], { cwd: root });
+    const rule = loadConfig(root, options).rules.get("size.file-length");
+    assert.ok(rule);
+    assert.equal(rule.threshold, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("gruff-ts init --force preserves the existing paths.ignore entries", () => {
@@ -218,13 +268,14 @@ test("gruff-ts init --force preserves paths.ignore from a pre-schemaVersion conf
   const projectRoot = mkdtempSync(join(tmpdir(), "gruff-init-preserve-legacy-"));
   try {
     const configPath = join(projectRoot, DEFAULT_CONFIG_FILE_NAME);
-    writeFileSync(configPath, "paths:\n  ignore:\n    - \"legacy/**\"\n    - \"vendored/**\"\n");
+    writeFileSync(configPath, "minimumSeverity:\n  analyse: error\npaths:\n  ignore:\n    - \"legacy/**\"\n    - \"vendored/**\"\n");
 
     const overwritten = execFileSync("bash", [join(REPO_ROOT, "bin/gruff-ts"), "init", "--force"], { cwd: projectRoot, encoding: "utf8" });
     assert.match(overwritten, /^Overwrote /);
 
     const newContent = readFileSync(configPath, "utf8");
     assert.match(newContent, /schemaVersion: gruff-ts\.config\.v0\.1/);
+    assert.equal(loadConfig(projectRoot, baseOptions()).minimumSeverity.get("analyse"), "error");
     assert.match(newContent, /  ignore:\n    - "legacy\/\*\*"\n    - "vendored\/\*\*"/);
   } finally {
     rmSync(projectRoot, { recursive: true, force: true });
@@ -311,63 +362,6 @@ function promptContext(projectRoot: string): InitPromptContext {
     isStdoutTty: true,
     isStderrTty: true,
   };
-}
-
-// Returns nothing after checking for each registered rule's heading marker in the rendered YAML. A missing marker fails the test.
-function assertDefaultConfigIncludesEveryDescriptor(yaml: string): void {
-  for (const descriptor of ruleDescriptors()) {
-    assert.equal(yaml.includes(`  ${descriptor.ruleId}:`), true, `missing rule entry for ${descriptor.ruleId}`);
-  }
-}
-
-// Returns nothing after checking that each rule's explicit enabled value in the rendered YAML matches its catalogue default.
-function assertDefaultConfigOptInStates(yaml: string): void {
-  for (const descriptor of ruleDescriptors()) {
-    const block = renderedRuleBlock(yaml, descriptor.ruleId);
-    // A rule its descriptor turns off is seeded off, so a fresh init does not quietly turn it back on.
-    assert.equal(renderedRuleField(block, "enabled"), String(descriptor.isEnabledByDefault !== false), `enabled mismatch for ${descriptor.ruleId}`);
-  }
-}
-
-// Returns nothing after checking each rule block in the rendered YAML against its descriptor.
-// Rules with numeric thresholds must render matching threshold and severity fields. Other rules must omit both.
-function assertDefaultConfigThresholdFields(yaml: string): void {
-  for (const descriptor of ruleDescriptors()) {
-    const block = renderedRuleBlock(yaml, descriptor.ruleId);
-    if (typeof descriptor.threshold === "number") {
-      assert.equal(renderedRuleField(block, "threshold"), String(descriptor.threshold), `threshold mismatch for ${descriptor.ruleId}`);
-      assert.equal(renderedRuleField(block, "severity"), descriptor.severity, `severity mismatch for ${descriptor.ruleId}`);
-    } else {
-      assert.equal(renderedRuleField(block, "threshold"), undefined, `unexpected threshold for ${descriptor.ruleId}`);
-      assert.equal(renderedRuleField(block, "severity"), undefined, `unexpected severity for ${descriptor.ruleId}`);
-    }
-  }
-}
-
-// Returns nothing after asserting that the loaded rule overrides contain every registered rule with its descriptor's default enabled state.
-function assertLoadedConfigContainsEveryRule(ruleOverrides: Config["rules"]): void {
-  for (const descriptor of ruleDescriptors()) {
-    const ruleOverride = ruleOverrides.get(descriptor.ruleId);
-    assert.notEqual(ruleOverride, undefined, `loadConfig dropped ${descriptor.ruleId}`);
-    assert.equal(ruleOverride?.enabled, descriptor.isEnabledByDefault !== false, `enabled state mismatch for ${descriptor.ruleId}`);
-  }
-}
-
-// Returns the named rule's block from the supplied rendered YAML, including its heading; asserts if the rule marker is absent.
-function renderedRuleBlock(yaml: string, ruleId: string): string {
-  const marker = `  ${ruleId}:\n`;
-  const start = yaml.indexOf(marker);
-  assert.notEqual(start, -1, `no rendered block for ${ruleId}`);
-  const bodyStart = start + marker.length;
-  const nextRuleOffset = yaml.slice(bodyStart).search(/\n  [a-z-]+\.[a-z0-9-]+:\n/);
-  const end = nextRuleOffset === -1 ? yaml.length : bodyStart + nextRuleOffset;
-  return yaml.slice(start, end);
-}
-
-// Returns the text captured for key from the rendered block, or undefined when the field pattern does not match.
-function renderedRuleField(block: string, key: string): string | undefined {
-  const match = block.match(new RegExp(`^    ${key}:\\s*(\\S.*)$`, "m"));
-  return match?.[1];
 }
 
 // Extracts numeric or boolean literal defaults from optionNumber and optionBoolean calls in rule source, using config or receiver.config.

@@ -3,6 +3,8 @@
 // CLI commands, rules, and renderers share these shapes so users and CI get one consistent view of every run.
 // Optional flags and source coordinates stay omitted when absent rather than turning into `null`.
 
+import type { DeclarationSpan } from "./baseline-identity.ts";
+
 /** Finding impact level used for scoring, output, and fail-on thresholds. */
 export type Severity = "advisory" | "warning" | "error";
 
@@ -74,6 +76,8 @@ export interface AnalysisOptions {
   historyFile?: string;
   baseline?: string;
   generateBaseline?: string;
+  /** Only a bare --generate-baseline follows the project root. */
+  isDefaultBaselineDestination?: boolean;
   /** 0.5 baseline whose reviews are carried into `generateBaseline`; absent means nothing is carried across. */
   migrateBaseline?: string;
   /** Overwrite a 0.5 baseline at the shared default path instead of refusing, which is what `--force` means. */
@@ -245,6 +249,8 @@ export interface Finding {
    * Absent wherever `baselineIdentity` is, because the two are computed together or not at all.
    */
   baselineSubject?: string;
+  // True when a v3 file could have numbered this name differently, so its saved reviews need checking again.
+  baselineRankMoved?: boolean;
 }
 
 /**
@@ -384,4 +390,17 @@ export interface RuleDescriptor {
   fixtureExemption?: string;
   /** Reviewed false-positive guidance; missing means no shape has been reviewed for this rule. */
   falsePositiveShapes?: readonly FalsePositiveShape[];
+}
+
+// Both reports must use the same primary scan so the hook can match each finding in the edit to its review status.
+// The comparison report can also include project findings on unchanged files.
+export interface HookAnalysisReports {
+  currentReport: AnalysisReport;
+  scopedReport: AnalysisReport;
+  /** Production paths needed to reconstruct a concentration finding in the prior Git tree. */
+  concentrationPaths?: string[];
+  /** Every measured function by file, including those with no finding, so same-named functions can be counted. */
+  declarationSpans?: Map<string, DeclarationSpan[]>;
+  /** New files and rename or copy destinations that the change selector named. */
+  introducedFiles?: Set<string> | undefined;
 }

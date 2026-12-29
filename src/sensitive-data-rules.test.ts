@@ -345,6 +345,47 @@ AWS_KEY_TWO=${partlyMasked}
   assert.deepEqual(awsFindings.map((finding) => finding.line), [2]);
 });
 
+// The fixture purpose is to cover the labels that a plain PEM header leaves out. A public key is no secret.
+test("private keys with a password and OpenPGP private keys are reported", () => {
+  const cases: Array<[string, number]> = [["ENCRYPTED PRIVATE", 1], ["PGP PRIVATE", 1], ["PGP PUBLIC", 0]];
+  for (const [kind, expected] of cases) {
+    const label = `${kind} KEY${kind.startsWith("PGP") ? " BLOCK" : ""}`;
+    const report = analyseFixture(`-----BEGIN ${label}-----\n\nlQOYBGabcdefgh\n-----END ${label}-----\n`, { fileName: "config.yml" });
+    assert.equal(report.findings.filter((finding) => finding.ruleId === "sensitive-data.private-key").length, expected, label);
+  }
+});
+
+// The fixture purpose is FAMILY-CONTRACT.md section 5: a mask, a placeholder in angle brackets or nothing in place of the key names no
+// credential, here in the forms that real files use. Any other text and a missing or different closing marker still might.
+test("a private key stays quiet only when its block holds no key", () => {
+  const [begin, end, otherEnd] = ["BEGIN RSA", "END RSA", "END EC"].map((label) => `-----${label} ${"PRIVATE"} KEY-----`);
+  const cases: Array<[string, number]> = [
+    [`# key: |\n#   ${begin}\n#   ...\n#   ${end}\n`, 0],
+    [`key: "${begin}\\n........\\n${end}"\n`, 0],
+    [`${begin}\n****************\n${end}\n`, 0],
+    [`${begin}\nXXXXXXXXXXXXXXXX\n${end}\n`, 0],
+    [`${begin}\n..\n${end}\n`, 1],
+    [`${begin}\nMIIEvQ...\n${end}\n`, 1],
+    [`${begin}\n...nrt\n${end}\n`, 1],
+    [`${begin}\n...\nMIIEvQIBADANBg\n${end}\n`, 1],
+    [`${begin}\n${end}\n`, 0],
+    [`key: "${begin}\\n${end}"\n`, 0],
+    [`b"${begin}\\n\\\n    ${end}"\n`, 0],
+    [` * ${begin}\n *\n * ${end}\n`, 0],
+    [`/// ${begin}\n/// <Private key data here.>\n/// ${end}\n`, 0],
+    [`${begin}\n<first>\n<second>\n${end}\n`, 1],
+    [`${begin}\n<key>MIIEvQIBADANBg</key>\n${end}\n`, 1],
+    [`${begin}\n<${"MIIEvQIB".repeat(8)}>\n${end}\n`, 1],
+    [`${begin}\n${otherEnd}\n`, 1],
+    [`${begin}\n...\n`, 1],
+    [`${begin}\n...\n${otherEnd}\n`, 1],
+  ];
+  for (const [text, expected] of cases) {
+    const report = analyseFixture(text, { fileName: "config.yml" });
+    assert.equal(report.findings.filter((finding) => finding.ruleId === "sensitive-data.private-key").length, expected, text);
+  }
+});
+
 test("sensitive-data expansion scans secret dotfiles", () => {
   const report = analyseProject({
     ".npmrc": `//registry.npmjs.org/:_authToken=${NPM_AUTH_TOKEN_FIXTURE_VALUE}

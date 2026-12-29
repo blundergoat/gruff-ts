@@ -85,7 +85,7 @@ function parseDiagnostics(file: DiagnosticSourceFile, source: string): string {
 `);
   assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-file-overview"), true);
   assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-interface-doc" && finding.symbol === "DiagnosticSourceFile"), true);
-  assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-internal-function-doc" && finding.symbol === "parseDiagnostics"), true);
+  assert.match(report.findings.find(row => row.ruleId === "docs.missing-internal-function-doc" && row.symbol === "parseDiagnostics")?.remediation ?? "", /JSDoc.*@param.*@returns/);
 
   // Fixture covers documented code that should clear file, interface, and function doc findings.
   const documentedReport = analyseFixture(`/**
@@ -205,8 +205,10 @@ const printed = buildPattern("printed");
   assert.deepEqual(suppressionLines, [4, 8, 12, 15]);
 });
 
+// Sixteen branches put every rationale fixture above the same complexity threshold.
+const routingBranches = [..."abcdefghijklmnop"].map((value) => `  if (value === "${value}") return "${value}";`).join("\n");
+
 test("documentation context detector matrix covers why side-effect error-behavior invariant", () => {
-  const routingBranches = branchFixtureLines(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]);
   // Fixture covers context-doc rules for why, side effects, errors and invariants.
   const report = analyseFixture(`/**
  * Exercises maintainer-context documentation rules.
@@ -234,7 +236,7 @@ ${routingBranches}
   return value;
 }
 
-/** Saves output. */
+/** Handles output. */
 function persistOutput(path: string): void {
   writeFileSync(path, "ok");
 }
@@ -282,7 +284,7 @@ function undocumentedSideEffect(path: string): void {
   writeFileSync(path, "ok");
   spawn("node", []);
 }
-`, { config: { rules: { "docs.missing-side-effect-doc": { enabled: true }, "docs.missing-invariant-doc": { enabled: true } } } });
+`, { config: { rules: { "docs.missing-side-effect-doc": { enabled: true }, "docs.missing-invariant-doc": { enabled: true }, "docs.missing-why-for-complex-code": { enabled: true } } } });
   const findingsByRule = new Map<string, Set<string>>();
   // Every fixture finding must keep the source file and location a developer needs to act on the advice.
   report.findings.forEach((finding) => {
@@ -308,7 +310,7 @@ ${switchCases}
     default: return "unknown";
   }
 }
-`);
+`, { config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } });
   // A 10-case flat switch scored old-npath 2**10 = 1024 (well over the retired 200 default, so it tripped the missing-why complexity gate), but its
   //
   // cyclomatic (12), cognitive (13), and nesting all stay under threshold.
@@ -318,9 +320,8 @@ ${switchCases}
 
 // Stable fixture contract covers causal phrases, contiguous comments, and an unexplained control.
 test("missing-why accepts natural rationale phrases across contiguous line comments", () => {
-  const routingBranches = branchFixtureLines(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]);
   // This fixture covers accepted phrase shapes beside one deliberately unexplained function.
-  const report = analyseFixture(`// Required by the legacy wire-order contract.
+  const source = `// Required by the legacy wire-order contract.
 // Routes known states to stable output.
 function requiredByCompatibility(value: string): string {
 ${routingBranches}
@@ -338,11 +339,14 @@ function unexplainedRouting(value: string): string {
 ${routingBranches}
   return value;
 }
-`);
-  const symbols = report.findings
-    .filter((finding) => finding.ruleId === "docs.missing-why-for-complex-code")
-    .map((finding) => finding.symbol);
-  assert.deepEqual(symbols, ["unexplainedRouting"]);
+`;
+  const defaults = analyseFixture(source, { shouldSkipConfig: true });
+  assert.equal(defaults.findings.some((finding) => finding.ruleId === "docs.missing-why-for-complex-code"), false);
+  const report = analyseFixture(source, { config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } });
+  const warnings = report.findings.filter((finding) => finding.ruleId === "docs.missing-why-for-complex-code");
+  assert.deepEqual(warnings.map((finding) => finding.symbol), ["unexplainedRouting"]);
+  // A reader may already have the reason beside the branch, outside the leading comment this check reads.
+  assert.match(warnings[0]?.remediation ?? "", /only the leading comment.*keep that explanation there.*constraint or tradeoff/);
 });
 
 // A docblock that states a constraint or a contrast explains the control
@@ -352,7 +356,6 @@ ${routingBranches}
 // A comment that only names the arguments, and a constraint word beside a near-paraphrase of the function name, still fire, which is the rule's
 // contract for rationale that restates nothing.
 test("missing-why accepts constraint and contrast rationale that says more than the name", () => {
-  const routingBranches = branchFixtureLines(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]);
   // Fixture covers the brief's two sampled docblocks verbatim beside two controls that must still fire.
   const report = analyseFixture(`/**
  * Walks every claim of a schema-v2 note and tallies its review flags.
@@ -386,19 +389,13 @@ function routeValue(value: string): string {
 ${routingBranches}
   return value;
 }
-`);
+`, { config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } });
   const symbols = report.findings
     .filter((finding) => finding.ruleId === "docs.missing-why-for-complex-code")
     .map((finding) => finding.symbol)
     .sort();
   assert.deepEqual(symbols, ["namesItsArguments", "routeValue"]);
 });
-
-// Returns newline-separated comparison-and-return branches for the documentation-rule fixtures.
-// Each entry in values is inserted verbatim, so pass text safe inside a double-quoted TypeScript string.
-function branchFixtureLines(values: string[]): string {
-  return values.map((value) => `  if (value === "${value}") return "${value}";`).join("\n");
-}
 
 // List expected documentation advice so the matrix checks each developer-visible outcome.
 function documentationContextExpectations(): Array<[string, string, boolean]> {
@@ -557,7 +554,7 @@ export function loadValue(): string {
   assert.equal(report.findings.filter((finding) => finding.ruleId === "docs.missing-public-doc" && finding.symbol === "PublicValue").length, 1);
   assert.equal(report.findings.filter((finding) => finding.ruleId === "docs.missing-public-doc" && finding.symbol === "PublicMode").length, 1);
   assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-public-doc" && finding.symbol === "loadValue"), false);
-  assert.equal(report.findings.some((finding) => finding.ruleId === "docs.missing-exported-function-doc" && finding.symbol === "loadValue"), true);
+  assert.match(report.findings.find(row => row.ruleId === "docs.missing-exported-function-doc" && row.symbol === "loadValue")?.remediation ?? "", /JSDoc.*@param.*@returns/);
 });
 
 test("size file-length skips generated lockfiles", () => {
@@ -1058,6 +1055,13 @@ export function logTyped(label: string): void {
  */
 export const pickTyped = (label: string) => label;
 `;
+
+test("bare input and result tags get distinct advice while stale names keep their own repair", () => {
+  const log = analyseFixture(BARE_TAG_SOURCE).findings.filter(row => row.symbol === "logTyped");
+  assert.match(log.find(row => row.ruleId === "docs.missing-param-tag")?.remediation ?? "", /@param.*controls/);
+  assert.match(log.find(row => row.ruleId === "docs.missing-return-tag")?.remediation ?? "", /@returns.*void/);
+  assert.equal(log.find(row => row.ruleId === "docs.stale-param-tag")?.remediation, "Update the JSDoc so it documents the current signature and return value.");
+});
 
 // Runs BARE_TAG_SOURCE with the supplied analysis options so that tests can compare the two tag rules' output.
 // Returns stable, sorted line severity message strings, or an empty list when neither rule emits a finding.

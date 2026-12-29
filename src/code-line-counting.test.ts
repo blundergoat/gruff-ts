@@ -56,7 +56,7 @@ test("function length leaves decorator lines out of a method's count", () => {
 
 test("the context-documentation length gate counts code lines, so documenting a long-looking function stays quiet", () => {
   const underLimitSteps = FUNCTION_LENGTH_LIMIT - 10;
-  const documented = analyseFixture(measureFunction(underLimitSteps, jsdoc(30), comments(15)));
+  const documented = analyseFixture(measureFunction(underLimitSteps, jsdoc(30), comments(15)), { config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } });
   assert.deepEqual(findingsFor(documented.findings, "docs.missing-why-for-complex-code"), []);
 });
 

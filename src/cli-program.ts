@@ -3,7 +3,7 @@
 // Use analyse for individual findings, summary for overall patterns, and report for an artifact to share.
 // Machine-readable output carries the same run status that automation receives from the process.
 import { Command, Help, InvalidArgumentError } from "commander";
-import { readFileSync, readSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { cwd } from "node:process";
@@ -17,10 +17,11 @@ import { ConfigLoadError } from "./config-load-error.ts";
 import { loadConfig, minimumSeverityFor } from "./config.ts";
 import { VERSION } from "./constants.ts";
 import { startDashboard } from "./dashboard.ts";
+import { isScannableSourceFile } from "./discovery.ts";
 import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, resolveSizeCommit, type HookExitGate } from "./hook-contract.ts";
 import { promptYesNo, shouldPromptForInit, writeDefaultConfig } from "./init-config.ts";
 import { migrateConfigText } from "./migrate-config.ts";
-import { renderReport, renderSummary, renderSummaryJson } from "./report-renderers.ts";
+import { renderReport, renderSummary, renderSummaryJson, saveReceipt } from "./report-renderers.ts";
 import { completionShell, getRuleDescriptor, renderCompletionScript, renderConsoleList, renderProfileList, renderRuleDetail, renderRuleList, type RuleListFormat } from "./rule-list.ts";
 import { exitFor, summarize } from "./scoring.ts";
 import { applyDisplaySelectors, isExecutionRequested, validateDisplaySelectors, type DisplaySelectors } from "./selectors.ts";
@@ -158,7 +159,7 @@ function ansiEnabled(program: Command): boolean {
  * @returns The configured root Commander program with all subcommands registered.
  */
 export function buildProgram(runAnalyse: AnalyseRunner): Command {
-  const program = new Command();
+  const program = new BaselineCommand();
   configureRootProgram(program);
   registerAnalyseCommand(program, runAnalyse);
   registerCheckIgnoreCommand(program);
@@ -372,9 +373,9 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .option("--changed-scope <scope>", "Changed-region scope: hunk, symbol, or file.", parseChangedScope, "symbol")
     .option("--history-file <path>", "Append score trend history to this JSON file (full scans only; incompatible with --diff, --since, and --changed-ranges, or rule/pillar execution selectors).")
     .option("--baseline [path]", "Suppress findings that match a gruff baseline JSON file.")
-    .option("--generate-baseline [path]", "Write current findings to a gruff baseline JSON file.")
+    .option("--generate-baseline [path]", "Save eligible findings in v4 to gruff-baseline.json at the project root. A typed path starts in the current directory.")
     .option("--migrate-baseline <path>", "Carry a 0.5 baseline's reviews into --generate-baseline; the original file is left untouched.")
-    .option("--force", "Overwrite a 0.5 baseline at the default path; without it a generate that would destroy the retreat path is refused.")
+    .option("--force", "Allow unchecked review loss or replacement of foreign or 0.5 files. Changed-line saves and in-place TypeScript v3 upgrades stay blocked.")
     .option("--no-baseline", "Skip auto-applying the default baseline file for this run.")
     .option("--fail-on-new", "Exit 1 when the applied baseline leaves any finding the user has not reviewed, whatever its severity.")
     .action(async (paths: string[], rawOptions: Record<string, unknown>, command: Command) => {
@@ -397,9 +398,11 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
         const status = findingExit === 2 ? findingExit : Math.max(findingExit, newDebtExitCode(report, rawOptions));
         process.exitCode = status;
         writeChangedRegionFailure(report, options.format);
+        const receipt = saveReceipt(report, options.generateBaseline);
+        if (receipt) return writeCommandOutput(program, receipt);
         // A user can narrow the visible findings while CI keeps the exit status calculated from the full evaluated set.
         filterReportForDisplay(report, rawOptions, configured.displayFloor);
-        writeCommandOutput(program, renderReport(report, options.format, status));
+        writeCommandOutput(program, renderReport(report, options.format, status, options.diffPatch === ""));
       }, (error) => writeFailedRunEnvelope(program, rawOptions.format, error));
     });
 }
@@ -461,7 +464,7 @@ function registerHookCommand(program: Command, runAnalyse: AnalyseRunner): void 
     // Commander keeps the last value. Count parsed options so a second --diff cannot hide an incompatible selector.
     .on("option:diff", () => hook.setOptionValue("diffCount", Number(hook.getOptionValue("diffCount") ?? 0) + 1))
     .option("--baseline <path>", "Compare hook findings against a gruff baseline JSON file using stableIdentity.")
-    .option("--fail-on-diagnostics", "Exit 1 when parse diagnostics affect the analysed change; the default reports them in-band with exit 0. An unreadable input always exits 2.")
+    .option("--fail-on-diagnostics", "Exit 1 when a diagnostic affects the analysed change, such as a parse error or an uncertain baseline review; the default reports them in-band with exit 0. An unreadable input always exits 2.")
     .action((paths: string[], rawOptions: Record<string, unknown>) => {
       // An integration can discover supported options before sending any files to scan.
       if (rawOptions.capabilities === true) {
@@ -604,35 +607,41 @@ function registerDashboardCommand(program: Command, runAnalyse: AnalyseRunner): 
 function registerInitCommand(program: Command): void {
   program
     .command("init")
-    .description("Write the default .gruff-ts.yaml to the current directory.")
-    .option("--force", "Write .gruff-ts.yaml even when another supported config (.gruff.yaml/.yml/.json) is present; overwrites .gruff-ts.yaml if it exists.")
-    .action((rawOptions: Record<string, unknown>) => {
+    .description("Write a compact .gruff-ts.yaml that inherits rule defaults.")
+    .option("--force", "Keep local overrides and ignores, and list settings removed because they match current defaults.")
+    .action((rawOptions: Record<string, unknown>) => runWithConfigErrorHandling(() => {
       const result = writeDefaultConfig(process.cwd(), rawOptions.force === true);
       if (result.status === "exists") {
         process.stderr.write(`Refusing to overwrite existing config: ${result.path}. Re-run with --force to replace it.\n`);
         process.exitCode = 1;
         return;
       }
+      if (result.status === "not-a-file") {
+        process.stderr.write(`Refusing to overwrite ${result.path}: it is not a regular file.\n`);
+        process.exitCode = 1;
+        return;
+      }
       const verb = result.status === "overwritten" ? "Overwrote" : "Wrote";
-      writeCommandOutput(program, initSuccessMessage(verb, result.path));
-    });
+      const notice = result.removed?.length ? `Removed settings matching current defaults: ${result.removed.join(", ")}\n` : "";
+      writeCommandOutput(program, initSuccessMessage(verb, result.path) + notice);
+    }));
 }
 
 /**
- * Builds the `init` success message and adoption guidance; the gate command must use the same baseline file that generation creates.
+ * Builds the `init` success message and adoption guidance. Both commands rely on the default baseline file, which a plain `analyse` applies on its own.
  *
  * @param verb - action label distinguishing newly created (`Wrote`) from replaced (`Overwrote`) config files
  * @param configPath - path to the written configuration file shown in the message
- * @returns Multi-line guidance naming the written config path and matching baseline generation and gating commands.
+ * @returns Multi-line guidance naming the written config path, the baseline command and the scan that then gates new findings.
  */
 function initSuccessMessage(verb: "Wrote" | "Overwrote", configPath: string): string {
   return [
     `${verb} ${configPath}`,
     "",
     "Next: generate an adoption baseline with:",
-    "  gruff-ts analyse . --generate-baseline gruff-baseline.json --fail-on=none",
+    "  gruff-ts analyse . --generate-baseline",
     "Then gate new findings with:",
-    "  gruff-ts analyse . --baseline gruff-baseline.json --fail-on=advisory",
+    "  gruff-ts analyse .",
   ].join("\n");
 }
 
@@ -772,9 +781,9 @@ function registerSummaryCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .option("--diff [mode]", "Filter findings to changed files. Use working-tree, staged, unstaged, or a base ref.")
     .option("--history-file <path>", "Append score trend history to this JSON file (full scans only; incompatible with --diff).")
     .option("--baseline [path]", "Suppress findings that match a gruff baseline JSON file.")
-    .option("--generate-baseline [path]", "Write current findings to a gruff baseline JSON file.")
+    .option("--generate-baseline [path]", "Save eligible findings in v4 to gruff-baseline.json at the project root. A typed path starts in the current directory.")
     .option("--migrate-baseline <path>", "Carry a 0.5 baseline's reviews into --generate-baseline; the original file is left untouched.")
-    .option("--force", "Overwrite a 0.5 baseline at the default path; without it a generate that would destroy the retreat path is refused.")
+    .option("--force", "Allow unchecked review loss or replacement of foreign or 0.5 files. Changed-line saves and in-place TypeScript v3 upgrades stay blocked.")
     .option("--no-baseline", "Skip auto-applying the default baseline file for this run.")
     .action(async (paths: string[], rawOptions: Record<string, unknown>, command: Command) => {
       const outsideTarget = targetOutsideLaunchDirectory(paths);
@@ -794,13 +803,15 @@ function registerSummaryCommand(program: Command, runAnalyse: AnalyseRunner): vo
         const elapsedMs = performance.now() - startedAt;
         const pathLabel = summaryPathLabel(options.paths, report.run.projectRoot);
         const status = exitFor(report, options.failOn);
+        process.exitCode = status;
+        const receipt = saveReceipt(report, options.generateBaseline);
+        if (receipt) return writeCommandOutput(program, receipt);
         // Keep the decision from the full scan when the user hides lower-severity entries from the digest.
         filterReportForDisplay(report, rawOptions, displayFloor);
         const rendered = summaryFormat === "json"
           ? renderSummaryJson(report, status)
-          : renderSummary(report, elapsedMs, pathLabel, top);
+          : renderSummary(report, elapsedMs, pathLabel, top, options.diffPatch === "");
         writeCommandOutput(program, rendered);
-        process.exitCode = status;
       }, (error) => writeFailedRunEnvelope(program, rawOptions.format, error, true));
     });
 }
@@ -1418,11 +1429,33 @@ function baselineOption(baselineValue: unknown, context: NormalizeContext): Part
  * @param rawOptions - parsed CLI flags checked for a string path or boolean `true` on `generateBaseline`
  * @returns `{ generateBaseline }` with the given string path or `DEFAULT_BASELINE` for `true`, or an empty object otherwise.
  */
-function generateBaselineOption(rawOptions: Record<string, unknown>): Partial<Pick<AnalysisOptions, "generateBaseline">> {
-  if (typeof rawOptions.generateBaseline === "string") {
+function generateBaselineOption(rawOptions: Record<string, unknown>): Partial<Pick<AnalysisOptions, "generateBaseline" | "isDefaultBaselineDestination">> {
+  if (typeof rawOptions.generateBaseline === "string" && rawOptions.generateBaseline !== "") {
     return { generateBaseline: rawOptions.generateBaseline };
   }
-  return rawOptions.generateBaseline === true ? { generateBaseline: DEFAULT_BASELINE } : {};
+  return rawOptions.generateBaseline === true || rawOptions.generateBaseline === ""
+    ? { generateBaseline: DEFAULT_BASELINE, isDefaultBaselineDestination: true } : {};
+}
+
+/** Keeps positional scan inputs out of Commander's optional baseline destination. */
+class BaselineCommand extends Command {
+  /**
+   * Bind a bare save flag before Commander can consume the next source path. A separate JSON name and =PATH remain destinations.
+   * @param argv - command tokens before option parsing
+   * @returns Commander's parsed operands and unrecognized options for the subcommand.
+   */
+  override parseOptions(argv: string[]): ReturnType<Command["parseOptions"]> {
+    const tokens = [...argv];
+    for (let index = 0; index < tokens.length && tokens[index] !== "--"; index++) {
+      const next = tokens[index + 1];
+      if (tokens[index] !== "--generate-baseline" || !next || next.startsWith("-")) continue;
+      const sourceFile = !next.toLowerCase().endsWith(".json") && isScannableSourceFile(next);
+      if (sourceFile || (existsSync(next) && statSync(next, { throwIfNoEntry: false })?.isDirectory())) {
+        tokens[index] = "--generate-baseline=";
+      }
+    }
+    return super.parseOptions(tokens);
+  }
 }
 
 /**

@@ -755,6 +755,9 @@ export function unsafePublicApi(input: any): any {
 function catalogueTestCoverageSource(): string {
   return `import assert from "node:assert/strict";
 
+import { test as checkCase, expect as checkValue } from "vitest";
+checkCase("discarded matcher", () => { checkValue(readResult()).toBeNull; });
+
 // These independently named cases provide positive coverage for the opt-in group detector.
 ${"test"}("first conversion", () => { const input = 1; const result = convert(input); assert.equal(result, 2); });
 ${"test"}("second conversion", () => { const input = 2; const result = convert(input); assert.equal(result, 3); });
@@ -845,6 +848,7 @@ function catalogueCoverageOptions(): AnalyseProjectOptions {
         rules: {
           // Pin duplicate-body detection on so the repeated conversion cases stay covered if the catalogue default changes.
           "test-quality.duplicate-test-body": { enabled: true },
+          "test-quality.discarded-check": { enabled: true },
           // Off by default; the coverage project switches it on for a positive case.
           "complexity.cyclomatic": { enabled: true, threshold: 2, severity: "warning" },
           "design.large-module-concentration": { threshold: 35, severity: "advisory", options: { minFiles: 4, minLines: 8 } },
@@ -857,6 +861,7 @@ function catalogueCoverageOptions(): AnalyseProjectOptions {
           // Off by default: their keyword lists cannot accept a comment written in other words.
           "docs.missing-side-effect-doc": { enabled: true },
           "docs.missing-invariant-doc": { enabled: true },
+          "docs.missing-why-for-complex-code": { enabled: true },
           // Exercise the fixture's empty catch block with swallowed-catch detection enabled.
           "waste.swallowed-catch": { enabled: true },
           "security.inner-html": { enabled: true },

@@ -169,7 +169,8 @@ function exitFor(report: AnalysisReport, failOn: FailThreshold, minConfidence: C
   if (report.diagnostics.some((diagnostic) => diagnostic.invalidatesRun !== false)) {
     return 2;
   }
-  return report.findings.some((finding) => reachesGate(finding, failOn, minConfidence)) ? 1 : 0;
+  const saved = report.baseline?.source === "generated";
+  return report.findings.some((finding) => (!saved || !finding.baselineIdentity) && reachesGate(finding, failOn, minConfidence)) ? 1 : 0;
 }
 
 /**

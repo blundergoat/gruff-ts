@@ -1,13 +1,13 @@
-// Dead-code rules: unused private methods, unreachable statements after terminators, unused
+// Dead-code rules: unused private methods, statements that can never run, unused
 // named imports. Invoked from the analyseTypeScriptRules orchestrator alongside the line-rules
 // pass; they share the same `codeSource` mask and emit findings on a stable per-file order.
 import { createRequire } from "node:module";
-import type { Identifier, Node } from "typescript";
+import type { Identifier, Node, SourceFile as TsSourceFile, Statement } from "typescript";
 import { type SourceFile } from "./discovery.ts";
 import { commentRecords, type CommentRecord } from "./comment-scanner.ts";
 import { makeFinding } from "./findings.ts";
 import { escapeRegex, finding } from "./findings-helpers.ts";
-import { decoratedPrivateModifiers, namedImportBindings, type ParsedScript } from "./parsed-script.ts";
+import { decoratedPrivateModifiers, namedImportBindings, namesMemberOrParameter, type ParsedScript } from "./parsed-script.ts";
 import { isImportedCalleeShadowed } from "./security-flow-rules.ts";
 import { byteLine, countMatches } from "./text-scans.ts";
 import type { Finding } from "./types.ts";
@@ -53,137 +53,69 @@ export function analyseDeadCode(file: SourceFile, source: string, findings: Find
 }
 
 /**
- * Scans masked source line by line for statements after terminating statements and appends unreachable-code findings.
- * Case and default labels reset prior termination so a previous branch's terminator cannot make the new branch appear unreachable.
- * Uses stable finding anchors so baselines and report snapshots can match results across runs.
+ * Flags the first statement that can never run because an earlier one in the same list always leaves it.
+ * Reads parsed statements, so a guard without braces never counts as leaving, however many lines it spans.
  *
- * @param file - provides the file path metadata for emitted findings
- * @param source - comment- and literal-masked script text scanned line by line
- * @param findings - accumulator that receives emitted unreachable-code findings
- * @returns Nothing. Appends `waste.unreachable-code` findings to `findings`.
+ * @param file - supplies the display path for each finding
+ * @param findings - accumulator that receives the findings
+ * @param parsed - shared parse; without a clean one the order of statements is unknown and nothing is reported
+ * @returns Nothing. Appends at most one `waste.unreachable-code` finding per statement list.
  */
-export function analyseUnreachable(file: SourceFile, source: string, findings: Finding[]): void {
-  let state: UnreachableScanState = { didPreviousTerminate: false, conditionalParenDepth: 0, isConsequentPending: false };
-  source.split(/\r?\n/).forEach((line, index) => {
-    const trimmed = line.trim();
-    const branchLabel = isBranchLabel(trimmed);
-    const didPriorTerminate = branchLabel ? false : state.didPreviousTerminate;
-    if (isUnreachableStatement(trimmed, didPriorTerminate, branchLabel)) {
-      findings.push(finding({ ruleId: "waste.unreachable-code", message: "Statement appears after a terminating statement.", file, line: index + 1, severity: "warning", pillar: "maintainability" }));
+export function analyseUnreachable(file: SourceFile, findings: Finding[], parsed?: ParsedScript): void {
+  if (!parsed || parsed.diagnostics.length > 0) {
+    return;
+  }
+  const { sourceFile } = parsed;
+  /**
+   * Checks the statement list a node holds, then the node's children.
+   *
+   * @param node - syntax node to inspect
+   * @returns Nothing. Appends a finding for the first statement that cannot run.
+   */
+  const visit = (node: Node): void => {
+    if (syntax.isBlock(node) || syntax.isSourceFile(node) || syntax.isModuleBlock(node) || syntax.isCaseOrDefaultClause(node)) {
+      const exit = node.statements.findIndex(alwaysLeaves);
+      const unreachable = exit < 0 ? undefined : node.statements.slice(exit + 1).find((statement) => !isHoisted(statement));
+      if (unreachable) {
+        const line = byteLine(sourceFile.text, unreachable.getStart(sourceFile));
+        findings.push(finding({ ruleId: "waste.unreachable-code", message: "Statement appears after a terminating statement.", file, line, severity: "warning", pillar: "maintainability" }));
+      }
     }
-    state = advanceUnreachableState(trimmed, { ...state, didPreviousTerminate: didPriorTerminate });
-  });
-}
-
-// Working state for the unreachable walker. Tracking these three fields together keeps the
-// state-machine transitions explicit and lets the per-line update return a fresh value rather
-// than mutating shared scope.
-interface UnreachableScanState {
-  didPreviousTerminate: boolean;
-  conditionalParenDepth: number;
-  isConsequentPending: boolean;
+    node.forEachChild(visit);
+  };
+  visit(sourceFile);
 }
 
 /**
- * Computes the next unreachable-code walker state after processing one trimmed masked line.
- * Carries predicate depth and a pending-consequent flag so terminators inside those conditional contexts are not treated as unconditional.
+ * Checks whether control can never pass from a statement to the next one in its list.
  *
- * @param trimmed - current trimmed masked source line being evaluated
- * @param state - prior walker state carrying termination and conditional-branch context
- * @returns Updated walker state for the subsequent line.
+ * @param statement - statement to classify
+ * @returns True for a jump, a `process.exit()` call, a block that holds one of them, or an `if` whose two branches both do.
  */
-function advanceUnreachableState(trimmed: string, state: UnreachableScanState): UnreachableScanState {
-  const isInConditionalBranch = state.conditionalParenDepth > 0 || state.isConsequentPending;
-  const didPreviousTerminate = isTerminatingStatement(trimmed) && !isInConditionalBranch;
-  if (isBracelessConditionalOpener(trimmed)) {
-    const balance = parenBalance(trimmed);
-    const conditionalParenDepth = balance > 0 ? balance : 0;
-    return { didPreviousTerminate, conditionalParenDepth, isConsequentPending: conditionalParenDepth === 0 };
+function alwaysLeaves(statement: Statement): boolean {
+  if (syntax.isBlock(statement)) {
+    return statement.statements.some(alwaysLeaves);
   }
-  if (state.conditionalParenDepth > 0) {
-    const conditionalParenDepth = Math.max(0, state.conditionalParenDepth + parenBalance(trimmed));
-    return { didPreviousTerminate, conditionalParenDepth, isConsequentPending: conditionalParenDepth === 0 };
+  if (syntax.isIfStatement(statement)) {
+    return statement.elseStatement !== undefined && alwaysLeaves(statement.thenStatement) && alwaysLeaves(statement.elseStatement);
   }
-  return { didPreviousTerminate, conditionalParenDepth: 0, isConsequentPending: false };
-}
-
-/**
- * Computes the net parenthesis balance (opens minus closes) for one line of masked code.
- * String-literal parens are already blanked upstream by the masker, so the count is reliable for predicate-depth tracking.
- *
- * @param text - masked code fragment whose parentheses are counted
- * @returns Net count of opening minus closing parentheses in `text`.
- */
-function parenBalance(text: string): number {
-  return countChar(text, "(") - countChar(text, ")");
-}
-
-/**
- * Counts occurrences of a single character without allocating a match array.
- * Used to balance parens across the lines of a multi-line conditional predicate in `analyseUnreachable`.
- *
- * @param text - input text scanned character by character
- * @param character - target character to count within `text`
- * @returns Total number of positions where `text` matches `character`.
- */
-function countChar(text: string, character: string): number {
-  let count = 0;
-  for (const char of text) {
-    if (char === character) {
-      count += 1;
-    }
+  if (syntax.isExpressionStatement(statement)) {
+    return syntax.isCallExpression(statement.expression) && statement.expression.expression.getText() === "process.exit";
   }
-  return count;
+  return syntax.isReturnStatement(statement) || syntax.isThrowStatement(statement) || syntax.isBreakStatement(statement) || syntax.isContinueStatement(statement);
 }
 
 /**
- * Detects single-line conditional or loop openers that begin a one-statement body without a brace.
- * The next line is the conditional body, so any terminator there is conditional rather than unconditional.
+ * Checks for declarations that take effect before the code around them runs, so writing them below a `return` is harmless.
  *
- * @param trimmed - trimmed masked source line to inspect
- * @returns True when `trimmed` opens a braceless conditional or loop header; false otherwise.
+ * @param statement - statement found after one that always leaves
+ * @returns True for function declarations, types, imports, stray semicolons and a `var` without a value.
  */
-function isBracelessConditionalOpener(trimmed: string): boolean {
-  if (trimmed.endsWith("{") || trimmed.endsWith("}")) {
-    return false;
+function isHoisted(statement: Statement): boolean {
+  if (syntax.isVariableStatement(statement)) {
+    return (statement.declarationList.flags & syntax.NodeFlags.BlockScoped) === 0 && statement.declarationList.declarations.every((entry) => !entry.initializer);
   }
-  return /^(?:if|else\s+if|for|while)\s*\(/.test(trimmed) || /^else\b/.test(trimmed) || /^do\b/.test(trimmed);
-}
-
-/**
- * Checks whether a trimmed line is a `case` or `default` label followed only by an optional opening brace.
- * The walker resets its terminator flag there because a switch can enter that case directly.
- *
- * @param trimmedLine - trimmed masked source line under inspection
- * @returns True when `trimmedLine` matches a switch `case` or `default` branch label; false otherwise.
- */
-function isBranchLabel(trimmedLine: string): boolean {
-  return /^(?:case\b.*|default\s*):\s*\{?$/.test(trimmedLine);
-}
-
-/**
- * Determines whether a line should be flagged as unreachable after a terminating statement.
- * Three conditions must hold: prior termination, non-whitespace content, and not a `}` closer or branch label,
- * because a closing brace looks like a statement to a naive walker.
- *
- * @param trimmedLine - trimmed masked source line being evaluated
- * @param didPreviousTerminate - whether the preceding control path ended unconditionally
- * @param isBranchLabel - whether the current line starts a switch `case` or `default` branch
- * @returns True when all three unreachability conditions hold; false otherwise.
- */
-function isUnreachableStatement(trimmedLine: string, didPreviousTerminate: boolean, isBranchLabel: boolean): boolean {
-  return didPreviousTerminate && /\S/.test(trimmedLine) && !trimmedLine.startsWith(String.fromCharCode(125)) && !isBranchLabel;
-}
-
-/**
- * Checks whether a trimmed line is a complete `return`, `throw`, or `process.exit(...)` terminator ending in `;`.
- * The trailing `;` requirement filters out multi-line expressions like `return foo()` so continuations are not falsely flagged.
- *
- * @param trimmedLine - trimmed masked source line to check
- * @returns True when `trimmedLine` begins with a terminator keyword and ends with `;`; false otherwise.
- */
-function isTerminatingStatement(trimmedLine: string): boolean {
-  return /^(?:return|throw|process\.exit)\b/.test(trimmedLine) && trimmedLine.endsWith(";");
+  return syntax.isImportDeclaration(statement) || syntax.isFunctionDeclaration(statement) || syntax.isInterfaceDeclaration(statement) || syntax.isTypeAliasDeclaration(statement) || syntax.isEmptyStatement(statement);
 }
 
 /**
@@ -205,6 +137,7 @@ export function analyseUnusedImports(file: SourceFile, source: string, rawSource
     const unused = new Set(bindings.map((binding) => binding.name));
     if (parsed.diagnostics.length === 0) {
       removeReferencedImports(parsed.sourceFile, unused);
+      removeJsxFactories(parsed.sourceFile, unused);
     }
     for (const binding of bindings) {
       if (unused.has(binding.name) && (parsed.diagnostics.length === 0 || isUnusedImportBinding(source, rawSource, binding.name))) {
@@ -240,6 +173,33 @@ function removeReferencedImports(node: Node, unused: Set<string>): void {
 }
 
 /**
+ * Removes imports that JSX calls without naming them.
+ * An element compiles to a call of `h` or of the function an `@jsx` comment names. A fragment also uses `Fragment` or the `@jsxFrag` name.
+ *
+ * @param sourceFile - clean syntax tree of a file that may contain JSX
+ * @param unused - local names that still need a reference
+ * @returns Nothing. Leaves the factory names in unused when the file has no JSX that uses them.
+ */
+function removeJsxFactories(sourceFile: TsSourceFile, unused: Set<string>): void {
+  if (unused.size === 0 || sourceFile.languageVariant !== syntax.LanguageVariant.JSX) return;
+  const elementFactories = ["h", /@jsx\s+([\w$]+)/.exec(sourceFile.text)?.[1] ?? ""];
+  const fragmentFactories = ["Fragment", /@jsxFrag\s+([\w$]+)/.exec(sourceFile.text)?.[1] ?? ""];
+  /**
+   * Credits the factories one JSX node uses and continues through its children.
+   *
+   * @param node - syntax node to check
+   * @returns Nothing. Removes used factory names from `unused`.
+   */
+  const visit = (node: Node): void => {
+    const isFragment = syntax.isJsxFragment(node);
+    if (isFragment || syntax.isJsxOpeningLikeElement(node)) elementFactories.forEach((name) => unused.delete(name));
+    if (isFragment) fragmentFactories.forEach((name) => unused.delete(name));
+    node.forEachChild(visit);
+  };
+  visit(sourceFile);
+}
+
+/**
  * Distinguishes the imported name from a property key, a parameter or a local variable with the same spelling.
  *
  * @param node - identifier with the same name as a named import
@@ -256,18 +216,6 @@ function referencesImport(node: Identifier): boolean {
   // Interfaces and implements clauses use types. A class's extends expression reads a runtime value.
   if (isTypeHeritageReference(parent)) return true;
   return !isImportedCalleeShadowed(node, node.text);
-}
-
-/**
- * Recognises a name that a member or parameter introduces, which never reads an outer binding.
- *
- * @param node - identifier with the same name as a named import
- * @returns True for a property, method or parameter name, including one in a method signature of an interface.
- */
-function namesMemberOrParameter(node: Identifier): boolean {
-  const parent = node.parent;
-  return (syntax.isPropertyAccessExpression(parent) || syntax.isPropertyAssignment(parent) || syntax.isClassElement(parent)
-    || syntax.isTypeElement(parent) || syntax.isMethodDeclaration(parent) || syntax.isParameter(parent)) && parent.name === node;
 }
 
 /**

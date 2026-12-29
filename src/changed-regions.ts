@@ -23,7 +23,8 @@ import {
   sameGitHeaderPath,
   stepMetadataHeader,
 } from "./changed-regions-binary.ts";
-import { displayPath, linkedFileNames, pathLeavingProject, pathMatches, type SourceFile } from "./discovery.ts";
+import { displayPath, linkedFileNames, pathLeavingProject, pathMatches, requestedFiles, type SourceFile } from "./discovery.ts";
+import { conflictedFiles, hasGitHead, pathsWithout } from "./findings-helpers.ts";
 import type { ParsedScript } from "./parsed-script.ts";
 import { maskNonCode } from "./source-text.ts";
 import type { AnalysisOptions, ChangedScopeMode, Finding, RunDiagnostic } from "./types.ts";
@@ -57,6 +58,8 @@ export interface ChangedRegionScope {
   changedFiles: Set<string>;
   /** Prior paths of deletions and renames, used only to reconstruct project-level comparisons. */
   removedFiles?: Set<string>;
+  /** New files and rename or copy destinations. A piped patch has no earlier version, so only these can show a whole-file finding. */
+  introducedFiles?: Set<string>;
   explicitRanges?: ChangedRange[];
 }
 
@@ -129,7 +132,7 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
   }
   // A commit range lets a user see findings introduced since a known revision; `--since` always names a Git ref, never a diff mode keyword.
   if (options.since) {
-    return nameLinkedFilesAsTyped(gitDiffScope(options.since, options.changedScope, projectRoot, false), options.paths, projectRoot);
+    return nameLinkedFilesAsTyped(gitDiffScope(options.since, options, projectRoot, false), options.paths, projectRoot);
   }
   // A named diff compares the requested part of the checkout, unless `--diff-base` explicitly named a Git ref.
   if (options.diff) {
@@ -137,7 +140,7 @@ export function changedRegionScope(options: AnalysisOptions, projectRoot = cwd()
     if (options.diff === "-") {
       throw new ChangedRegionError("--diff - requires diffPatch input; the CLI reads stdin before analysis.");
     }
-    return nameLinkedFilesAsTyped(gitDiffScope(options.diff, options.changedScope, projectRoot, options.isDiffExplicitRef !== true, options.workingTreeCommit), options.paths, projectRoot);
+    return nameLinkedFilesAsTyped(gitDiffScope(options.diff, options, projectRoot, options.isDiffExplicitRef !== true), options.paths, projectRoot);
   }
   return undefined;
 }
@@ -156,6 +159,7 @@ function nameLinkedFilesAsTyped(scope: ChangedRegionScope, paths: string[], proj
     const ranges = scope.rangesByFile.get(file);
     scope.changedFiles.add(linkedName);
     if (scope.wholeFiles.has(file)) scope.wholeFiles.add(linkedName);
+    if (scope.introducedFiles?.has(file)) scope.introducedFiles.add(linkedName);
     if (ranges) scope.rangesByFile.set(linkedName, ranges);
   }
   return scope;
@@ -528,13 +532,16 @@ function parseChangedRange(rawRange: string): ChangedRange {
  * Working-tree mode combines staged, unstaged, and non-ignored untracked changes for a review of all local edits.
  *
  * @param mode - Diff selector: `staged`, `unstaged`, `working-tree` (when `allowDiffModes` is true), or a Git revision expression.
- * @param changedScope - Attribution mode carried onto the resulting scope for downstream filtering.
+ * @param options - Analysis options that supply the settings below.
+ * @param options.changedScope - Attribution mode carried onto the resulting scope for downstream filtering.
+ * @param options.paths - Requested files and folders. Only a conflict in one of them stops `staged`.
+ * @param options.workingTreeCommit - Pinned HEAD for a size comparison, omitted for ordinary working-tree diffs.
  * @param projectRoot - Directory passed to Git so reported paths remain relative to the scan root.
  * @param allowDiffModes - true lets `staged`, `unstaged` and `working-tree` pick a mode; false (`--since`, `--diff-base`) reads them as Git refs
- * @param workingTreeCommit - Pinned HEAD for a size comparison, omitted for ordinary working-tree diffs.
  * @returns Scope populated with changed files, whole files, and per-file hunk ranges.
+ * @throws {ChangedRegionError} When Git cannot read the changes, or `staged` is asked for while a requested file has a merge conflict.
  */
-function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot: string, allowDiffModes = true, workingTreeCommit?: string): ChangedRegionScope {
+function gitDiffScope(mode: string, { changedScope, paths, workingTreeCommit }: AnalysisOptions, projectRoot: string, allowDiffModes: boolean): ChangedRegionScope {
   /**
    * Runs `git diff` with paths relative to the selected project so a scan launched from a parent directory sees the right edits.
    * The user's Git config must not change the patch: a textconv driver diffs converted text, which can hide an edit or move its lines,
@@ -552,12 +559,21 @@ function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot:
     // Staged mode reviews the contents selected for the next commit.
     // Without HEAD every staged file is new, so whole-file coverage needs no renumbering.
     if (mode === "staged") {
-      const staged = readDiff(["--cached"]);
-      return hasGitHead(projectRoot) ? stagedInWorkingTreeLines(staged, readDiff(["HEAD", "--"]), readDiff([])) : staged;
+      const conflicted = conflictedFiles(projectRoot);
+      const requested = requestedFiles(conflicted, paths, projectRoot);
+      // The index holds two or three versions of a conflicted file, so there is no staged version to check.
+      if (requested.length) throw new ChangedRegionError(`staged changes cannot be checked while merge conflicts remain in ${requested.join(", ")}; resolve and stage them, or use --diff unstaged`);
+      // Naming the folder stops Git 2.43 from crashing on `--cached --relative` while a file outside it has a merge conflict.
+      const others = pathsWithout(conflicted);
+      const staged = readDiff(["--cached", ...others]);
+      return hasGitHead(projectRoot) ? stagedInWorkingTreeLines(staged, readDiff(["HEAD", ...others]), readDiff(others)) : staged;
     }
     // Unstaged mode reviews changes made since the last staging operation.
     if (mode === "unstaged") {
-      return readDiff([]);
+      const conflicted = conflictedFiles(projectRoot);
+      // Git describes a conflicted file against both sides at once, which is not a line patch, so check that file whole.
+      const edited = readDiff(pathsWithout(conflicted));
+      return conflicted.size ? mergeScopes([edited, { ...edited, wholeFiles: conflicted, changedFiles: conflicted }], changedScope) : edited;
     }
     // Size comparisons reuse the commit pinned before scanning. Other working-tree reviews compare tracked files with HEAD.
     // Before the first commit, Git reports staged and unstaged edits separately. Untracked files always need their own lookup.
@@ -565,10 +581,7 @@ function gitDiffScope(mode: string, changedScope: ChangedScopeMode, projectRoot:
       const trackedScopes = workingTreeCommit || hasGitHead(projectRoot)
         ? [readDiff([workingTreeCommit ?? "HEAD", "--"])]
         : [readDiff(["--cached"]), readDiff([])];
-      return mergeScopes(
-        [...trackedScopes, untrackedFileScope(changedScope, projectRoot)],
-        changedScope,
-      );
+      return mergeScopes([...trackedScopes, untrackedFileScope(changedScope, projectRoot)], changedScope);
     }
   }
   // Trailing `--` forces Git to interpret `mode` strictly as a revision expression rather than a path when the ref is missing.
@@ -637,22 +650,6 @@ function subtractRanges(ranges: ChangedRange[], removed: ChangedRange[]): Change
     }
   }
   return kept;
-}
-
-/**
- * Spawns `git rev-parse` to check whether `HEAD` exists so `working-tree` can diff against `HEAD` instead of merging index coordinates.
- *
- * @param projectRoot - Directory passed to Git when verifying `HEAD`.
- * @returns True when `HEAD` resolves to a commit; false in a freshly initialized repository with an unborn `HEAD` or outside a repo.
- */
-function hasGitHead(projectRoot: string): boolean {
-  try {
-    execFileSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: projectRoot, stdio: ["ignore", "ignore", "ignore"] });
-    return true;
-  } catch {
-    // For example, a brand-new repository after `git init` has staged files but no initial commit yet, so `HEAD` does not exist.
-    return false;
-  }
 }
 
 // Git header lines that record a change without a text hunk: a new, deleted or mode-changed file, a rename or copy, or a binary file.
@@ -1357,7 +1354,8 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
     if (destination === "/dev/null") recordRemovedFile(scope, state, state.oldPath);
     state.oldPath = undefined;
     state.filePair = true;
-    selectDiffFile(scope, state, destination);
+    // Only a missing old side marks the file whole here, so it is new.
+    selectDiffFile(scope, state, destination, state.wholeFile);
     return;
   }
   // Each Git file section must supply its own change or metadata.
@@ -1377,7 +1375,7 @@ function readDiffHeader(scope: ChangedRegionScope, state: DiffParseState, line: 
     // Text headers end the metadata section. This file now needs a new path and a hunk, so it is no longer a pure rename.
     state.gitHeader = undefined;
     state.renameTarget = undefined;
-    state.wholeFile = line === "--- /dev/null";
+    state.wholeFile = state.oldPath === "/dev/null";
     state.filePair = false;
     state.pending = true;
   } else if (state.gitHeader && line.startsWith("rename from ")) {
@@ -1510,14 +1508,14 @@ function applyGitMetadataChange(scope: ChangedRegionScope, state: DiffParseState
     const target = sameGitHeaderPath(state.gitHeader);
     if (target) {
       state.wholeFile = binary || line.startsWith("new file mode ");
-      selectDiffFile(scope, state, target);
+      selectDiffFile(scope, state, target, line.startsWith("new file mode "));
     }
   }
   // A rename or copy can select a destination even when none of its lines changed.
   if (line.startsWith("rename to ") || line.startsWith("copy to ")) {
     const target = decodeGitPath(line.slice(line.indexOf("to ") + 3));
     state.renameTarget = target;
-    selectDiffFile(scope, state, target);
+    selectDiffFile(scope, state, target, true);
   }
 }
 
@@ -1552,14 +1550,16 @@ function readIndexHeader(state: DiffParseState, line: string): void {
  * @param scope - Sets of changed and newly created files.
  * @param state - Selected directory prefix and current file cursor.
  * @param path - Target path relative to the patch root.
+ * @param isIntroduced - Whether the patch creates, renames or copies a file to this path.
  * @returns Nothing. Adds the project-relative target when it falls inside the scan.
  */
-function selectDiffFile(scope: ChangedRegionScope, state: DiffParseState, path: string): void {
+function selectDiffFile(scope: ChangedRegionScope, state: DiffParseState, path: string, isIntroduced = false): void {
   state.currentFile = mappedDiffPath(state, path);
   // Keep only surviving files inside the selected project when Git reports repository-relative paths.
   if (state.currentFile) {
     scope.changedFiles.add(state.currentFile);
     if (state.wholeFile) scope.wholeFiles.add(state.currentFile);
+    if (isIntroduced) (scope.introducedFiles ??= new Set()).add(state.currentFile);
   }
 }
 

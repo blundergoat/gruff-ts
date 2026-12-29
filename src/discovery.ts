@@ -229,7 +229,7 @@ function pushSourceFile(projectRoot: string, absolutePath: string, files: Source
  * @param absolutePath - candidate file path whose extension and basename are checked against script and text allowlists
  * @returns true when the file matches a supported script, text, or secret-file allowlist entry
  */
-function isScannableSourceFile(absolutePath: string): boolean {
+export function isScannableSourceFile(absolutePath: string): boolean {
   const name = basename(absolutePath);
   const isText = TEXT_FILE_EXTENSIONS.includes(extname(absolutePath).slice(1).toLowerCase()) || name.startsWith(".env") || EXACT_SECRET_TEXT_FILES.includes(name);
   return isScriptFile(absolutePath) || isText;
@@ -799,7 +799,11 @@ function gitIgnoreCharacterClassFragment(pattern: string, index: number): { sour
   if (!parsed) {
     return undefined;
   }
-  return { source: parsed.isNegated ? `[^/${parsed.body}]` : `[${parsed.body}]`, skip: parsed.skip };
+  // Git reads a reversed range such as `[z-a]` as its first character. JavaScript refuses to compile one, which would stop the scan.
+  // Writing that character as `z-z` keeps a dash after the range from starting a new one, as in `[c-a-z]`.
+  const body = parsed.body.replace(/(\\[^]|[^])(?:-(\\[^]|[^]))?/g, (range: string, first: string, last?: string) => last !== undefined && first.slice(-1) > last.slice(-1) ? `${first}-${first}` : range);
+  // In Git no class matches a slash, not even through a range such as `[+-9]`.
+  return { source: `(?!/)[${parsed.isNegated ? "^" : ""}${body}]`, skip: parsed.skip };
 }
 
 // Parsed gitignore character-class body before conversion to regex syntax.
@@ -860,7 +864,8 @@ function gitIgnoreCharacterClassHeader(pattern: string, index: number): { cursor
  */
 function gitIgnoreClassBodyFragment(pattern: string, cursor: number): { source: string; skip: number } {
   if (pattern[cursor] === "\\" && pattern[cursor + 1]) {
-    return { source: escapeRegexClassCharacter(pattern[cursor + 1] ?? ""), skip: 1 };
+    // A dash after a backslash is a plain character and starts no range.
+    return { source: pattern[cursor + 1] === "-" ? "\\-" : escapeRegexClassCharacter(pattern[cursor + 1] ?? ""), skip: 1 };
   }
   return { source: escapeRegexClassCharacter(pattern[cursor] ?? ""), skip: 0 };
 }
@@ -1033,6 +1038,20 @@ export function linkedFileNames(projectRoot: string, paths: string[], realNames:
     }
   }
   return linked;
+}
+
+/**
+ * Keeps the files that a scan of the requested paths would read, so a conflict elsewhere does not stop it.
+ *
+ * @param files - Paths relative to the scan root.
+ * @param paths - Requested files and folders, which may be links. Empty requests the whole project.
+ * @param projectRoot - Scan root that every path is relative to.
+ * @returns The requested files, in their original order.
+ */
+export function requestedFiles(files: Set<string>, paths: string[], projectRoot: string): string[] {
+  const names = paths.map((path) => displayPath(projectRoot, absolutize(projectRoot, path)));
+  const linked = new Set(linkedFileNames(projectRoot, paths, [...files]).values());
+  return [...files].filter((file) => !names.length || linked.has(file) || names.some((name) => name === "." || file === name || file.startsWith(`${name}/`)));
 }
 
 /**

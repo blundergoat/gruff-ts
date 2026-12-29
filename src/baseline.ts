@@ -59,7 +59,7 @@ function recordHistory(projectRoot: string, historyFile: string, score: Analysis
 /**
  * Keeps the first finding per dedupe key in input order while preserving original fingerprints.
  * Only docs.missing-public-doc findings with a symbol key on rule, path, and symbol; others use fingerprint and column.
- * Columns preserve separate same-line matches, while gruff.baseline.v3 uses line-free matching per ADR-017.
+ * Columns preserve separate same-line matches, while baseline reviews use line-free matching per ADR-017.
  *
  * @param findings - candidate findings to deduplicate in their current order
  * @returns A filtered array containing the first occurrence of each dedupe key.

@@ -29,6 +29,12 @@ Hook mode is advisory by default (`--fail-on none`): it reports findings and exi
 | `1` | A published finding met `--fail-on`, a finding was new against the baseline under `--fail-on-new`, or `--fail-on-diagnostics` saw a relevant diagnostic. |
 | `2` | The run could not complete. A config error also populates `config.error`; an unusable baseline or invalid changed range appears as a fatal entry in `diagnostics`. |
 
+The hook reports the file it read in `run.baseline.schemaVersion`. A new save uses `gruff.baseline.v4`.
+With read-only `gruff.baseline.v3` input, a review that could belong to a namesake leaves the finding
+`new` and produces a `baseline-review-required` warning. `--fail-on-new` gates the finding.
+`--fail-on-diagnostics` also gates the warning. Reviews outside the reported change cannot trigger
+this warning. With no baseline the schema is null.
+
 Pair `--fail-on-new` with `--baseline <path>`. A missing baseline, or an input file that is missing or unreadable, exits `2` with a fatal diagnostic.
 
 Parse diagnostics appear in-band in `diagnostics` (`{ type, message, file, line }`). Full scans include diagnostics from every analysed file, `--diff`/`--since` runs include only changed files, and `--changed-ranges` includes every diagnostic for each requested file (a syntax error breaks parsing for the whole file, so line ranges never hide it). By default `hook` still exits `0` when parse diagnostics are present; pass `--fail-on-diagnostics` to exit `1` instead. The capabilities payload advertises this through `supports.diagnostics` and `flags.failOnDiagnostics` (advertisement only - it never changes behavior on its own).
@@ -56,7 +62,11 @@ npx gruff-ts analyse --changed-ranges "12-40,88-90" src/foo.ts --fail-on=warning
 git diff | npx gruff-ts analyse --diff - --fail-on=warning
 ```
 
-Changed-region scans keep only findings tied to the changed hunk, its enclosing symbol, or a project relationship touching the requested file. In `hook` mode, whole-file rules like `size.file-length` stay suppressed under changed-region attribution (counted in `suppressed.count`) and appear only in full scans or when `--baseline` / `--diff` shows their identity is new. Circular-import findings still appear when a requested file joins a strongly connected component (SCC), keeping the canonical SCC anchor rather than moving to the edited file. In `analyse`, pass `--changed-scope file` when a CI job wants every finding from touched files.
+Changed-region scans keep only findings tied to the changed hunk, its enclosing symbol, or a project relationship touching the requested file. In `hook` mode, whole-file rules like `size.file-length` stay suppressed under changed-region attribution (counted in `suppressed.count`) and appear only in full scans or when `--baseline` / `--diff` shows their identity is new, or when a patch piped to `hook --diff -` adds, renames or copies the file. Circular-import findings still appear when a requested file joins a strongly connected component (SCC), keeping the canonical SCC anchor rather than moving to the edited file. In `analyse`, pass `--changed-scope file` when a CI job wants every finding from touched files.
+
+While merge conflicts remain, `--diff unstaged` checks each conflicted file in
+full. `--diff staged` exits with code 2 and names the files, because Git has no
+single staged version of them. Both apply to `analyse` and `hook`.
 
 ## Report size crossings
 
@@ -71,7 +81,9 @@ This compares the working tree with `HEAD`. Use `--diff <ref>` to select a
 single commit. The hook reports an already oversized function once when
 its length moves from below 1.5 times the `size.function-length` limit
 to that boundary or above. Both measurements must use the same limit
-and uniquely match the same declaration in the changed scope.
+and match the same declaration in the changed scope. Functions that share a
+name in one file are matched in order, but only if both versions have the same
+number of them. Otherwise the hook reports no crossing for that name.
 Growth within a band adds no finding. First violations follow the usual rules.
 
 Use this option without `--baseline` or `--fail-on-new`. Staged, unstaged,

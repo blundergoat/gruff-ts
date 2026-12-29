@@ -12,7 +12,7 @@ import { parameterNames } from "./findings-helpers.ts";
 import { bandedFields, GROUP_PARAMETERS, LOWER_BAND_FUNCTION, LOWER_BAND_PARAMETER, SIMPLIFY_PATH, SPLIT_FUNCTION } from "./limit-band.ts";
 import {
   callableHasOwnThrow, callableMatchPoints, codeLineFlags, isCallableReturningValue, isOverloadContinuation,
-  isPublicExportedClassMethod, isTypeOnlyMethod, measuredOnlyCallablePoints, type CallableMatchPoint, type ParsedScript,
+  isPublicExportedClassMethod, isTypeOnlyMethod, measuredOnlyCallablePoints, trailingBareReturnLine, type CallableMatchPoint, type ParsedScript,
 } from "./parsed-script.ts";
 import type { Config, Finding, Pillar, Severity } from "./types.ts";
 
@@ -64,9 +64,9 @@ interface FunctionBlockScan {
 
 const FUNCTION_BLOCK_PATTERNS = functionBlockPatterns();
 
-// Test findings carry the catalogue's advice in JSON as well as hook output.
-const TEST_QUALITY_ADVICE = new Map(ruleDescriptors()
-  .filter((descriptor) => descriptor.pillar === "test-quality")
+// Only test and missing-function findings use the catalogue fallback. Other block rules supply their own advice.
+const BLOCK_ADVICE = new Map(ruleDescriptors()
+  .filter(({ pillar, ruleId }) => pillar === "test-quality" || ruleId === "docs.missing-exported-function-doc" || ruleId === "docs.missing-internal-function-doc")
   .map((descriptor) => [descriptor.ruleId, descriptor.remediation]));
 
 // Track an opened callable body while discovering the span used by scan rules.
@@ -121,11 +121,11 @@ export interface BlockFindingWithMetadataArgs extends BlockFindingArgs {
  * Use the metadata variant when the rule needs measurements; analysis then replaces the confidence with the rule's catalogue confidence.
  *
  * @param args - Rule details, severity, pillar, file, and block used for the stable source anchor.
- * @returns High-confidence finding anchored to the block span, with test-quality advice attached when available.
+ * @returns High-confidence finding anchored to the block span, with catalogue advice for test and missing-function rules.
  */
 export function blockFinding(args: BlockFindingArgs): Finding {
   const endLine = args.block.startLine + args.block.lineCount - 1;
-  const remediation = TEST_QUALITY_ADVICE.get(args.ruleId);
+  const remediation = BLOCK_ADVICE.get(args.ruleId);
   return makeFinding({ ruleId: args.ruleId, message: args.message, filePath: args.file.displayPath, line: args.block.startLine, endLine, severity: args.severity, pillar: args.pillar, confidence: "high", symbol: args.block.name, ...(remediation === undefined ? {} : { remediation }) });
 }
 
@@ -137,7 +137,7 @@ export function blockFinding(args: BlockFindingArgs): Finding {
  * @returns Medium-confidence finding anchored to the block span with metadata attached and resolved remediation.
  */
 export function blockFindingWithMetadata(args: BlockFindingWithMetadataArgs): Finding {
-  const remediation = args.remediation ?? TEST_QUALITY_ADVICE.get(args.ruleId);
+  const remediation = args.remediation ?? BLOCK_ADVICE.get(args.ruleId);
   return makeFinding({
     ruleId: args.ruleId,
     message: args.message,
@@ -342,14 +342,16 @@ function isTagRuleEveryCallable(config: Config): boolean {
 }
 
 /**
- * Detects terminal bare returns in a callable's masked body and anchors each finding using context.block.startLine.
+ * Reports a bare return only when deleting it cannot change what runs, so an early exit from a loop, condition, try or catch stays quiet.
  *
  * @param context - Shared block rule context supplying the callable block, file path, and findings collector.
- * @returns Nothing. Appends waste.useless-return advisories to context.findings for each detected terminal bare return.
+ * @returns Nothing. Appends a waste.useless-return advisory to context.findings when the callable's own last statement is a bare return.
  */
 function pushUselessReturnFindings(context: BlockRuleContext): void {
-  // The line scan skips a return it recognizes as the catch's only handling, so the advice cannot leave that catch empty.
+  // The text scan cannot tell which block a return belongs to. The syntax tree decides, and a legacy block without one stays quiet.
+  const lastStatementLine = trailingBareReturnLine(context.block.callableNode);
   for (const lineOffset of terminalBareReturnLines(context.block.codeBody)) {
+    if (context.block.startLine + lineOffset !== lastStatementLine) continue;
     context.findings.push(
       makeFinding({
         ruleId: "waste.useless-return",
@@ -402,10 +404,11 @@ function functionBlockBrace(source: string): number {
 }
 
 /**
- * Finds a terminal bare return in masked callable source for useless-return findings.
+ * Finds a bare return on a line of its own with only closing braces after it, as a candidate for useless-return findings.
+ * The return may still belong to a nested block, so the caller checks it against the syntax tree.
  *
  * @param source - Comment-masked callable body text split by line to inspect trailing statements.
- * @returns One-element array with the zero-based return line index, or empty when absent or when it is the catch block's only statement.
+ * @returns One-element array with the zero-based return line index, or empty when absent.
  */
 function terminalBareReturnLines(source: string): number[] {
   const lines = source.split(/\r?\n/);
@@ -417,35 +420,9 @@ function terminalBareReturnLines(source: string): number[] {
       current -= 1;
       continue;
     }
-    return /^return\s*;?$/.test(trimmed) && !isOnlyStatementOfCatch(lines, current) ? [current] : [];
+    return /^return\s*;?$/.test(trimmed) ? [current] : [];
   }
   return [];
-}
-
-/**
- * Guards against waste.useless-return suggesting a removal that would leave a catch empty and eligible for waste.swallowed-catch.
- * Recognizes both same-line (`catch (err) {`) and Allman-style (`catch (err)\n{`) catch headers directly before the bare return.
- *
- * @param lines - Comment-masked lines of the callable body.
- * @param returnIndex - Zero-based line index of the candidate bare return statement.
- * @returns True if the first nonblank header before returnIndex opens a catch block; otherwise false.
- */
-function isOnlyStatementOfCatch(lines: string[], returnIndex: number): boolean {
-  let sawStandaloneBrace = false;
-  for (let current = returnIndex - 1; current >= 0; current -= 1) {
-    const trimmed = lines[current]?.trim() ?? "";
-    if (trimmed === "") {
-      continue;
-    }
-    if (!sawStandaloneBrace && trimmed === "{") {
-      sawStandaloneBrace = true;
-      continue;
-    }
-    return sawStandaloneBrace
-      ? /\bcatch\b(?:\s*\([^)]*\))?$/.test(trimmed)
-      : /\bcatch\b[^{]*\{$/.test(trimmed);
-  }
-  return false;
 }
 
 /**
@@ -570,6 +547,8 @@ interface BlockMatchPoint {
   lineIndex: number;
   // AST-known first line of the declaration; regex points leave it absent and keep the name line.
   declarationLineIndex?: number;
+  // AST-known first line that can hold the declaration's docs; regex points leave it absent and search to the top of the file.
+  leadingLineIndex?: number;
   // AST-known end line; regex points keep the legacy brace walk instead.
   endLineIndex?: number;
   name: string;
@@ -620,6 +599,7 @@ function blockMatchPoint(point: CallableMatchPoint): BlockMatchPoint {
   return {
     lineIndex: point.lineIndex,
     declarationLineIndex: point.declarationLineIndex,
+    leadingLineIndex: point.leadingLineIndex,
     endLineIndex: point.endLineIndex,
     name: point.name,
     params: point.params,
@@ -732,7 +712,7 @@ function functionBlockFromPoint(scan: FunctionBlockScan, point: BlockMatchPoint,
   const index = point.lineIndex;
   // Keep `startLine` anchored at the name line (plus attached JSDoc/decorators) for fingerprint stability,
   // while counting split modifier lines (`export\nasync function`) in `codeLineCount`.
-  const start = functionStartIndex(scan.lines, index);
+  const start = functionStartIndex(scan.lines, index, point.leadingLineIndex);
   const codeStart = Math.min(start, point.declarationLineIndex ?? start);
   const end = point.endLineIndex ?? functionEndIndex(scan, index);
   const body = scan.lines.slice(start, end + 1).join("\n");
@@ -896,11 +876,12 @@ function isControlBlockName(name: string): boolean {
  *
  * @param lines - Raw source lines of the file.
  * @param index - Zero-based line index of the callable declaration header.
+ * @param firstLeadingIndex - First line after the previous code. A decorated field directly above, such as `@Input() data = [];`, looks like a prefix line.
  * @returns Zero-based index of the first attached prefix line, or index when no docblock or decorator precedes it.
  */
-export function functionStartIndex(lines: string[], index: number): number {
+export function functionStartIndex(lines: string[], index: number, firstLeadingIndex = 0): number {
   let start = index;
-  while (start > 0) {
+  while (start > firstLeadingIndex) {
     const previous = lines[start - 1]?.trim() ?? "";
     if (isFunctionPrefixLine(previous)) {
       start -= 1;

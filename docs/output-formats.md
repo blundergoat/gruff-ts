@@ -11,6 +11,14 @@ Use `text` for local terminal scans:
 npx gruff-ts analyse src --format text --fail-on=warning
 ```
 
+### Reading a scan
+
+Both `analyse` and `summary` use the project’s `gruff-baseline.json`. To see reviewed findings, run `gruff-ts summary --no-baseline .`. To use another file, run `gruff-ts summary --baseline reviews.json .`. The grade excludes baselined findings. An incompatible baseline exits with code 2.
+
+Read the status below the finding counts. A complete scan checked the selected files. An empty selection has no grade and can still have project findings. A partial scan grades only the files it checked. A failed scan has no grade. Both incomplete states exit with code 2. See `paths.extensions.ts.paths.scanned` in the JSON report for the paths counted by `analysedFiles`.
+
+The terminal lists security and sensitive-data findings first, then other errors, then the remaining findings. It shows up to ten examples per selected missing-documentation rule and counts the rest. Use `gruff-ts analyse --format json .` for every active finding. SARIF and hook results also retain all rows.
+
 ## JSON
 
 Use `json` for automation. Analysis reports emit `gruff.analysis.v3`:
@@ -37,9 +45,9 @@ changes:
 
 Optional `column`, `endLine`, and `symbol` fields are omitted when unavailable
 rather than set to `null`. Finding metadata sets `locationPrecision` to
-`scanner-pinpointed` or `line-only`. Baseline identities follow the line-free v3
-contract introduced in `0.6.0` (see [Upgrading](../UPGRADING.md)) and stay
-stable across output formats and ordinary edits.
+`scanner-pinpointed` or `line-only`. Baseline identities have had no line numbers
+since `0.6.0`, so they stay stable across output formats and ordinary edits. The
+v4 numbering is new in `0.9.0` (see [Upgrading](../UPGRADING.md)).
 
 ### Suppressions audit
 
@@ -142,7 +150,13 @@ npx gruff-ts summary src --format=json --fail-on=none
 The same inputs and flags produce identical `run`, counts, scores, diagnostics,
 paths, suppressions, baseline, diff, and extensions fields. `--top` affects text
 output only. Analysis flags such as `--diff`, `--baseline`, and
-`--generate-baseline` work on `summary` as well.
+`--generate-baseline` work on `summary` as well. Use a separate run to save a
+baseline. Combining a save with `--diff` exits `2`, even for an empty diff.
+
+When `analyse` or `summary` saves a baseline, text output gives the destination
+and counts accepted occurrences, sensitive findings and symbols containing `#`.
+Only the last two groups remain subject to the exit gate. JSON keeps the full
+scan and identifies the generated baseline.
 
 ## Exit Codes
 

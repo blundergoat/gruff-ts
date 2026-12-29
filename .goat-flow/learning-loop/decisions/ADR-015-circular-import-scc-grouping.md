@@ -2,6 +2,7 @@
 
 **Status:** Implemented
 **Date:** 2026-06-10
+**Updated:** 2026-12-25
 **Author(s):** Codex, user
 **Ticket/Context:** 0.4.0 M09 circular-import report explosion and M02 root-graph context prerequisite.
 
@@ -69,6 +70,23 @@ Tests must include:
 
 M23 package/import graph health must consume this policy rather than reintroducing simple-cycle
 canonicalization as the primary output shape.
+
+## Amendment: how an import is used, 2026-12-25
+
+The import text cannot show that `import { User } from "./user"` is used only as a type, or only inside a decorator callback. On 12 projects, 18 of the 240 reported cycles existed only in types, and 199 existed only because ORM entities or models named each other in callbacks such as `@ManyToOne(() => User)`.
+
+The graph is still built by `importEdgesForSource` and `isTypeOnlyImportStatement`. `withImportUses` in `src/project-rules.ts` then reads the files of each candidate cycle again through the syntax tree and adds how each import is used. This is a second look at existing edges, not a second import parser.
+
+- An import used only as a type leaves the graph, because TypeScript leaves it out of its output. JavaScript files, and files that cannot be parsed, keep every import.
+- An import used only in decorator callbacks stays in the graph. A cycle is quiet only when **every** import inside it is of this kind, because then every file has loaded before a callback reads another one.
+- One other import in the cycle is enough to report it. If `Admin extends User` and `User` names `Admin` in a callback, loading `user.ts` first fails with "Class extends value undefined".
+- A type that a decorator reads counts as a runtime use. In CommonJS, a callback on the same property makes that read harmless. In an ES module it throws a ReferenceError, so the property still counts there.
+
+Dropping callback imports from the graph was tried first and rejected. It hid cycles with a real load-time import on the other side, including two in Nest's own samples.
+
+**Known gaps:** `verbatimModuleSyntax` keeps an import of a class that is only used as a type, and the rule does not read that setting. The module format comes from the file extension or the nearest `package.json`, so an ES module build made by a bundler is treated as CommonJS.
+
+Tests: `project graph reads how the imported names are used`, `an entity pair reports only where Node loads the files as ES modules`, `project graph follows side-effect imports`, and `narrow and full scans agree on a cycle that loses a type-only member`.
 
 ## Reversibility
 

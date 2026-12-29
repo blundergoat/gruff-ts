@@ -490,14 +490,48 @@ export function hasLeadingCommentBeforeLine(source: string, line: number): boole
  *
  * @param lines - source file split into zero-based lines
  * @param line - one-based line number of the declaration
- * @returns true if the nearest preceding nonblank line yields comment text, and false if there is no usable text
+ * @returns true when a comment with prose precedes the declaration, with at most blank lines and tag-only blocks between them
  */
 export function hasLeadingCommentBeforeLines(lines: string[], line: number): boolean {
-  let index = line - 2;
-  while (index >= 0 && (lines[index] ?? "").trim() === "") {
-    index -= 1;
+  return leadingProseEndIndex(lines, line) !== undefined;
+}
+
+/**
+ * Finds the nearest comment with prose above a declaration.
+ * Steps over blank lines and blocks that hold only tags, because the description often sits above a `/** @internal *\/` line.
+ *
+ * @param lines - source file split into zero-based lines
+ * @param line - one-based line number of the declaration
+ * @returns zero-based index of that comment's last line, or undefined when code or the start of the file comes first
+ */
+function leadingProseEndIndex(lines: string[], line: number): number | undefined {
+  for (let index = line - 2; index >= 0; index -= 1) {
+    if ((lines[index] ?? "").trim() === "") {
+      continue;
+    }
+    if (commentTextAtLine(lines, index) !== undefined) {
+      return index;
+    }
+    const blockStart = standaloneBlockStart(lines, index);
+    if (blockStart === undefined) {
+      return undefined;
+    }
+    index = blockStart;
   }
-  return index >= 0 && commentTextAtLine(lines, index) !== undefined;
+  return undefined;
+}
+
+/**
+ * Finds where a block comment starts when it ends on a given line and shares none of its lines with code.
+ *
+ * @param lines - source file split into zero-based lines
+ * @param endIndex - zero-based index of the line that may close the comment
+ * @returns zero-based index of the opening line, or undefined when the line holds code or closes no such block
+ */
+function standaloneBlockStart(lines: string[], endIndex: number): number | undefined {
+  const startIndex = commentStartIndex(lines, endIndex);
+  const block = lines.slice(startIndex, endIndex + 1).join("\n").trim();
+  return block.startsWith("/*") && block.indexOf("*/") === block.length - 2 ? startIndex : undefined;
 }
 
 /**
@@ -508,11 +542,8 @@ export function hasLeadingCommentBeforeLines(lines: string[], line: number): boo
  * @returns false when blank-skipped preceding text is missing or is a section divider or file overview, otherwise true
  */
 export function hasFunctionLeadingCommentBeforeLines(lines: string[], line: number): boolean {
-  let endIndex = line - 2;
-  while (endIndex >= 0 && (lines[endIndex] ?? "").trim() === "") {
-    endIndex -= 1;
-  }
-  if (endIndex < 0 || commentTextAtLine(lines, endIndex) === undefined) {
+  const endIndex = leadingProseEndIndex(lines, line);
+  if (endIndex === undefined) {
     return false;
   }
   return !isOverviewOrDividerCommentAt(lines, commentStartIndex(lines, endIndex), endIndex, line - 1);

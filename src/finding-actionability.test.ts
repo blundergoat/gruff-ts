@@ -77,6 +77,28 @@ test("plain suppression rationale needs three words after the separator", () => 
   assert.deepEqual(lines, [3, 5]);
 });
 
+// Biome and Istanbul read a reason after a colon. A comment above explains the suppression only when it is about the tool or the rule.
+test("suppressions accept a colon reason and a comment above that names the tool", () => {
+  const findings = ruleFindings([
+    "// biome-ignore lint/suspicious/noExplicitAny: upstream types lag behind",
+    "const accepted = input as any;",
+    "// biome-ignore lint/suspicious/noExplicitAny: <explanation>",
+    "const placeholder = input as any;",
+    "/* Prettier would split this table across lines. */",
+    "// prettier-ignore",
+    "const table = [1, 2, 3, 4];",
+    "// TODO: extend the coverage table.",
+    "// prettier-ignore",
+    "const rows = [1, 2, 3, 4];",
+    "/* eslint-enable no-console, no-alert, no-eval */",
+    "// eslint-disable-next-line no-alert",
+    "const other = input;",
+    "// A later pass removes every eslint-disable comment.",
+    "const prose = input;",
+  ].join("\n"), "docs.suppression-without-rationale");
+  assert.deepEqual(findings.map((entry) => entry.line), [3, 9, 12]);
+});
+
 // Scans source as fileName and returns only findings for ruleId, or an empty array when none match.
 // Missing or empty fileName selects bad.ts; scanning creates and removes a temporary project and restores the working directory.
 function ruleFindings(source: string, ruleId: string, fileName?: string) {
@@ -162,6 +184,46 @@ export function withComplexTypes(
   assert.deepEqual(findings, []);
 });
 
+test("parameter tags follow every overload and never ask for the this pseudo-parameter", () => {
+  const source = `/**
+ * Reads a query value.
+ *
+ * @param property - name of the value
+ * @param pipes - transforms to apply
+ * @param removed - no signature declares this
+ * @returns the value
+ */
+export function query(property: string): string;
+export function query(property: string, ...pipes: string[]): string;
+export function query(...rest: string[]): string { return rest.join(); }
+
+/**
+ * Lists the rows of a model.
+ *
+ * @returns the rows
+ */
+export function rows(this: Model): string[] { return this.rows; }
+
+/**
+ * Finds one row of a model.
+ *
+ * @returns the row
+ */
+export function row(this: Model, key: string): string { return this.rows[key]; }
+
+/**
+ * Waits before the next poll.
+ *
+ * @param timeout - delay in milliseconds
+ * @param polling - settings that hold the delay
+ * @param retries - no signature declares this
+ */
+export function wait({ timeout }: Polling): void { sleep(timeout); }
+`;
+  assert.deepEqual(ruleFindings(source, "docs.stale-param-tag").map((entry) => entry.metadata.parameter), ["removed", "retries"]);
+  assert.deepEqual(ruleFindings(source, "docs.missing-param-tag").map((entry) => [entry.symbol, entry.metadata.parameter]), [["row", "key"]]);
+});
+
 test("stale-param-tag still fires when a tag names a removed parameter", () => {
   // Covers detection preservation beside a parenthesised type: the stale tag must still report.
   const findings = ruleFindings(`/**
@@ -225,16 +287,43 @@ export function renderTasks(): string {
 });
 
 test("todo-without-tracking still reports real leading markers", () => {
-  // Covers the detection-preservation contract: every conventional marker form keeps firing.
+  // Covers the detection-preservation contract: every conventional marker form keeps firing, and a remark in parentheses is not an owner.
   const findings = ruleFindings(`// TODO: replace the retry shim once the upstream fix ships
 // FIXME - overflow when the queue exceeds 32k entries
-// HACK(matt) fall back to the slow path on Windows
+// HACK (falls back to the slow path on Windows)
 // XXX
 // todo: lowercase markers still count
 export const retryEnabled = true;
 `, "docs.todo-without-tracking");
   assert.deepEqual(findings.map((entry) => entry.metadata.marker), ["TODO", "FIXME", "HACK", "XXX", "TODO"]);
   assert.deepEqual(findings.map((entry) => entry.line), [1, 2, 3, 4, 5]);
+});
+
+test("todo-without-tracking accepts an owner on the marker and a link on another line of the comment", () => {
+  const findings = ruleFindings(`// HACK(matt) fall back to the slow path on Windows
+// TODO(#27607): remove the shim
+export const slowPath = true;
+
+// TODO: remove this flag once the runner supports it.
+// See https://example.test/runner/42
+export const flag = true;
+
+// Workaround for https://example.test/runner/43
+// TODO: drop it.
+export const workaround = true;
+
+// TODO(alex): this task has an owner
+// TODO: this one does not, so line 14 reports
+export const owned = true;
+
+// https://example.test/runner/44
+
+// TODO: a gap separates this from the link, so line 19 reports
+export const unrelated = true;
+export const beside = true; // TODO: the next line is another comment, so line 21 reports
+// https://example.test/runner/45
+`, "docs.todo-without-tracking");
+  assert.deepEqual(findings.map((entry) => entry.line), [14, 19, 21]);
 });
 
 test("todo-without-tracking keeps space-delimited markers and tracked exemptions", () => {
@@ -314,6 +403,25 @@ test("fixture-purpose-missing names the setup shape and the accepted comment pos
   assert.equal(findings[0]?.metadata.targetKind, "test-setup");
 });
 
+test("fixture-purpose-missing does not mistake Angular's component handle for test data", () => {
+  const setup = Array.from({ length: 12 }, (_, index) => `  const row${index} = readRow(${index});`).join("\n");
+  /**
+   * Builds a test whose setup is long enough for the rule.
+   *
+   * @param firstLine - statement that names something `fixture`
+   * @returns source of one test block
+   */
+  const testUsing = (firstLine: string): string => `it("renders the rows", () => {\n${firstLine}\n${setup}\n  expect(row0).toBe(row1);\n});\n`;
+  const reported = [
+    "  const fixture: ComponentFixture<Rows> = TestBed.createComponent(Rows);",
+    "  fixture.detectChanges();",
+    "  const fixture = readFixture();",
+  ].map((firstLine) => ruleFindings(testUsing(firstLine), "docs.fixture-purpose-missing", "rows.spec.ts").length);
+  assert.deepEqual(reported, [0, 0, 1]);
+  const sharedHandle = `let fixture: ComponentFixture<Rows>;\n${testUsing("  fixture = createTestComponent(template);")}`;
+  assert.deepEqual(ruleFindings(sharedHandle, "docs.fixture-purpose-missing", "rows.spec.ts"), []);
+});
+
 test("fixture-purpose-missing is cleared by the remediation vocabulary above the test", () => {
   // Covers the stated-remediation contract: wording taken from the remediation text clears it.
   const reworded = GENUINE_PURPOSE_SETUP_FIXTURE.replace(
@@ -338,7 +446,7 @@ test("missing-side-effect-doc treats JSDoc and // runs identically", () => {
   const sideEffectBody = `export function persistMarker(path: string): void {
   writeFileSync(path, "{}");
 }`;
-  const silentComment = commentStyleVariants(["Stores the run marker for later comparison."], sideEffectBody);
+  const silentComment = commentStyleVariants(["Prepares the run marker for later comparison."], sideEffectBody);
   assert.equal(enabledRuleFindings(silentComment.jsdoc, "docs.missing-side-effect-doc").length, 1);
   assert.equal(enabledRuleFindings(silentComment.lineRun, "docs.missing-side-effect-doc").length, 1);
 
@@ -372,17 +480,17 @@ test("missing-side-effect-doc does not read a regular expression's exec as proce
     "import { exec, execFileSync } from \"node:child_process\";",
     "import * as cp from \"node:child_process\";",
     "",
-    "/** Runs the configured build step. */",
+    "/** Handles the configured build step. */",
     "export function runBuild(command: string): void {",
     "  exec(command);",
     "}",
     "",
-    "/** Runs the configured lint step. */",
+    "/** Handles the configured lint step. */",
     "export function runLint(command: string): void {",
     "  cp.execSync(command);",
     "}",
     "",
-    "/** Runs the configured test step. */",
+    "/** Handles the configured test step. */",
     "export function runTests(command: string): Buffer {",
     "  return execFileSync(command);",
     "}",
@@ -417,6 +525,10 @@ test("fixture-purpose-missing treats JSDoc and // run purpose comments identical
 });
 
 test("a plain comment replaces one missing function comment with one request for both tags", () => {
+  for (const id of ["docs.missing-exported-function-doc", "docs.missing-internal-function-doc"]) {
+    const descriptor = ruleDescriptors().find((rule) => rule.ruleId === id);
+    assert.match(descriptor?.falsePositiveShapes?.[0]?.mitigation ?? "", /JSDoc.*@param.*@returns/, id);
+  }
   const untaggedBody = `export function formatLabel(value: string): string {
   return value.trim();
 }`;
@@ -426,12 +538,16 @@ test("a plain comment replaces one missing function comment with one request for
   const tags = analyseFixture(variants.lineRun).findings.filter((entry) => entry.symbol === "formatLabel" && entry.ruleId.startsWith("docs."));
   assert.deepEqual(tags.map((entry) => entry.ruleId), ["docs.missing-param-tag"]);
   assert.match(tags[0]?.message ?? "", /JSDoc block.*@param for `value`.*@returns/);
+  assert.match(tags[0]?.remediation ?? "", /JSDoc.*@param.*controls.*@returns/);
   const returnOnly = analyseFixture(variants.lineRun, { config: { rules: { "docs.missing-param-tag": { options: { everyCallable: false } } } } });
   assert.deepEqual(returnOnly.findings.filter((row) => row.symbol === "formatLabel").map((row) => row.ruleId), ["docs.missing-return-tag"]);
 });
 
 test("a single JSDoc request respects disabled rules and the stronger configured severity", () => {
-  const source = "// Formats a label.\nexport function formatLabel(value: string) { return value.trim(); }";
+  const source = `// Flush pending entries asynchronously.
+export async function flushAsync(target: string): Promise<void> {
+  await Promise.resolve(target);
+}`;
   const param = "docs.missing-param-tag";
   const result = "docs.missing-return-tag";
   /** Compare the two tag checks on the same public function.
@@ -444,9 +560,13 @@ test("a single JSDoc request respects disabled rules and the stronger configured
   const paramOnly = scan({ [result]: { enabled: false } });
   assert.deepEqual(paramOnly.map((row) => row.ruleId), [param]);
   assert.doesNotMatch(paramOnly[0]?.message ?? "", /@returns/);
+  assert.match(paramOnly[0]?.remediation ?? "", /@param.*controls/);
+  assert.doesNotMatch(paramOnly[0]?.remediation ?? "", /@returns/);
   const strict = scan({ [result]: { severity: "error" } });
   assert.deepEqual(strict.map((row) => [row.ruleId, row.severity]), [[result, "error"]]);
   assert.match(strict[0]?.message ?? "", /@param.*@returns/);
+  assert.match(strict[0]?.remediation ?? "", /JSDoc.*@param.*controls.*@returns/);
+  assert.match(strict[0]?.remediation ?? "", /Promise<void>.*resolves/);
 });
 
 test("return-only scans check exports and preserve the single replacement for internal helpers", () => {
@@ -524,6 +644,18 @@ function factory() {
 }`;
   const warnings = ruleFindings(source, "docs.missing-error-behavior-doc");
   assert.deepEqual(warnings.map((row) => row.symbol).sort(), ["cleanup", "finish", "read", "retry"]);
+});
+
+test("throw documentation is not asked of a test, but still applies to its helpers", () => {
+  // Only the runner calls a test, so nobody reads its @throws tag. A helper in the same file has callers.
+  const source = `// Rejects a redirected target.
+it("rejects redirected targets", () => {
+  try { select(); } catch (error) { throw error; }
+});
+// Points the runner at a disposable folder.
+function buildTarget(): never { throw Error(); }`;
+  const warnings = ruleFindings(source, "docs.missing-error-behavior-doc", "target.test.ts");
+  assert.deepEqual(warnings.map((row) => row.symbol), ["buildTarget"]);
 });
 
 test("missing function comments ask about escaping errors only", () => {
@@ -762,7 +894,7 @@ it("checks nested status combinations across all formats", () => {
 });
 `;
   assert.deepEqual(
-    analyseFixture(testCallbackSource, { fileName: "test/status.test.ts" }).findings.filter((entry) => entry.ruleId === "docs.missing-why-for-complex-code"),
+    analyseFixture(testCallbackSource, { fileName: "test/status.test.ts", config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } }).findings.filter((entry) => entry.ruleId === "docs.missing-why-for-complex-code"),
     [],
   );
 
@@ -773,7 +905,7 @@ export function computeScore(flags: { a: boolean; b: boolean; c: boolean; d: boo
 }
 `;
   assert.equal(
-    analyseFixture(helperSource, { fileName: "src/score.ts" }).findings.some((entry) => entry.ruleId === "docs.missing-why-for-complex-code" && entry.symbol === "computeScore"),
+    analyseFixture(helperSource, { fileName: "src/score.ts", config: { rules: { "docs.missing-why-for-complex-code": { enabled: true } } } }).findings.some((entry) => entry.ruleId === "docs.missing-why-for-complex-code" && entry.symbol === "computeScore"),
     true,
   );
 });
@@ -857,10 +989,12 @@ export class LabelStore {
 }
 `;
   const returnFindings = analyseFixture(source, { fileName: "src/returns.ts" }).findings
-    .filter((entry) => entry.ruleId === "docs.missing-return-tag")
-    .map((entry) => `${entry.symbol}: ${entry.message}`)
-    .sort();
-  assert.deepEqual(returnFindings, [
+    .filter((entry) => entry.ruleId === "docs.missing-return-tag");
+  const advice = new Map(returnFindings.map(row => [row.symbol, row.remediation]));
+  assert.match(advice.get("emitLog") ?? "", /void.*does/);
+  assert.match(advice.get("flushAsync") ?? "", /Promise<void>.*resolves/);
+  assert.match(advice.get("failAlways") ?? "", /never.*control/);
+  assert.deepEqual(returnFindings.map(row => `${row.symbol}: ${row.message}`).sort(), [
     "assertText: Docblock for `assertText` is missing @returns.",
     "clear: Docblock for `clear` has no description for @returns.",
     "clearSlot: Docblock for `clearSlot` is missing @returns.",

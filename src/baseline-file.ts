@@ -2,13 +2,14 @@
 //
 // Moving code leaves a review in place. An extra occurrence beyond the reviewed count appears as new.
 // Sensitive findings contribute counts only. Users upgrading a 0.5 file can carry their reviews forward with `--migrate-baseline`.
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { type DeclarationPositionResolver, findingIdentities, isBaselineEligible, TOOL_LANGUAGE, type FindingIdentity } from "./baseline-identity.ts";
-import type { Finding } from "./types.ts";
+import { COMMENT_RANKED_IN_V3_RULES, computeIdentityFor, type DeclarationPositionResolver, findingIdentities, isBaselineEligible, TOOL_LANGUAGE, type FindingIdentity } from "./baseline-identity.ts";
+import type { Finding, RunDiagnostic } from "./types.ts";
 
-// The family baseline this port writes and reads; a file naming anything else is refused rather than guessed at.
-export const BASELINE_SCHEMA_VERSION = "gruff.baseline.v3";
+// Only v4 ties a leading rationale to its callable. A v3 reader must refuse these corrected ranks.
+export const BASELINE_SCHEMA_VERSION = "gruff.baseline.v4";
+const PREVIOUS_BASELINE_SCHEMA_VERSION = "gruff.baseline.v3";
 
 // The one baseline name every port writes and auto-discovers, and therefore the one a generate must protect.
 export const DEFAULT_BASELINE_FILENAME = "gruff-baseline.json";
@@ -16,7 +17,7 @@ export const DEFAULT_BASELINE_FILENAME = "gruff-baseline.json";
 // The 0.5 baseline a migration accepts as input; reading one for suppression fails closed and names the command.
 export const LEGACY_BASELINE_SCHEMA_VERSION = "gruff.baseline.v1";
 
-// Keys a v3 row may never carry; each one is a way a stored baseline could expire on an edit or leak a finding's text.
+// Keys a baseline row may never carry; each one is a way a stored baseline could expire on an edit or leak a finding's text.
 const FORBIDDEN_OCCURRENCE_KEYS = ["line", "endLine", "column", "message", "severity", "confidence"];
 
 // Why a generated baseline stores no sensitive occurrence, written into the file so a reader meets the rule there.
@@ -35,8 +36,7 @@ const FAMILY_TOOL_LANGUAGES: ReadonlySet<string> = new Set(["go", "php", "py", "
 
 /*
  * One reviewed row: a line-free identity and how many occurrences of it the team signed off.
- * Matching reads the identity and the count and nothing else; the rule, path, and subject exist so a reviewer can
- * read the file.
+ * Only identity and count can suppress a finding. Descriptive fields can verify a missing v3 key before resolution.
  */
 export interface BaselineEntry {
   identity: string;
@@ -69,6 +69,8 @@ export interface BaselineCounts {
 // The gated findings plus the accounting behind them; every collision becomes one diagnostic the user reads.
 // Stable contract: `findings` is the gated set the user must act on, and every collision here suppressed nothing.
 export interface BaselineApplication {
+  schemaVersion: string;
+  unverified: BaselineEntry[];
   findings: Finding[];
   /** What the baseline made of each finding handed in, in that order, so a caller can report a status per finding. */
   statuses: string[];
@@ -86,7 +88,7 @@ export interface BaselineMigration {
 }
 
 // The whole baseline document, as written and as read back on the next run.
-// Stable contract: this is the `gruff.baseline.v3` schema on disk; adding a positional field to a row would break every stored review.
+// Stable contract: both formats use line-free rows so moving a declaration preserves its review.
 interface BaselineDocument {
   schemaVersion: string;
   toolLanguage: string;
@@ -102,26 +104,61 @@ interface BaselineDocument {
  * @param path - destination file to write or replace
  * @param findings - current findings to aggregate into baseline rows
  * @param declarationPosition - optional resolver for declaration positions. Omit it to rank by finding line.
+ * @param check - optional coverage check on the exact rows about to be persisted
  * @returns The number of occurrence rows written, or zero when no finding has an identity.
  * @throws {BaselineFileError} when the temporary write or replacement fails.
  */
-export function writeBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver): number {
+export function writeBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver, check?: (rows: BaselineEntry[]) => void): number {
   const document = baselineDocument(findings, declarationPosition);
   try {
-    // Stage the replacement beside the destination so an interrupted write leaves the user's earlier baseline intact.
-    const temporaryDirectory = mkdtempSync(join(dirname(path), ".gruff-baseline-"));
+    // Stage beside the writable target so refreshing a shared symlink keeps the link and the target's permission bits.
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    const target = entry?.isSymbolicLink() ? realpathSync(path) : path;
+    const previous = entry?.isSymbolicLink() ? statSync(target) : entry;
+    if (previous) {
+      if (!previous.isFile()) throw new BaselineFileError(`baseline ${path} is not a regular file`);
+      // This check also applies to explicit paths and forced writes that skip the coverage check.
+      requireSeparateDestination(target);
+      accessSync(target, constants.W_OK);
+    }
+    check?.(document.occurrences);
+    const temporaryDirectory = mkdtempSync(join(dirname(target), ".gruff-baseline-"));
     try {
       const temporaryPath = join(temporaryDirectory, "baseline.json");
       writeFileSync(temporaryPath, `${JSON.stringify(document, null, 2)}\n`);
-      renameSync(temporaryPath, path);
+      if (previous) chmodSync(temporaryPath, previous.mode & 0o777);
+      renameSync(temporaryPath, target);
     } finally {
       rmSync(temporaryDirectory, { recursive: true, force: true });
     }
   } catch (error) {
+    if (error instanceof BaselineFileError) throw error;
     // A user may choose a baseline destination in a read-only checkout.
-    throw new BaselineFileError(`baseline ${path} cannot be written: ${unreadableReason(error)}`);
+    const reason = (error as NodeJS.ErrnoException).code ?? "file system error";
+    throw new BaselineFileError(`baseline ${path} cannot be written: ${reason}`);
   }
   return document.occurrences.length;
+}
+
+/**
+ * Invariant: older tools need the original TypeScript v3 file even when a caller forces a save.
+ *
+ * @param target - existing regular file after following any symlink
+ * @returns Nothing. Other formats still follow the caller's overwrite and coverage checks.
+ * @throws {BaselineFileError} when the destination is a TypeScript v3 file.
+ */
+function requireSeparateDestination(target: string): void {
+  let existing: { schemaVersion?: unknown; toolLanguage?: unknown } | null;
+  try {
+    existing = JSON.parse(readFileSync(target, "utf8"));
+  } catch (error) {
+    // A damaged JSON file has no recognised writer. The normal default-path guard handles it.
+    if (error instanceof SyntaxError) return;
+    throw error;
+  }
+  if (existing?.schemaVersion === PREVIOUS_BASELINE_SCHEMA_VERSION && existing.toolLanguage === TOOL_LANGUAGE) {
+    throw new BaselineFileError("Keep the TypeScript v3 baseline for rollback. Choose a separate output path for v4, even with --force.");
+  }
 }
 
 /**
@@ -149,14 +186,17 @@ export function sensitiveCountOf(findings: Finding[], declarationPosition?: Decl
  */
 export function applyBaseline(path: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver, countResolved = true): BaselineApplication {
   const document = readBaselineDocument(path);
-  const reviewed = new Map(document.occurrences.map((entry) => [entry.identity, entry]));
   const identities = findingIdentities(findings, declarationPosition);
   const groups = groupByIdentity(findings, identities);
+  const { reviewed, unverified } = verifiedReviews(document, groups, movedNames(findings, identities));
   const statuses = classify(findings, identities, groups, reviewed);
   // Only a whole-project scan can tell that a reviewed finding is gone rather than unread.
-  const resolved = countResolved ? resolvedSurplus(document.occurrences, groups, statuses) : [];
+  const resolved = countResolved ? resolvedSurplus([...reviewed.values()], groups, statuses) : [];
 
   return {
+    schemaVersion: document.schemaVersion,
+    // A partial scan cannot tell whether a review with no matching finding still applies.
+    unverified: countResolved ? unverified : reviewsOf(unverified, findings.map((finding, index) => ({ finding, named: identities[index] }))),
     findings: findings.filter((_, index) => statuses[index] !== "unchanged"),
     statuses,
     counts: {
@@ -173,18 +213,19 @@ export function applyBaseline(path: string, findings: Finding[], declarationPosi
 }
 
 /**
- * Matches the legacy input's reviews against the current findings and writes their v3 identities to a separate output path.
+ * Matches the legacy input's reviews against the current findings and writes their v4 identities to a separate output path.
  * The input is opened only for reading, and its contents are verified unchanged after writing.
  *
  * @param inputPath - legacy 0.5 baseline file to read without modifying
- * @param outputPath - separate destination path to write the migrated v3 baseline
+ * @param outputPath - separate destination path to write the migrated v4 baseline
  * @param findings - current findings eligible to inherit legacy reviews
  * @param declarationPosition - optional resolver for declaration positions; omit it to default to finding lines
+ * @param check - optional coverage check on the rows carried forward from the legacy input
  * @returns Counts of written occurrence rows, matched findings, and findings tallied in the sensitive summary.
  * @throws {BaselineFileError} - the paths name the same file or the legacy schema or row container is invalid
  * @throws {Error} - a file operation fails or the input bytes differ after the write
  */
-export function migrateBaseline(inputPath: string, outputPath: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver): BaselineMigration {
+export function migrateBaseline(inputPath: string, outputPath: string, findings: Finding[], declarationPosition?: DeclarationPositionResolver, check?: (rows: BaselineEntry[]) => void): BaselineMigration {
   requireDistinctPaths(inputPath, outputPath);
   let original: Buffer;
   try {
@@ -194,7 +235,7 @@ export function migrateBaseline(inputPath: string, outputPath: string, findings:
     throw new BaselineFileError(`migration input ${inputPath} cannot be read: ${unreadableReason(error)}`);
   }
   const accepted = acceptedByLegacy(legacyRows(inputPath, original), findings);
-  const entries = writeBaseline(outputPath, accepted, declarationPosition);
+  const entries = writeBaseline(outputPath, accepted, declarationPosition, check);
 
   // The 0.5 file is the user's way back, so the migration proves it survived rather than assuming it did.
   if (!readFileSync(inputPath).equals(original)) {
@@ -214,13 +255,14 @@ export function migrateBaseline(inputPath: string, outputPath: string, findings:
  * @throws {BaselineFileError} - force is off and the existing default path cannot be read as a current regular baseline file.
  */
 export function requireOverwritableDefaultPath(outputPath: string, shouldForce: boolean): void {
-  // An explicit force flag or a different filename bypasses the shared-default safeguard; compare case-insensitively for macOS/Windows paths.
-  if (shouldForce || basename(outputPath).toLowerCase() !== DEFAULT_BASELINE_FILENAME) {
+  // A custom alias can still target the shared default. Keep the default filename's existing link check.
+  const target = basename(outputPath).toLowerCase() === DEFAULT_BASELINE_FILENAME ? outputPath : resolvedFilePath(outputPath);
+  if (shouldForce || basename(target).toLowerCase() !== DEFAULT_BASELINE_FILENAME) {
     return;
   }
   try {
     // A directory or symlink at the default filename needs an explicit overwrite decision from the user.
-    if (!lstatSync(outputPath).isFile()) {
+    if (!lstatSync(target).isFile()) {
       throw new BaselineFileError(`baseline ${outputPath} is not a regular file`);
     }
     readBaselineDocument(outputPath);
@@ -290,14 +332,24 @@ function baselineDocument(findings: Finding[], declarationPosition?: Declaration
 export class BaselineFileError extends Error {}
 
 /**
- * Reads and validates the v3 baseline at path for this tool language, including every occurrence row.
+ * Reads and validates the v3 or v4 baseline at path for this tool language, including every occurrence row.
  *
  * @param path - baseline file path to read and validate
+ * @param isSave - true when the caller wants to replace the file, so that refusing another tool's file also offers --force
  * @returns Validated baseline document with checked occurrence rows.
  * @throws {BaselineFileError} - the file is unreadable, malformed, from an unsupported schema or port, or contains an invalid row
  */
-function readBaselineDocument(path: string): BaselineDocument {
+export function readBaselineDocument(path: string, isSave = false): BaselineDocument {
   const parsed = parsedBaselineFile(path);
+  const isReadable = parsed.schemaVersion === BASELINE_SCHEMA_VERSION || parsed.schemaVersion === PREVIOUS_BASELINE_SCHEMA_VERSION;
+  // A baseline names its writer, so another port's file is refused instead of reporting every row resolved.
+  // This comes first, because another port's own format is neither old nor something to migrate.
+  if (parsed.toolLanguage !== TOOL_LANGUAGE && (isReadable || FAMILY_TOOL_LANGUAGES.has(String(parsed.toolLanguage)))) {
+    throw new BaselineFileError(
+      `baseline ${path} was written by ${writerName(parsed.toolLanguage)} and this run is gruff-${TOOL_LANGUAGE}; baselines are not shared across languages. ` +
+        `Use a separate filename for each tool${isSave ? ", or pass --force to overwrite it" : ""}`,
+    );
+  }
   // A 0.5 file fails closed and names the command that carries its reviews forward, so nothing is silently dropped.
   if (parsed.schemaVersion === LEGACY_BASELINE_SCHEMA_VERSION) {
     throw new BaselineFileError(
@@ -305,12 +357,8 @@ function readBaselineDocument(path: string): BaselineDocument {
     );
   }
   // Reject files whose review format this version cannot interpret.
-  if (parsed.schemaVersion !== BASELINE_SCHEMA_VERSION) {
+  if (!isReadable) {
     throw new BaselineFileError(`unsupported baseline schema in ${path}`);
-  }
-  // A baseline names its writer, so another port's file is refused instead of reporting every row resolved.
-  if (parsed.toolLanguage !== TOOL_LANGUAGE) {
-    throw new BaselineFileError(`baseline ${path} was written by ${writerName(parsed.toolLanguage)} and this run is ${TOOL_LANGUAGE}; baselines are not shared across languages`);
   }
   // A review with no entries can use an empty list. An omitted list cannot establish what was reviewed.
   if (!parsed.occurrences) {
@@ -375,10 +423,10 @@ function unreadableReason(error: unknown): string {
  * Names the port that wrote a refused baseline without quoting arbitrary file input.
  *
  * @param toolLanguage - raw toolLanguage field read from the baseline document
- * @returns Family port language name when recognized, or "an unrecognised port" otherwise.
+ * @returns Tool name such as "gruff-go" when recognized, or "an unrecognised port" otherwise.
  */
 function writerName(toolLanguage: unknown): string {
-  return typeof toolLanguage === "string" && FAMILY_TOOL_LANGUAGES.has(toolLanguage) ? toolLanguage : "an unrecognised port";
+  return typeof toolLanguage === "string" && FAMILY_TOOL_LANGUAGES.has(toolLanguage) ? `gruff-${toolLanguage}` : "an unrecognised port";
 }
 
 /**
@@ -461,6 +509,110 @@ function groupByIdentity(findings: Finding[], identities: Array<FindingIdentity 
     groups.set(named.identity, group);
   });
   return groups;
+}
+
+/**
+ * Lists the names whose first position may have belonged to something else in a v3 file.
+ *
+ * @param findings - current findings, in the order their identities were computed
+ * @param identities - identity for each finding, undefined where it has none
+ * @returns One key per affected name: its file and the subject of its first position.
+ */
+function movedNames(findings: Finding[], identities: Array<FindingIdentity | undefined>): Set<string> {
+  return new Set(findings.flatMap((finding, index) => identities[index]?.rankMoved ? [`${finding.filePath}\0${finding.symbol}#1`] : []));
+}
+
+/**
+ * In v3, a warning on a leading comment could take a declaration slot before any rule on the same symbol. So could a
+ * warning on a variable or type, and a function in a class field had no slot of its own.
+ * A file-level key has no slot. A first position stays unless its name has one of the last two causes now.
+ *
+ * @param entry - saved review, possibly limited to identity and count
+ * @param group - current matches for that identity, absent when the old key disappeared
+ * @param moved - names v3 could have numbered differently, each as a file and first subject
+ * @returns True when the owner is unaffected. Only a missing key needs verified row details to resolve.
+ */
+function hasVerifiedV3Owner(entry: BaselineEntry, group: IdentityGroup | undefined, moved: ReadonlySet<string>): boolean {
+  // A live match must stand on the analyser's own subject. Saved labels never grant a review.
+  const ruleId = group ? group.ruleId : entry.ruleId;
+  const subject = group ? group.subjects[0] : entry.subject;
+  if (!ruleId || !subject || COMMENT_RANKED_IN_V3_RULES.has(ruleId)) return false;
+  if (/#\d+$/u.test(subject) && !subject.endsWith("#1")) return false;
+  if (moved.has(`${group ? group.path : entry.path}\0${subject}`)) return false;
+  return group !== undefined || (entry.path !== undefined && computeIdentityFor(TOOL_LANGUAGE, ruleId, entry.path, subject) === entry.identity);
+}
+
+/**
+ * Invariant: an uncertain v3 review can neither suppress a warning nor count as resolved.
+ *
+ * @param document - validated review file for this run
+ * @param groups - current eligibility and declaration ownership by identity
+ * @param moved - names v3 could have numbered differently, each as a file and first subject
+ * @returns Usable review counts and the uncertain rows, kept separate until the caller knows which findings to report.
+ */
+function verifiedReviews(document: BaselineDocument, groups: Map<string, IdentityGroup>, moved: ReadonlySet<string>) {
+  const reviewed = new Map<string, BaselineEntry>();
+  const unverified: BaselineEntry[] = [];
+  for (const entry of document.occurrences) {
+    const group = groups.get(entry.identity);
+    if (document.schemaVersion === PREVIOUS_BASELINE_SCHEMA_VERSION && !hasVerifiedV3Owner(entry, group, moved)) {
+      unverified.push(entry);
+      continue;
+    }
+    reviewed.set(entry.identity, entry);
+  }
+  return { reviewed, unverified };
+}
+
+/**
+ * Identify a rule's warning on a name, whichever declaration of that name has it.
+ *
+ * @param ruleId - rule that reported the warning
+ * @param path - file that declares the name
+ * @param subject - baseline subject, whose declaration number is left out
+ * @returns One key per rule, file and name.
+ */
+function ruleNameKey(ruleId: string, path: string, subject: string): string {
+  return `${ruleId}\0${path}\0${subject.replace(/#\d+$/u, "")}`;
+}
+
+/**
+ * Select the uncertain reviews that could be about one of the findings. A review's number may have changed, so its rule
+ * and name decide. A row whose descriptive fields do not reproduce its identity has only that identity.
+ *
+ * @param unverified - v3 rows whose owner the baseline could not establish
+ * @param current - findings with their identity and subject, undefined where a finding has none
+ * @returns The matching rows in their original order.
+ */
+function reviewsOf(unverified: BaselineEntry[], current: { finding: Finding; named: Pick<FindingIdentity, "identity" | "subject"> | undefined }[]): BaselineEntry[] {
+  const known = new Set(current.flatMap(({ finding, named }) => named ? [named.identity, ruleNameKey(finding.ruleId, finding.filePath, named.subject)] : []));
+  return unverified.filter(({ identity, ruleId, path, subject }) => known.has(identity) || (ruleId !== undefined && path !== undefined && subject !== undefined
+    && known.has(ruleNameKey(ruleId, path, subject)) && computeIdentityFor(TOOL_LANGUAGE, ruleId, path, subject) === identity));
+}
+
+/**
+ * Count reviews only after the hook selects the edit. An unrelated warning would block it under --fail-on-diagnostics.
+ * A row with no match can still be the review of a renumbered finding, so only a scan with no visible finding has nothing to review.
+ *
+ * @param unverified - v3 rows whose owner the baseline could not establish
+ * @param visible - findings the run still reports
+ * @param scope - "edit" for a hook, which ignores rows outside its findings, or "scan" to account for every row
+ * @returns One nonfatal warning for all affected occurrences, or none when no uncertain review applies.
+ */
+export function baselineReviewDiagnostics(unverified: BaselineEntry[], visible: Finding[], scope: "edit" | "scan"): RunDiagnostic[] {
+  const shown = visible.map((finding) => {
+    const { baselineIdentity: identity, baselineSubject: subject } = finding;
+    return { finding, named: identity !== undefined && subject !== undefined ? { identity, subject } : undefined };
+  });
+  const withheld = (scope === "scan" ? unverified : reviewsOf(unverified, shown)).reduce((total, entry) => total + entry.count, 0);
+  if (!withheld) return [];
+  return [{
+    diagnosticType: "baseline-review-required",
+    message: visible.length > 0
+      ? `Cannot confirm declaration ownership for ${withheld} TypeScript v3 review(s). Review affected findings or verify the original source and settings before saving v4 to a separate path.`
+      : `${withheld} TypeScript v3 review(s) match no current finding. There is nothing to review, but Gruff cannot count them as resolved. Save v4 to a separate path to clear this notice.`,
+    invalidatesRun: false,
+  }];
 }
 
 /**
@@ -584,13 +736,13 @@ function resolvedFilePath(path: string): string {
  * @param outputPath - second file path to stat
  * @returns True when both paths share a device and inode, or false if either stat fails.
  */
-function sameInode(inputPath: string, outputPath: string): boolean {
+export function sameInode(inputPath: string, outputPath: string): boolean {
   try {
     const input = statSync(inputPath);
     const output = statSync(outputPath);
     return input.dev === output.dev && input.ino === output.ino;
   } catch {
-    // A new output normally has no inode yet, leaving the caller's resolved-path comparison as the other alias check.
+    // A migration destination can be new, and a child project may lack the parent file. Either case leaves no shared inode to confirm.
     return false;
   }
 }

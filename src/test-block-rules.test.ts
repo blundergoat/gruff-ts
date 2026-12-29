@@ -10,6 +10,49 @@ import { analyseTestBlock } from "./test-block-rules.ts";
 import { analyseFixture } from "./test-fixtures.ts";
 import type { Finding } from "./types.ts";
 
+// Exercise the public scan path with the same assertion import in both genuine and shadowed contexts.
+test("discarded Vitest matchers report their statement and exclude consumed or unrelated properties", () => {
+  const ruleId = "test-quality.discarded-check";
+  const source = [
+    'import { test as scenario, expect as check } from "vitest";',
+    'import { test } from "node:test";',
+    'scenario("bounds", () => {',
+    '  check(value).toBeNull;',
+    '  if (ready) check(value).not.toBeUndefined;',
+    '  check(value).toBeNull();',
+    '  check(value).to.be.ok;',
+    '  const matcher = check(value).toBeNull;',
+    '  function unused() { check(value).toBeNull; }',
+    '});',
+    'scenario("local", (check) => { check(value).toBeNull; });',
+    'test("foreign", () => { check(value).toBeNull; });',
+  ].join("\n");
+  const options = { fileName: "bounds.test.ts" };
+  const enabled = analyseFixture(source, { ...options, config: { rules: { [ruleId]: { enabled: true } } } });
+  assert.deepEqual(enabled.findings.filter(row => row.ruleId === ruleId).map(row => [row.symbol, row.line]), [["bounds", 4], ["bounds", 5]]);
+  assert.equal(analyseFixture(source, options).findings.some(row => row.ruleId === ruleId), false);
+});
+
+// Run real registrations beside local getters to guard both missed comparisons and false warnings.
+test("Vitest discarded matcher warnings follow runner variants, awaited reads and hoisted bindings", () => {
+  const ruleId = "test-quality.discarded-check";
+  const source = [
+    'import { test, expect as check } from "vitest";',
+    'test.each([1])("table", value => { (check(value).toMatchObject); });',
+    'test.only("exclusive", async () => { await (check(task).resolves.toHaveProperty); });',
+    'test.concurrent("concurrent", () => { check(handler).toHaveBeenCalledWith; });',
+    'test("options", { timeout: 40 }, () => { check(run).toThrowError; });',
+    'test("hoisted", () => { if (ready) { var check = () => ({ get toMatch() { throw Error(); } }); } check(value).toMatch; });',
+    'function local() { if (ready) { var test = register; } test.only("foreign", () => { check(x).toMatch; }); }',
+    'test("called", async () => { await (check(run).resolves.toHaveBeenCalled()); });',
+  ].join("\n");
+  const report = analyseFixture(source, { fileName: "variants.test.ts", config: { rules: { [ruleId]: { enabled: true } } } });
+  const findings = report.findings.filter(row => row.ruleId === ruleId);
+  assert.deepEqual(findings.map(row => [row.symbol, row.line, row.severity]), [
+    ["table", 2, "warning"], ["exclusive", 3, "warning"], ["concurrent", 4, "warning"], ["options", 5, "warning"],
+  ]);
+});
+
 test("Vitest reports each stable comparison once and ignores writes", () => {
   const report = analyseFixture(`import { test, expect, expect as check } from "vitest";
 test("writes", () => { expect(index++).toBe(index++); });
@@ -354,6 +397,49 @@ test("test-quality findings carry actionable advice in report JSON", () => {
   }
 });
 
+test("global-state-mutation accepts a restore that runs even when an assertion fails", () => {
+  /**
+   * Checks one test body for unrestored global state.
+   *
+   * @param body - statements of the test
+   * @param hooks - code before the test in the same file
+   * @returns True when the rule reports the test
+   */
+  const isReported = (body: string, hooks = ""): boolean => {
+    const source = hooks + "\ntest('fixture', () => { " + body + " });";
+    return analyseFixture(source, { fileName: "cleanup.test.ts" }).findings.some(finding => finding.ruleId === "test-quality.global-state-mutation" && finding.symbol === "fixture");
+  };
+  const setMode = "process.env.MODE = 'test'; ";
+  assert.deepEqual([
+    isReported(`(() => { ${setMode} })();`),
+    isReported(`new Promise(resolve => { ${setMode} resolve(); });`),
+    isReported(`new Promise(() => { ${setMode} });`, "class Promise { constructor(executor) {} }"),
+    isReported(`const unused = () => { ${setMode} };`),
+    isReported(`(function* () { ${setMode} })();`),
+    isReported(`try { (() => { ${setMode} })(); } finally { delete process.env.MODE; }`),
+  ], [true, true, false, false, false, false]);
+  assert.deepEqual([
+    isReported(`${setMode}try { assert.ok(run()); } finally { process.env.MODE = saved; }`),
+    isReported(`${setMode}try { assert.ok(run()); } finally { process.env = saved; }`),
+    isReported(`${setMode}assert.ok(run());`, "afterEach(() => { delete process.env.MODE; });\n"),
+    isReported(`${setMode}assert.ok(run());`, "afterEach(async ({ page }) => { await page.close(); delete process.env.MODE; });\n"),
+    isReported("assert.ok(process.env.MODE === 'test');"),
+  ], [false, false, false, false, false]);
+  // A last statement is skipped by a failed assertion, the next two restore something else, and a hook passed by name shows no restore.
+  assert.deepEqual([
+    isReported(`${setMode}assert.ok(run()); process.env.MODE = saved;`),
+    isReported(`${setMode}try { assert.ok(run()); } finally { delete process.env.MODE_NAME; }`),
+    isReported("Date.now = () => 0; assert.ok(run());", "afterEach(() => { process.env = saved; });\n"),
+    isReported(`${setMode}assert.ok(run());`, "afterEach(stopServer)\n"),
+    isReported(`${setMode}assert.ok(run());`, "afterEach(() => { assert.ok(process.env.MODE); });"),
+    isReported(`${setMode}assert.ok(run());`, "describe('another suite', () => { afterEach(() => { delete process.env.MODE; }); });"),
+    isReported(`${setMode}assert.ok(run());`, "function unused() { afterEach(() => { delete process.env.MODE; }); }"),
+    isReported(`try { assert.ok(run()); } finally { delete process.env.MODE; } ${setMode}`),
+    isReported(`${setMode}try { assert.ok(run()); } finally { for (const key of keys) { process.env[key] = saved[key]; } }`),
+    isReported("try { assert.ok(run()); } finally { delete process.env.MODE; process.env.MODE = 'later'; }"),
+  ], [true, true, true, true, true, true, true, true, true, true]);
+});
+
 test("an unlabeled loop with a should.be assertion still reports loop-in-test", () => {
   // An assertion inside a loop can still hide which item failed, even though the test is not assertion-free.
   const findings = analyseTestCallback(`
@@ -561,6 +647,19 @@ const TEST_BLOCK_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; ru
   { name: "actual alone lacks case context", body: "for (const item of items) { assert.ok(valid(item)); }", rule: "loop-in-test", reports: true },
   { name: "constant message lacks case context", body: "for (const item of items) { assert.ok(valid(item), 'item'); }", rule: "loop-in-test", reports: true },
   { name: "label cannot hide branch policy", body: "for (const item of items) { if (item.ok) { assert.ok(valid(item), item); } }", rule: "loop-in-test", reports: true },
+  { name: "nested list taken from the case", body: "for (const row of rows) { for (const path of row.paths) { assert.ok(valid(path), path); } }", rule: "loop-in-test", reports: false },
+  { name: "nested flag beside the case", body: "for (const row of rows) { for (const flag of [true, false]) { assert.ok(valid(row, flag), `${row} ${flag}`); } }", rule: "loop-in-test", reports: false },
+  { name: "nested flag alone hides the case", body: "for (const row of rows) { for (const flag of [true, false]) assert.ok(valid(row, flag), String(flag)); }", rule: "loop-in-test", reports: true },
+  { name: "nested position alone hides the case", body: "for (const row of rows) { for (const [index, path] of row.paths.entries()) { assert.ok(valid(path), `${index}`); } }", rule: "loop-in-test", reports: true },
+  { name: "nested list without a message", body: "for (const row of rows) { for (const path of row.paths) { assert.ok(valid(path)); } }", rule: "loop-in-test", reports: true },
+  { name: "array destructured from the case", body: "for (const row of rows) { const [, place = ''] = row.split('|'); assert.ok(valid(place), place); }", rule: "loop-in-test", reports: false },
+  { name: "object destructured from the case", body: "for (const row of rows) { const { place: where } = row; assert.ok(valid(where), where); }", rule: "loop-in-test", reports: false },
+  { name: "second local built from the first", body: "for (const row of rows) { const place = row.trim(); const label: string = place.toUpperCase(); assert.ok(valid(place), label); }", rule: "loop-in-test", reports: false },
+  { name: "local whose value starts on the next line", body: "for (const row of rows) { const label =\n    row.place; assert.ok(valid(row), label); }", rule: "loop-in-test", reports: false },
+  { name: "braceless case message", body: "for (const row of rows) assert.deepEqual(parse(row), { ok: true }, row);", rule: "loop-in-test", reports: false },
+  { name: "braceless case message over several lines", body: "for (const row of rows) assert.ok(\n  valid(row),\n  row,\n);", rule: "loop-in-test", reports: false },
+  { name: "braceless helper that may not print the case", body: "for (const row of rows) expectMatch(schema, row);", rule: "loop-in-test", reports: true },
+  { name: "braceless loop without a message", body: "for (const row of rows) assert.ok(valid(row)); assert.ok(done, row);", rule: "loop-in-test", reports: true },
 ];
 
 // Full analysis covers masking and shared-node ownership as well as each detector predicate.
@@ -595,4 +694,16 @@ test("assertion detection rejects comparisons with expect and loop-in-test catch
   const report = analyseFixture(testFile, { fileName: "src/sample.test.ts" });
   const loopFindings = report.findings.filter((finding) => finding.ruleId === "test-quality.loop-in-test");
   assert.equal(loopFindings.length, 2);
+});
+
+// A dollar sign is not a word character, so a plain word boundary never matched before one and every such mock looked unused.
+test("uses of a mock whose name starts with a dollar sign are counted", () => {
+  const report = analyseFixture(`it("loads once", () => {
+  const $fetch = vi.fn();
+  const $spare = vi.fn();
+  load($fetch);
+  expect($fetch).toHaveBeenCalledTimes(1);
+});
+`, { fileName: "load.test.ts" });
+  assert.deepEqual(report.findings.filter((finding) => finding.ruleId === "test-quality.unused-mock").map((finding) => /\$\w+/.exec(finding.message)?.[0]), ["$spare"]);
 });

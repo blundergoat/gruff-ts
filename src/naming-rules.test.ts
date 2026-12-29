@@ -7,7 +7,7 @@ import test from "node:test";
 import { ruleDescriptors } from "./cli.ts";
 import { loadConfig, ruleEnabled } from "./config.ts";
 import { parameterNames } from "./findings-helpers.ts";
-import { analyseFixture } from "./test-fixtures.ts";
+import { analyseFixture, analyseProject } from "./test-fixtures.ts";
 
 test("parameter parsing keeps commas inside defaults and type expressions", () => {
   assert.deepEqual(
@@ -241,6 +241,26 @@ test("naming class-file mismatch requires one public declaration across export f
     config: { allowlists: { acceptedClassFilePairs: ["focusModeTranscript:TranscriptFocusController"] } },
   }).findings.filter((finding) => finding.ruleId === "naming.class-file-mismatch");
   assert.deepEqual(acceptedPairFindings, []);
+});
+
+test("class-file-mismatch reads the class name from the whole path", () => {
+  const classByPath = {
+    "src/photo.entity.ts": "Photo",
+    "src/highlight.directive.1.ts": "HighlightDirective",
+    "src/1571426391120-AddUsers.ts": "AddUsers1571426391120",
+    "packages/db2/src/query-interface.ts": "Db2QueryInterface",
+    "src/commands/deploy.ts": "DeployCommand",
+    "src/button/index.ts": "Button",
+    "src/user.spec.ts": "HostComponent",
+    "test/functional/photos.ts": "PhotoEntity",
+    // These paths do not lead to the class: another word, another stem, and a folder that only repeats the file name.
+    "src/logging.interceptor.ts": "TimeoutInterceptor",
+    "src/entities/photo.ts": "Picture",
+    "src/app/app.ts": "SortingExample",
+  };
+  const report = analyseProject(Object.fromEntries(Object.entries(classByPath).map(([path, name]) => [path, `export class ${name} {}\n`])));
+  const reported = report.findings.filter((finding) => finding.ruleId === "naming.class-file-mismatch").map((finding) => finding.metadata.className);
+  assert.deepEqual(reported.sort(), ["Picture", "SortingExample", "TimeoutInterceptor"]);
 });
 
 test("naming.short-variable exempts parameter t when typed as TestContext or inside a test file", () => {

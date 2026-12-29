@@ -350,6 +350,72 @@ export interface B {
   assert.equal(report.findings.some((finding) => finding.ruleId === "design.circular-import"), false);
 });
 
+// Each pair of files imports each other without the `type` keyword. Only a cycle that the running program follows may report.
+test("project graph reads how the imported names are used", () => {
+  const usesPhoto = `import { Photo } from "./photo";\nexport class User {}\nexport const makePhoto = () => new Photo();\n`;
+  const cases: Array<[string, string, string, boolean]> = [
+    ["annotation only", `import { User } from "./user";\nexport class Photo { owner?: User; }\n`, usesPhoto, false],
+    ["inline type specifier", `import { type User } from "./user";\nexport class Photo { owner?: User; }\n`, usesPhoto, false],
+    ["relation callbacks", `import { User } from "./user";\nexport class Photo { @ManyToOne(() => User) User: User; }\n`,
+      `import { Photo } from "./photo";\nexport class User { @OneToMany(() => Photo, (photo) => photo.User) photos: Photo[]; }\n`, false],
+    ["relation callback beside inheritance", `import { User } from "./user";\nexport class Photo extends User {}\n`,
+      `import { Photo } from "./photo";\nexport class User { @OneToOne(() => Photo) photo: Photo; }\n`, true],
+    ["value use", `import { User } from "./user";\nexport class Photo { owner = new User(); }\n`, usesPhoto, true],
+    ["constructor injection", `import { User } from "./user";\n@Injectable()\nexport class Photo { constructor(readonly owner: User) {} }\n`, usesPhoto, true],
+    ["parameter decorator alone", `import { User } from "./user";\nexport class Photo { constructor(@Inject("size") size: number, readonly owner: User) {} }\n`, usesPhoto, true],
+    ["deferred injection", `import { User } from "./user";\n@Module({ imports: [forwardRef(() => User)] })\nexport class Photo {}\n`, usesPhoto, true],
+    ["type use beside a re-export", `import { User } from "./user";\nexport { User as Owner } from "./user";\nexport class Photo { owner?: User; }\n`, usesPhoto, true],
+  ];
+  const reported = cases.map(([label, photo, user]) => [label, circularImportFindings(analyseProject({ "src/photo.ts": photo, "src/user.ts": user })).length > 0]);
+  assert.deepEqual(reported, cases.map(([label, , , isCycle]) => [label, isCycle]));
+});
+
+// `emitDecoratorMetadata` makes the file read the property type while it loads. CommonJS gets `undefined` and goes on, but an ES module stops with a ReferenceError.
+test("an entity pair reports only where Node loads the files as ES modules", () => {
+  /**
+   * Checks one entity pair for a cycle.
+   *
+   * @param type - annotation on the relation property
+   * @param manifests - package.json files of the project
+   * @param extension - extension of both entity files
+   * @returns True when the rule reports the pair
+   */
+  const isReported = (type: string, manifests: Record<string, string>, extension = "ts"): boolean => circularImportFindings(analyseProject({
+    ...manifests,
+    [`app/photo.${extension}`]: `import { User } from "./user";\nexport class Photo { @ManyToOne(() => User) user: ${type}; }\n`,
+    [`app/user.${extension}`]: `import { Photo } from "./photo";\nexport class User { @OneToMany(() => Photo, (photo) => photo.user) photos: Photo[]; }\n`,
+  })).length > 0;
+  const esModule = { "package.json": JSON.stringify({ type: "module" }) };
+  assert.deepEqual([
+    isReported("User", esModule),
+    isReported("User", {}, "mts"),
+    isReported("Relation<User>", esModule),
+    isReported("User", esModule, "cts"),
+    isReported("User", { ...esModule, "app/package.json": JSON.stringify({ name: "app" }) }),
+  ], [true, true, false, false, false]);
+});
+
+// An import without names still runs the other file. It must not swallow the import on the next line.
+test("project graph follows side-effect imports", () => {
+  const report = analyseProject({
+    "src/a.ts": `import "reflect-metadata";\nimport "./b";\nimport { c } from "./c";\nexport const a = c;\n`,
+    "src/b.ts": `import "./a";\n`,
+    "src/c.ts": "export const c = 1;\n",
+  });
+  assert.deepEqual(circularImportFindings(report).map((finding) => [finding.symbol, finding.line]), [["src/a.ts -> src/b.ts", 2]]);
+});
+
+// A narrow scan reads the graph from disk and a full scan reuses its own results. Both must drop the same type-only member.
+test("narrow and full scans agree on a cycle that loses a type-only member", () => {
+  const files = {
+    "src/a.ts": `import { runB } from "./b";\nimport { Context } from "./context";\nexport const runA = (context: Context): unknown => runB(context);\n`,
+    "src/b.ts": `import { runA } from "./a";\nexport const runB = (context: unknown): unknown => runA(context as never);\n`,
+    "src/context.ts": `import { runA } from "./a";\nexport class Context { run(): unknown { return runA(this); } }\n`,
+  };
+  const cycles = [[], ["src/a.ts"], ["src/context.ts"]].map((paths) => circularImportFindings(analyseProject(files, paths.length > 0 ? { paths } : {})).map((finding) => finding.symbol));
+  assert.deepEqual(cycles, [["src/a.ts -> src/b.ts"], ["src/a.ts -> src/b.ts"], []]);
+});
+
 /**
  * Contract helper that returns only circular-import findings from the supplied report.
  *

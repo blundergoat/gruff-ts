@@ -5,6 +5,7 @@
 import { commentTextAtLine, hasLeadingCommentBeforeLine } from "./comment-scanner.ts";
 import { type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
+import { PARAM_TAG_ADVICE, RETURN_TAG_ADVICE } from "./rules.ts";
 import { type DestructuredParameterSlot, directivePrologueEnd, documentedDefaultAndLaterExports, documentedExportConstants, documentedExportFunctions, documentedMethods, documentedPrivateCallables, type DocumentedExportFunction, type ParsedScript } from "./parsed-script.ts";
 import { isTestPath } from "./project-rules.ts";
 import { byteLine } from "./text-scans.ts";
@@ -35,6 +36,7 @@ interface DocumentedCallableBlock {
   hasJsDoc: boolean;
   name: string;
   params: string[];
+  overloadParams: string[];
   destructuredParameters: DestructuredParameterSlot[];
   paramTags: string[];
   parsedParamTags: ParsedDocParamTag[];
@@ -50,6 +52,8 @@ interface DocFindingInput {
   line: number;
   symbol: string;
   parameter?: string;
+  // One request can cover both tags even when the return rule owns its severity.
+  combined?: boolean;
 }
 
 // One `@returns` or `@param` tag in a docblock, for the bare-tag checks: its line offset from the
@@ -88,13 +92,14 @@ export function exportedDeclarations(source: string, codeSource: string): Export
  * @param source - Text searched above the exported declaration for a docblock marker.
  * @param declaration - Exported item to check. Functions and interfaces are skipped.
  * @param findings - Collector for the advisory finding.
+ * @param documentedLines - Lines of `export` keywords whose declaration has JSDoc in the syntax tree.
  * @returns Nothing. Appends a finding only when an in-scope declaration lacks a leading docblock.
  */
-export function pushMissingPublicDocFinding(file: SourceFile, source: string, declaration: ExportedDeclaration, findings: Finding[]): void {
+export function pushMissingPublicDocFinding(file: SourceFile, source: string, declaration: ExportedDeclaration, findings: Finding[], documentedLines: ReadonlySet<number>): void {
   if (declaration.kind === "function" || declaration.kind === "interface") {
     return;
   }
-  if (hasDocCommentBeforeLine(source, declaration.line)) {
+  if (documentedLines.has(declaration.line) || hasDocCommentBeforeLine(source, declaration.line)) {
     return;
   }
   findings.push(
@@ -273,7 +278,9 @@ function documentedBlocks(documentedCallables: DocumentedExportFunction[], priva
       privateHelper,
       hasJsDoc: documented.hasJsDoc,
       name: documented.name,
-      params: documented.parameterNames,
+      // TypeScript's `this` parameter types the receiver. Callers never pass it, so it needs no tag.
+      params: documented.parameterNames.filter((name) => name !== "this"),
+      overloadParams: documented.overloadParameterNames,
       destructuredParameters: documented.destructuredParameters,
       paramTags: parsedParamTags.map((tag) => tag.name),
       parsedParamTags,
@@ -304,20 +311,21 @@ function pushStaleParamFindings(file: SourceFile, block: DocumentedCallableBlock
 }
 
 /**
- * Evaluates all `@param` tags on one callable against named parameters and destructured parameter slots.
+ * Evaluates all `@param` tags on one callable against its overloads' named parameters and its destructured parameter slots.
  * Each destructured slot binds to at most one non-declared JSDoc object name, preferring names whose dotted keys match that slot.
+ * A tag may also name a destructured key directly, or the `this` parameter that no tag is required for.
  *
  * @param block - callable signature, destructured parameter slots, and parsed `@param` tags
  * @returns Stale tag names (or dotted `obj.key` paths) in docblock order; empty when every tag matches the signature.
  */
 function staleParamTagNames(block: DocumentedCallableBlock): string[] {
-  const declaredNames = new Set(block.params);
-  const boundSlots = bindDestructuredParamTags(block.parsedParamTags, declaredNames, block.destructuredParameters);
+  const declaredNames = new Set([...block.params, ...block.overloadParams, "this"]);
+  const destructuredKeys = new Set(block.destructuredParameters.flatMap((slot) => slot.keys));
+  // A tag for one key is settled first, so it cannot claim the slot that a tag for the whole object needs.
+  const tags = block.parsedParamTags.filter((tag) => !declaredNames.has(tag.name) && !destructuredKeys.has(tag.fullName));
+  const boundSlots = bindDestructuredParamTags(tags, declaredNames, block.destructuredParameters);
   const stale: string[] = [];
-  for (const tag of block.parsedParamTags) {
-    if (declaredNames.has(tag.name)) {
-      continue;
-    }
+  for (const tag of tags) {
     const slot = boundSlots.get(tag.name);
     if (slot && (tag.propertyKey === undefined || slot.hasOpenKeys || slot.keys.includes(tag.propertyKey))) {
       continue;
@@ -498,7 +506,7 @@ function pushMissingParamFindings(file: SourceFile, block: DocumentedCallableBlo
   const message = block.hasJsDoc
     ? `Docblock for \`${block.name}\` is missing @param for ${quoted}.`
     : `Comment for \`${block.name}\` must be a JSDoc block (\`/** ... */\`) with @param for ${quoted}${combinedRule ? " and @returns" : ""}.`;
-  findings.push(docFinding({ ruleId: combinedRule ?? "docs.missing-param-tag", message, file, line: block.line, symbol: block.name, parameter: missing.join(", ") }));
+  findings.push(docFinding({ ruleId: combinedRule ?? "docs.missing-param-tag", message, file, line: block.line, symbol: block.name, parameter: missing.join(", "), combined: combinedRule !== undefined }));
 }
 
 /**
@@ -611,10 +619,18 @@ function firstBareTag<T extends DocTagOccurrence>(tags: T[]): T | undefined {
  * Builds an advisory docblock finding whose stable fingerprint derives from the rule, file path, line, and symbol.
  * Leaves the `parameter` metadata field unset under `exactOptionalPropertyTypes` when absent or empty.
  *
- * @param input - Rule identifier, message, source location, symbol, and optional parameter name.
+ * @param input - Rule identifier, message, source location, symbol, optional parameter name and whether both tags are required.
  * @returns Constructed advisory documentation finding.
  */
 function docFinding(input: DocFindingInput): Finding {
+  let remediation = "Update the JSDoc so it documents the current signature and return value.";
+  if (input.combined) {
+    remediation = `Keep the summary in a JSDoc block and explain what each @param controls. ${RETURN_TAG_ADVICE}`;
+  } else if (input.ruleId === "docs.missing-param-tag") {
+    remediation = PARAM_TAG_ADVICE;
+  } else if (input.ruleId === "docs.missing-return-tag") {
+    remediation = RETURN_TAG_ADVICE;
+  }
   return makeFinding({
     ruleId: input.ruleId,
     message: input.message,
@@ -624,7 +640,7 @@ function docFinding(input: DocFindingInput): Finding {
     pillar: "documentation",
     confidence: "medium",
     symbol: input.symbol,
-    remediation: "Update the JSDoc so it documents the current signature and return value.",
+    remediation,
     metadata: { ...(input.parameter ? { parameter: input.parameter } : {}) },
   });
 }

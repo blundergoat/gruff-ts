@@ -5,9 +5,11 @@
 import { createRequire } from "node:module";
 import type { CallExpression, Expression, Node, SourceFile as SyntaxFile } from "typescript";
 import { blockFinding, blockFindingWithMetadata, type BlockFindingArgs, type FunctionBlock, hasAssertion } from "./blocks.ts";
+import { isHoistedBinding, reportDiscardedMatchers } from "./discarded-matcher-rule.ts";
 import { type SourceFile } from "./discovery.ts";
 import { escapeRegex } from "./findings-helpers.ts";
-import { isImportedCalleeShadowed } from "./security-flow-rules.ts";
+import { isImportedCalleeShadowed, recordHoistedVarBindings, statementBindsName } from "./security-flow-rules.ts";
+import { importAliases } from "./security-rubric-scopes.ts";
 import { pushStaticAnalysisRedundantTestFindings, type StaticAnalysisSourceContext } from "./static-analysis-redundant-rules.ts";
 import { countMatches, matchingCloseParen } from "./text-scans.ts";
 import type { Finding, Severity } from "./types.ts";
@@ -168,9 +170,10 @@ type BoundAssertions = ReturnType<typeof vitestAssertions>;
  * @param code - masked source for the existing loop and assertion detectors
  * @param findings - findings for registrations outside the ordinary block scan
  * @param blocks - ordinary blocks with their original locations and symbols
+ * @param checkDiscarded - Whether to inspect standalone matcher reads in bound Vitest tests.
  * @returns Bound assertion inputs for the ordinary test checks.
  */
-export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile, code: string, findings: Finding[], blocks: FunctionBlock[]): Map<FunctionBlock, BoundAssertions> {
+export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile, code: string, findings: Finding[], blocks: FunctionBlock[], checkDiscarded = false): Map<FunctionBlock, BoundAssertions> {
   const ordinary = new Map<FunctionBlock, BoundAssertions>();
   const bindings = vitestBindings(source);
   if (bindings.runners.size === 0 && bindings.assertions.size === 0) return ordinary;
@@ -211,12 +214,18 @@ export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile,
    * @returns Nothing. Each call is checked once.
    */
   function visit(node: Node): void {
+    if (checkDiscarded && syntax.isVariableDeclarationList(node) && !(node.flags & syntax.NodeFlags.BlockScoped)) {
+      const scope = syntax.findAncestor(node.parent, parent => syntax.isFunctionLike(parent) || syntax.isClassStaticBlockDeclaration(parent) || syntax.isModuleBlock(parent)) ?? source;
+      recordHoistedVarBindings(node, scope, shadows);
+    }
     if (syntax.isVariableStatement(node)) extensions.push(node);
     // Save calls until fixture imports and aliases have been collected for the entire file.
     if (syntax.isCallExpression(node)) registrations.push(node);
     node.forEachChild(visit);
   }
   const registrations: CallExpression[] = [];
+  const shadows = new Map<string, Set<Node>>();
+  if (checkDiscarded) for (const name of [...bindings.assertions, ...bindings.runners]) shadows.set(name, new Set());
   const extensions: import("typescript").VariableStatement[] = [];
   source.forEachChild(visit);
   // Each successful pass adds a unique name and scope. Cycles without a runner remain unresolved.
@@ -228,7 +237,10 @@ export function analyseVitestRegistrations(file: SourceFile, source: SyntaxFile,
     }
   }
   // A registration inside a helper can use a fixture runner declared later in the file.
-  for (const call of registrations) checkRegistration(call);
+  for (const call of registrations) {
+    checkRegistration(call);
+    if (checkDiscarded) inspectDiscardedRegistration(call, bindings, shadows, file, findings);
+  }
   return ordinary;
 }
 
@@ -244,6 +256,37 @@ function registrationKind(target: Expression, bindings: VitestBindings): "plain"
     if (isVitestRunner(target, bindings)) return "variant";
   }
   return isRunnerFactory(target, "for", bindings) || isRunnerFactory(target, "extend", bindings) ? "variant" : undefined;
+}
+
+/**
+ * Resolve ordinary, extended and parameterized Vitest runners before assigning a discarded matcher to their callback.
+ * @param target - Invoked runner expression.
+ * @param bindings - Vitest runner imports and derived fixture bindings.
+ * @param shadows - Scopes with var declarations shadowing the runner binding.
+ * @returns Whether the registration belongs to a visible Vitest runner.
+ */
+function hasBoundVitestRunner(target: Expression, bindings: VitestBindings, shadows: ReadonlyMap<string, Set<Node>>): boolean {
+  if (syntax.isIdentifier(target)) return isVitestRunner(target, bindings) && !isHoistedBinding(target, shadows);
+  if (syntax.isCallExpression(target) && syntax.isPropertyAccessExpression(target.expression) && ["each", "for", "extend"].includes(target.expression.name.text)) {
+    return hasBoundVitestRunner(target.expression.expression, bindings, shadows);
+  }
+  return syntax.isPropertyAccessExpression(target) && ["only", "concurrent"].includes(target.name.text) && hasBoundVitestRunner(target.expression, bindings, shadows);
+}
+
+/**
+ * Find a discarded matcher inside a registered callback, including tests with an options argument.
+ * @param call - Candidate test invocation.
+ * @param bindings - Imported assertions and test runners visible in the file.
+ * @param shadows - Scopes that introduce a function-local var binding.
+ * @param file - Source file used for reporting.
+ * @param findings - Destination for recognized standalone matcher reads.
+ * @returns Nothing. Unrelated calls and registrations without a literal title are skipped.
+ */
+function inspectDiscardedRegistration(call: CallExpression, bindings: VitestBindings, shadows: ReadonlyMap<string, Set<Node>>, file: SourceFile, findings: Finding[]): void {
+  const title = call.arguments[0];
+  if (!title || !syntax.isStringLiteralLike(title) || !hasBoundVitestRunner(call.expression, bindings, shadows)) return;
+  const callback = call.arguments.slice(1, 3).find(arg => syntax.isArrowFunction(arg) || syntax.isFunctionExpression(arg));
+  if (callback) reportDiscardedMatchers(callback.body, bindings.assertions, shadows, title.text, file, findings);
 }
 
 // Provisional rule output gathered during a test-block walk. Built before the surrounding context
@@ -269,7 +312,7 @@ export function analyseTestBlock(file: SourceFile, block: FunctionBlock, finding
   const sourceContext = staticContext ?? { source: block.body, codeSource: block.codeBody, startLine: block.startLine };
   analyseAssertionQuality(file, block, body, sourceContext, findings, assertions?.selfComparison);
   analyseMockQuality(file, block, body, findings);
-  analyseGlobalStateMutation(file, block, body, findings);
+  analyseGlobalStateMutation(file, block, findings);
   analyseTestStructureChecks(file, block, assertions?.structureBody ?? body, findings);
 }
 
@@ -339,13 +382,12 @@ function analyseMockQuality(file: SourceFile, block: FunctionBlock, body: string
  * Checks the test body for changes to process or runtime state that other tests may share.
  *
  * @param file - source file used to locate the warning
- * @param block - test block used to anchor and name the warning
- * @param body - masked test body checked for shared-state assignments
+ * @param block - test block used to anchor and name the warning, and whose masked body is checked for assignments
  * @param findings - caller's list that receives the warning when a mutation matches
  * @returns Nothing. On a match, appends a stable test-quality.global-state-mutation warning for the supplied file and block to findings.
  */
-function analyseGlobalStateMutation(file: SourceFile, block: FunctionBlock, body: string, findings: Finding[]): void {
-  if (hasGlobalStateMutation(body)) {
+function analyseGlobalStateMutation(file: SourceFile, block: FunctionBlock, findings: Finding[]): void {
+  if (hasGlobalStateMutation(block)) {
     findings.push(blockFinding({ ruleId: "test-quality.global-state-mutation", message: `Test \`${block.name}\` mutates global process or runtime state.`, file, block, severity: "warning", pillar: "test-quality" }));
   }
 }
@@ -381,7 +423,7 @@ function controlFlowContainsNonFixtureLoop(source: string): boolean {
     if (isFixtureLoop(source, start, segment)) {
       continue;
     }
-    if (isLabeledCaseLoop(segment)) {
+    if (isLabeledCaseLoop(source, start, segment)) {
       continue;
     }
     return true;
@@ -392,13 +434,16 @@ function controlFlowContainsNonFixtureLoop(source: string): boolean {
 /**
  * Checks whether a loop can skip the loop-in-test finding because its recognized assertions identify the failed case.
  * A multiline message can mention the label. A supported expected operand must equal the label name after trimming.
- * A label can be a loop binding or a const whose initializer mentions that binding directly.
+ * A label can be a loop binding, or a value taken from one through `const` declarations and nested `for...of` lists.
  *
+ * @param source - masked test body, read past the segment when a loop without braces spans several lines
+ * @param start - character offset in source where the loop keyword begins
  * @param segment - masked loop text containing the header and body to check
  * @returns True if each recognized chain has a label. False for an unrecognized loop, an unsafe branch, or missing bindings or recognized calls.
  */
-function isLabeledCaseLoop(segment: string): boolean {
-  const parts = loopSegmentParts(segment);
+function isLabeledCaseLoop(source: string, start: number, segment: string): boolean {
+  const hasBodyBrace = controlFlowBodyBraceIndex(segment, 0, -1) !== undefined;
+  const parts = hasBodyBrace ? loopSegmentParts(segment) : bracelessLoopParts(source, start);
   if (!parts) {
     return false;
   }
@@ -417,7 +462,11 @@ function isLabeledCaseLoop(segment: string): boolean {
   if (assertionCalls.length === 0) {
     return false;
   }
-  const labelNames = [...boundNames, ...loopDerivedLocalNames(parts.body, boundNames)];
+  // Only a built-in assertion is known to print these arguments. A project helper may take the case as data and never name it on failure.
+  if (!hasBodyBrace && !assertionCalls.every((call) => /^(?:assert(?:\.[A-Za-z]+)?|expect)\s*[(<]/.test(call))) {
+    return false;
+  }
+  const labelNames = loopDerivedLocalNames(parts.body, boundNames);
   return assertionCalls.every((call) => hasLoopCaseLabel(call, labelNames));
 }
 
@@ -457,23 +506,88 @@ function assertionCallChains(body: string): string[] {
   return calls;
 }
 
+// A `const` declaration or a `for...of` binding: the keyword, the bound name or flat pattern, then `=` or `of`.
+const VALUE_BINDING = /\b(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^{};]*\}|\[[^[\];]*\])(?:\s*:[^=;\n]*|\s*)(=(?![=>])|of\b)\s*/g;
+
 /**
- * Return const-local names whose initializer text in body has a whole-word match from boundNames, for use as assertion labels.
- * Follow one level only; locals derived solely from other derived locals and unmatched declarations are excluded.
+ * Return the names in body whose value comes from the case, for use as assertion labels.
+ * Reads bindings in source order so a label can pass through several steps. A nested list that does not mention the case adds nothing,
+ * because its values alone cannot tell the reader which outer case failed.
  *
- * @param body - masked loop body searched for const declarations
- * @param boundNames - loop-bound identifier names tested against each const initializer
- * @returns Derived local names eligible as assertion labels.
+ * @param body - masked loop body searched for const declarations and nested for-of headers
+ * @param boundNames - names bound by the loop itself
+ * @returns The loop's own names, followed by the local names derived from them.
  */
 function loopDerivedLocalNames(body: string, boundNames: string[]): string[] {
-  const derived: string[] = [];
-  for (const match of body.matchAll(/\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^;\n]+)/g)) {
-    const initializer = match[2] ?? "";
-    if (boundNames.some((name) => new RegExp(`\\b${escapeRegex(name)}\\b`).test(initializer))) {
-      derived.push(match[1] ?? "");
-    }
+  const caseNames = new Set(boundNames);
+  for (const match of body.matchAll(VALUE_BINDING)) {
+    const [text, keyword, pattern = "", operator] = match;
+    const isNestedLoop = operator === "of";
+    if (!isNestedLoop && keyword !== "const") continue;
+    const valueStart = match.index + text.length;
+    const origin = body.slice(valueStart, statementEnd(body, valueStart));
+    // A position or key repeats across cases, so a list of them cannot label the outer one.
+    if (isNestedLoop && /\b(?:entries|keys)\s*\(/.test(origin)) continue;
+    if (mentionsName(origin, caseNames)) patternNames(pattern).forEach((name) => caseNames.add(name));
   }
-  return derived.filter(Boolean);
+  return [...caseNames];
+}
+
+/**
+ * List the local names that a binding creates, leaving out renamed property keys and default values.
+ *
+ * @param pattern - plain name, or one level of object or array destructuring
+ * @returns Names available to the statements after the binding.
+ */
+function patternNames(pattern: string): string[] {
+  const elements = pattern.replace(/^[{[]|[}\]]$/g, "").split(",");
+  return elements.map((element) => element.replace(/=[\s\S]*$/, "").replace(/^[\s\S]*:/, "").replace("...", "").trim()).filter((name) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name));
+}
+
+/**
+ * Check whether an expression uses one of the names as a whole identifier.
+ *
+ * @param expression - masked expression text
+ * @param names - identifiers to look for
+ * @returns True when a name appears.
+ */
+function mentionsName(expression: string, names: ReadonlySet<string>): boolean {
+  return (expression.match(/[A-Za-z0-9_$]+/g) ?? []).some((word) => names.has(word));
+}
+
+/**
+ * Find where a statement or a parenthesized loop list ends, so text after it is never read as part of the value.
+ *
+ * @param source - masked source with balanced delimiters
+ * @param start - offset inside the statement
+ * @returns Offset of the first semicolon, line break or closing delimiter outside nested groups, or the source length.
+ */
+function statementEnd(source: string, start: number): number {
+  let depth = 0;
+  for (let index = start; index < source.length; index += 1) {
+    const character = source[index] ?? "";
+    if ("([{".includes(character)) depth += 1;
+    else if (")]}".includes(character)) depth -= 1;
+    if (depth < 0 || (depth === 0 && (character === ";" || character === "\n"))) return index;
+  }
+  return source.length;
+}
+
+/**
+ * Splits a loop whose body is a single statement on the header's line. The statement itself can continue over several lines.
+ *
+ * @param source - masked test body containing the loop
+ * @param start - character offset in source where the loop keyword begins
+ * @returns Header and body slices, or undefined when the header does not close.
+ */
+function bracelessLoopParts(source: string, start: number): { header: string; body: string } | undefined {
+  const parenIndex = source.indexOf("(", start);
+  const headerCloseIndex = parenIndex === -1 ? undefined : matchingHeaderCloseParen(source, parenIndex);
+  if (headerCloseIndex === undefined) {
+    return undefined;
+  }
+  const bodyStart = headerCloseIndex + 1;
+  return { header: source.slice(start, bodyStart), body: source.slice(bodyStart, statementEnd(source, bodyStart)) };
 }
 
 /**
@@ -505,7 +619,7 @@ function hasLoopCaseLabel(statement: string, boundNames: string[]): boolean {
   const message = argumentsList[isBinaryAssert ? 2 : 1] ?? "";
   const matcher = isExpect ? statement.slice((matchingCloseParen(statement, statement.indexOf("(")) ?? statement.length) + 1) : "";
   const expected = isBinaryAssert ? argumentsList[1] ?? "" : isExpect ? assertionArguments(matcher)[0] ?? "" : "";
-  return boundNames.some((name) => new RegExp(`\\b${escapeRegex(name)}\\b`).test(message) || expected.trim() === name);
+  return boundNames.some((name) => new RegExp(`(?<![\\w$])${escapeRegex(name)}(?![\\w$])`).test(message) || expected.trim() === name);
 }
 
 /**
@@ -848,7 +962,7 @@ function unusedMockVariables(source: string): string[] {
     const name = match[1] ?? "";
     if (name) {
       const escaped = escapeRegex(name);
-      if (countMatches(source, new RegExp(`\\b${escaped}\\b`, "g")) <= 1) {
+      if (countMatches(source, new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`, "g")) <= 1) {
         names.push(name);
       }
     }
@@ -856,13 +970,151 @@ function unusedMockVariables(source: string): string[] {
   return names;
 }
 
+const GLOBAL_STATE_WRITE = /\b(?:process\.env\.\w+|globalThis\.[\w$]+|Date\.now|Math\.random)\s*=(?!=|>)/;
+
 /**
- * Check whether source matches the supported process.env, globalThis, Date.now or Math.random assignment patterns.
- * This textual check does not establish whether state is restored.
- *
- * @param source - masked test body scanned for shared-state assignments
- * @returns True when a supported shared-state assignment pattern matches, used to report possible mutation; false otherwise.
+ * Names the shared setting that a write can change.
+ * @param node - assignment or delete target
+ * @returns The shared property name when the source identifies it.
  */
-function hasGlobalStateMutation(source: string): boolean {
-  return /\bprocess\.env\.[A-Za-z0-9_]+\s*=/.test(source) || /\bglobalThis\.[A-Za-z0-9_$]+\s*=/.test(source) || /\b(?:Date\.now|Math\.random)\s*=/.test(source);
+function stateName(node: Expression): string | undefined {
+  if (!syntax.isPropertyAccessExpression(node)) return undefined;
+  const owner = node.expression;
+  if (syntax.isPropertyAccessExpression(owner) && syntax.isIdentifier(owner.expression) && owner.expression.text === "process" && owner.name.text === "env") return 'process.env.' + node.name.text;
+  if (!syntax.isIdentifier(owner)) return undefined;
+  const name = owner.text + '.' + node.name.text;
+  return owner.text === "globalThis" || ["process.env", "Math.random", "Date.now"].includes(name) ? name : undefined;
+}
+
+/**
+ * Looks only at direct cleanup statements, because a nested function or conditional might never run.
+ * @param body - callback body or finally block
+ * @returns Shared properties explicitly deleted or assigned a saved value.
+ */
+function restoredState(body: Node): Set<string> {
+  const expressions = syntax.isBlock(body)
+    ? body.statements.filter(syntax.isExpressionStatement).map(statement => statement.expression)
+    : [body];
+  return new Set(expressions.map(resetName).filter((name): name is string => name !== undefined));
+}
+
+/**
+ * Identifies the target of a delete or assignment from a saved value.
+ * @param expression - proposed restoration expression
+ * @returns Its known state name, if the expression performs a reset.
+ */
+function resetName(expression: Node): string | undefined {
+  if (syntax.isDeleteExpression(expression)) return stateName(expression.expression);
+  if (!syntax.isBinaryExpression(expression) || expression.operatorToken.kind !== syntax.SyntaxKind.EqualsToken) return undefined;
+  const saved = expression.right;
+  return syntax.isIdentifier(saved) || syntax.isPropertyAccessExpression(saved) || syntax.isElementAccessExpression(saved) ? stateName(expression.left) : undefined;
+}
+
+/**
+ * Identifies the lexical scope where a suite actually registers its hooks.
+ * @param scope - syntax ancestor of a test
+ * @returns The file or suite's direct statements, because a hook registered in a sibling suite cannot protect this test.
+ */
+function suiteStatements(scope: Node): readonly import("typescript").Statement[] {
+  if (syntax.isSourceFile(scope)) return scope.statements;
+  if (!syntax.isBlock(scope) || !syntax.isFunctionLike(scope.parent)) return [];
+  const registration = scope.parent.parent;
+  return syntax.isCallExpression(registration) && /^(?:describe|suite|context)(?:\.(?:only|skip))?$/.test(registration.expression.getText()) ? scope.statements : [];
+}
+
+/**
+ * Searches each enclosing suite because nested tests also run their parent suites' per-test hooks.
+ * @param callback - test function whose registration determines the suite
+ * @returns Names directly reset by a registered afterEach hook.
+ */
+function registeredRestorations(callback: Node): Set<string> {
+  const restored = new Set<string>();
+  for (let scope: Node | undefined = callback.parent; scope; scope = scope.parent) {
+    for (const statement of suiteStatements(scope)) {
+      if (!syntax.isExpressionStatement(statement) || !syntax.isCallExpression(statement.expression)) continue;
+      const call = statement.expression;
+      if (!syntax.isIdentifier(call.expression) || call.expression.text !== "afterEach" || isImportedCalleeShadowed(call, "afterEach")) continue;
+      const hook = call.arguments[0];
+      if (hook && (syntax.isArrowFunction(hook) || syntax.isFunctionExpression(hook))) {
+        for (const name of restoredState(hook.body)) restored.add(name);
+      }
+    }
+  }
+  return restored;
+}
+
+/**
+ * Walks the write's enclosing statements because a finally before an unrelated write cannot restore it.
+ * @param write - assignment in the test
+ * @param name - shared property being assigned
+ * @param callback - test callback that bounds the walk
+ * @param hooks - names restored by per-test hooks
+ * @returns True if this occurrence has a matching cleanup.
+ */
+function writeIsRestored(write: import("typescript").BinaryExpression, name: string, callback: Node, hooks: Set<string>): boolean {
+  /**
+   * Checks a cleanup for an exact property or a saved copy of the environment.
+   * @param names - settings restored at one site
+   * @returns True when cleanup includes this write.
+   */
+  const covers = (names: Set<string>): boolean => names.has(name) || (name.startsWith("process.env.") && names.has("process.env"));
+  if (covers(hooks)) return true;
+  for (let node: Node = write; node !== callback; node = node.parent) {
+    if (syntax.isTryStatement(node.parent) && node.parent.finallyBlock) {
+      const cleanup = node.parent.finallyBlock;
+      const protectedWrite = node === cleanup
+        ? write.parent.parent === cleanup && resetName(write) === name
+        : covers(restoredState(cleanup));
+      if (protectedWrite) return true;
+    }
+    // An assignment immediately followed by try has no intervening statement that could skip its finally.
+    if (syntax.isExpressionStatement(node) && node.expression === write && syntax.isBlock(node.parent)) {
+      const next = node.parent.statements[node.parent.statements.indexOf(node) + 1];
+      if (next && syntax.isTryStatement(next) && next.finallyBlock && covers(restoredState(next.finallyBlock))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks the callback's own assignments against the cleanup that runs for the test.
+ * @param block - test callback and its masked source
+ * @returns True when a shared property assignment lacks a matching per-test restoration.
+ */
+function hasGlobalStateMutation(block: FunctionBlock): boolean {
+  if (!GLOBAL_STATE_WRITE.test(block.codeBody)) return false;
+  const callback = block.callableNode;
+  if (!callback || !(syntax.isArrowFunction(callback) || syntax.isFunctionExpression(callback))) return true;
+  const hooks = registeredRestorations(callback);
+  /**
+   * Stops at the first write that the test leaves behind.
+   * @param node - syntax subtree in the test
+   * @returns True for an unprotected write or undefined to continue the walk.
+   */
+  const unprotected = (node: Node): true | undefined => {
+    if (syntax.isFunctionLike(node) && !runsInsideTest(node)) return undefined;
+    if (syntax.isBinaryExpression(node) && node.operatorToken.kind === syntax.SyntaxKind.EqualsToken) {
+      const name = stateName(node.left);
+      if (name && !writeIsRestored(node, name, callback, hooks)) return true;
+    }
+    return node.forEachChild(unprotected);
+  };
+  return unprotected(callback.body) ?? false;
+}
+
+/**
+ * Identify a nested function whose caller runs it immediately. Merely constructing a generator leaves its body dormant.
+ * @param node - nested function-like syntax
+ * @returns True for a directly invoked function or the executor passed to the built-in Promise constructor.
+ */
+function runsInsideTest(node: Node): boolean {
+  if (!(syntax.isArrowFunction(node) || syntax.isFunctionExpression(node)) || node.asteriskToken) return false;
+  let callable: Node = node;
+  while (syntax.isParenthesizedExpression(callable.parent)) callable = callable.parent;
+  const parent = callable.parent;
+  if (syntax.isCallExpression(parent)) return parent.expression === callable;
+  if (!syntax.isNewExpression(parent) || parent.arguments?.[0] !== callable || !syntax.isIdentifier(parent.expression) || parent.expression.text !== "Promise") return false;
+  const source = parent.getSourceFile();
+  return !isImportedCalleeShadowed(parent, "Promise") && !source.statements.some(statement => statementBindsName(statement, "Promise"))
+    && !importAliases(source).has("Promise");
 }

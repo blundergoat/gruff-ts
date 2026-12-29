@@ -72,7 +72,7 @@ gruff-ts/
 │   ├── sensitive-exclusions.ts    = sensitiveExclusions config section, validator, matcher, and audit counter
 │   ├── source-text.ts             = non-code masking and source-text helpers
 │   ├── text-scans.ts              = tracking-marker summaries, byte lines, and generic text scans
-│   ├── baseline-file.ts           = v3 baseline read/write/apply, 0.5 migration, and unusable-file errors
+│   ├── baseline-file.ts           = v4 baseline read/write/apply, conservative v3 reads, 0.5 migration, and unusable-file errors
 │   ├── baseline-identity.ts       = line-free baseline identity per finding (family finding-identity contract)
 │   ├── baseline-options.ts        = baseline option resolution shared by CLI commands
 │   ├── baseline.ts                = canonical finding order, dedupe, and score-history recording

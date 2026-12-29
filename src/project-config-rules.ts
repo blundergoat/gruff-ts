@@ -2,7 +2,7 @@
 //
 // Flags remote curl/wget install scripts, URL or git dependencies, overly broad runtime ranges, broken bin targets,
 // and disabled TypeScript strict flags while honoring `extends` inheritance and JSONC comments.
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname as dirnamePath, isAbsolute, join } from "node:path";
 import { platform } from "node:process";
 import { isString, objectValue } from "./config-parse.ts";
@@ -191,7 +191,7 @@ function pushUrlDependencyFinding(
   isRuntimeDependency: boolean,
   findings: Finding[],
 ): void {
-  if (!isUrlDependency(versionSpec)) {
+  if (!isUrlDependency(versionSpec) || isProjectFolder(file, versionSpec)) {
     return;
   }
   findings.push(
@@ -431,6 +431,10 @@ function packageBinFinding(input: PackageBinFindingInput): Finding {
  * @returns Nothing. Appends one finding per checked flag that is neither true nor omitted with extends.
  */
 function analyseTsconfigJson(file: ConfigSourceFile, source: string, tsconfigData: Record<string, unknown>, findings: Finding[]): void {
+  // A solution file compiles nothing itself. Each project it references sets its own flags.
+  if (Array.isArray(tsconfigData.files) && tsconfigData.files.length === 0 && tsconfigData.include === undefined && Array.isArray(tsconfigData.references)) {
+    return;
+  }
   const compilerOptions = objectValue(tsconfigData.compilerOptions) ?? {};
   const hasExtends = typeof tsconfigData.extends === "string" || Array.isArray(tsconfigData.extends);
   const checks: Array<[string, string, string]> = [
@@ -445,6 +449,9 @@ function analyseTsconfigJson(file: ConfigSourceFile, source: string, tsconfigDat
     }
     // Skip an omitted flag with extends because the unresolved base config may already enable it.
     if (optionValue === undefined && hasExtends) {
+      continue;
+    }
+    if (optionValue === undefined && optionName === "strict" && isStrictByDefault(file)) {
       continue;
     }
     findings.push(
@@ -491,6 +498,93 @@ function tsconfigFinding(input: TsconfigFindingInput): Finding {
     remediation: `Set compilerOptions.${input.optionName} to true unless a documented migration blocker exists.`,
     metadata: { optionName: input.optionName, currentValue: input.currentValue },
   });
+}
+
+/**
+ * Checks whether the project asks for TypeScript 6 or later, where an omitted `strict` means on.
+ * Climbs from the config's folder to the scan root and trusts the first package.json that names a TypeScript version.
+ *
+ * @param file - tsconfig whose location decides which package.json applies
+ * @returns True for a declared major version of 6 or more, and false when it is lower, unreadable or not declared.
+ */
+function isStrictByDefault(file: ConfigSourceFile): boolean {
+  for (const manifest of manifestsAbove(file)) {
+    for (const section of ["devDependencies", "dependencies", "peerDependencies"]) {
+      const major = /\d+/.exec(String(objectValue(manifest[section])?.typescript ?? ""))?.[0];
+      if (major !== undefined) {
+        return Number(major) >= 6;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether Node loads a script as an ES module, where reading a class before its file has loaded stops the program.
+ *
+ * @param file - script whose extension or nearest package.json decides the module format
+ * @param known - manifests that this analysis already looked for, by folder. New ones are added.
+ * @returns True for `.mts` and `.mjs`, and for a plain extension when that package.json says `"type": "module"`.
+ */
+export function isEsModule(file: ConfigSourceFile, known: Map<string, Record<string, unknown> | undefined>): boolean {
+  const format = /\.([cm])[jt]sx?$/i.exec(file.displayPath)?.[1]?.toLowerCase();
+  return format === undefined ? manifestsAbove(file, known)[0]?.type === "module" : format === "m";
+}
+
+/**
+ * Reads the manifests that can apply to a file, from its own folder up to the scan root.
+ *
+ * @param file - project file to start from
+ * @param known - manifests already looked for, by folder. New ones are added, with `undefined` for a folder without one.
+ * @returns Parsed package.json objects, nearest first, without folders that have no readable one.
+ */
+function manifestsAbove(file: ConfigSourceFile, known = new Map<string, Record<string, unknown> | undefined>()): Record<string, unknown>[] {
+  const manifests: Record<string, unknown>[] = [];
+  let directory = dirnamePath(file.absolutePath);
+  for (let level = file.displayPath.split("/").length; level > 0; level -= 1) {
+    if (!known.has(directory)) {
+      known.set(directory, readManifest(directory));
+    }
+    const manifest = known.get(directory);
+    if (manifest !== undefined) {
+      manifests.push(manifest);
+    }
+    directory = dirnamePath(directory);
+  }
+  return manifests;
+}
+
+/**
+ * Checks for a `file:` spec that points at a folder of the scanned project, so installing it fetches nothing from outside.
+ * An archive stays reportable, because a review cannot read what it installs.
+ *
+ * @param file - package.json that declares the dependency
+ * @param versionSpec - version text of the dependency
+ * @returns True for a relative folder that stays inside the scan root.
+ */
+function isProjectFolder(file: ConfigSourceFile, versionSpec: string): boolean {
+  const target = /^file:(.+)$/i.exec(versionSpec)?.[1];
+  // npm reads `~/` as the home folder of whoever installs.
+  if (target === undefined || isAbsolute(target) || /^~\/|\.(?:tgz|tar|gz|zip)$/i.test(target)) {
+    return false;
+  }
+  return !/^\.\.(?:[\\/]|$)/.test(join(dirnamePath(file.displayPath), target));
+}
+
+/**
+ * Reads a folder's package.json for a check that can do without it.
+ *
+ * @param directory - absolute folder path to look in
+ * @returns Parsed manifest, or `undefined` when the folder has none, it is not a regular file, or it cannot be read as a JSON object.
+ */
+export function readManifest(directory: string): Record<string, unknown> | undefined {
+  try {
+    const path = join(directory, "package.json");
+    // Git can store a link to a device or a pipe, and reading one may never end.
+    return statSync(path).isFile() ? parseJsonObject(readFileSync(path, "utf8")) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

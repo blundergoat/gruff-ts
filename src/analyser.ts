@@ -7,7 +7,7 @@ import { readFileSync, statSync } from "node:fs";
 import { cwd } from "node:process";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { recordHistory, sortedUniqueFindings } from "./baseline.ts";
-import { declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
+import { classFieldSpans, declarationPositionFromSpans, findingIdentities, type DeclarationSpan } from "./baseline-identity.ts";
 import { scanFilesWithWorkers, type FileScanMessage } from "./file-scan-workers.ts";
 import { applyBaselineOptions, type BaselineApplication } from "./baseline-options.ts";
 import { CHANGED_REGION_DIAGNOSTIC_TYPE, ChangedRegionError, changedRegionScope, filterChangedFindings, filterScopedDiagnostics, refuseLinksLeavingProject, type ChangedRegionScope } from "./changed-regions.ts";
@@ -39,21 +39,13 @@ import { analyseGithubActionsRules } from "./github-actions-rules.ts";
 import { analyseProjectConfigRules } from "./project-config-rules.ts";
 import { BUILT_IN_PROFILES } from "./profiles.ts";
 import { ruleDescriptors } from "./rules.ts";
+import { failedSourcePaths } from "./scan-coverage.ts";
 import { scoreReport, summarize } from "./scoring.ts";
 import { isExecutionRequested } from "./selectors.ts";
 import { analyseSensitiveData } from "./sensitive-data-rules.ts";
 import { maskDecorators, parseScript, type ParsedScript } from "./parsed-script.ts";
 import { maskNonCode } from "./source-text.ts";
-import type { AnalysisOptions, AnalysisReport, Config, Finding, OutputFormat, Pillar, RunDiagnostic, ScanSurfaceNote, SkippedPath, SuppressedFinding, SuppressionSummary } from "./types.ts";
-
-// Both reports must use the same primary scan so the hook can match each finding in the edit to its review status.
-// The comparison report can also include project findings on unchanged files.
-export interface HookAnalysisReports {
-  currentReport: AnalysisReport;
-  scopedReport: AnalysisReport;
-  /** Production paths needed to reconstruct a concentration finding in the prior Git tree. */
-  concentrationPaths?: string[];
-}
+import type { AnalysisOptions, AnalysisReport, Config, Finding, HookAnalysisReports, OutputFormat, Pillar, RunDiagnostic, ScanSurfaceNote, SkippedPath, SuppressedFinding, SuppressionSummary } from "./types.ts";
 
 /**
  * Build a report for an `analyse`, `summary`, or `report` request.
@@ -66,29 +58,26 @@ export interface HookAnalysisReports {
 export function analyse(requestedOptions: AnalysisOptions): AnalysisReport {
   const options = targetsFromLaunchDirectory(requestedOptions);
   const projectRoot = projectRootFromTargets(options.paths);
+  if (options.generateBaseline && [options.diff, options.diffPatch, options.since, options.changedRanges].some((value) => value !== undefined)) {
+    return failedRunReport(projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, "--generate-baseline cannot be used with a changed-line run. Run a full scan to save reviews.");
+  }
   const config = loadConfig(projectRoot, options);
   let changedScope: ChangedRegionScope | undefined;
   let preparation: AnalysisPreparation;
   try {
     changedScope = changedRegionScope(options, projectRoot, config.ignoredPaths);
-    // A baseline covers every requested file, so discovery must validate their paths even when the report only shows the diff.
-    preparation = prepareAnalysis(options, projectRoot, config, options.generateBaseline ? undefined : changedScope);
+    preparation = prepareAnalysis(options, projectRoot, config, changedScope);
     refuseLinksLeavingProject(preparation.discovery.files, options, projectRoot, changedScope);
   } catch (error) {
     // A typo in `--changed-ranges` or a missing Git ref can be reported as an invalid scan before writing a baseline.
-    if (!(error instanceof ChangedRegionError)) {
-      throw error;
-    }
+    if (!(error instanceof ChangedRegionError)) throw error;
     return failedRunReport(projectRoot, options.format, CHANGED_REGION_DIAGNOSTIC_TYPE, error.message);
   }
   const scoped = narrowPreparationForDiff(preparation, changedScope);
-  const run = options.generateBaseline
-    ? completeAnalysis(preparation, options, "diagnose", changedScope, true)
-    : completeAnalysis(scoped.preparation, options, "diagnose", changedScope, true, scoped.narrowed);
+  const run = completeAnalysis(scoped.preparation, options, "diagnose", changedScope, true, scoped.narrowed);
   const changedResult = filterChangedFindings(run.baselineResult.findings, changedScope, run.scanned.sources);
 
-  // Generation uses the full scan, so errors anywhere in that scan must stay visible.
-  const diagnostics = options.generateBaseline ? run.diagnostics : filterScopedDiagnostics(run.diagnostics, changedScope);
+  const diagnostics = filterScopedDiagnostics(run.diagnostics, changedScope);
   const suppressedFindings = filterChangedSuppressedFindings(run.suppressedFindings, changedScope, run.scanned.sources);
   const baseline = run.baselineResult.baseline;
   // When a baseline was applied, `--fail-on-new` counts only unreviewed findings that remain in the requested scope.
@@ -165,7 +154,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
   const currentReport = reportFromRun(run, currentOptions, run.baselineResult);
   // An unscoped hook presents the same findings it uses for baseline comparison.
   if (!hasChangedRegion) {
-    return { currentReport, scopedReport: currentReport };
+    return { currentReport, scopedReport: currentReport, declarationSpans: run.scanned.declarationSpans };
   }
   const scopedChangedResult = filterChangedFindings(run.baselineResult.findings, changedScope, run.scanned.sources);
   const scopedSuppressedFindings = filterChangedSuppressedFindings(run.suppressedFindings, changedScope, run.scanned.sources);
@@ -181,7 +170,7 @@ export function analyseHookReports(currentOptions: AnalysisOptions, scopedOption
     { ...run.baselineResult, findings: scopedChangedResult.findings },
     scopedChangedResult.suppressedCount,
   );
-  const views: HookAnalysisReports = { currentReport, scopedReport };
+  const views: HookAnalysisReports = { currentReport, scopedReport, declarationSpans: run.scanned.declarationSpans, introducedFiles: changedScope?.introducedFiles };
   if (hasPriorBase && currentReport.findings.some((finding) => finding.ruleId === LARGE_MODULE_CONCENTRATION_RULE_ID)) {
     // Reconstructing a module's prior share requires the line counts of its peers, including files with no findings.
     const projectDiscovery = diffScoped.narrowed && currentOptions.paths.length
@@ -352,7 +341,7 @@ export function targetsFromLaunchDirectory(options: AnalysisOptions): AnalysisOp
     paths: options.paths.length === 0 ? [launchDirectory] : options.paths.map((path) => resolve(launchDirectory, path)),
     ...(anchoredProfile !== undefined ? { profile: anchoredProfile } : {}),
     ...(options.baseline ? { baseline: fromRoot(options.baseline) } : {}),
-    ...(options.generateBaseline ? { generateBaseline: fromRoot(options.generateBaseline) } : {}),
+    ...(options.generateBaseline && !options.isDefaultBaselineDestination ? { generateBaseline: fromRoot(options.generateBaseline) } : {}),
     ...(options.migrateBaseline ? { migrateBaseline: fromRoot(options.migrateBaseline) } : {}),
     ...(options.historyFile ? { historyFile: fromRoot(options.historyFile) } : {}),
   };
@@ -446,7 +435,7 @@ function completeAnalysis(
     && !scanned.notes.some((note) => note.noteType === "non-text-file");
   const baselineResult = options.generateBaseline && scanInvalid
     ? { findings: inline.findings, diagnostics: [] }
-    : applyBaselineOptions(projectRoot, options, inline.findings, spans, unusableBaseline, sourcesComplete);
+    : applyBaselineOptions(projectRoot, options, inline.findings, spans, unusableBaseline, sourcesComplete, { ...preparation, unreadablePaths: scanned.unreadablePaths, analyse });
   // A baseline collision records a non-fatal diagnostic and leaves every finding with that identity visible.
   diagnostics.push(...baselineResult.diagnostics);
   const notes = [...discovery.notes, ...scanned.notes];
@@ -470,6 +459,8 @@ function completeAnalysis(
 function reportFromRun(run: AnalysisRun, options: AnalysisOptions, baselineResult: BaselineApplication, suppressedCount?: number): AnalysisReport {
   const findings = baselineResult.findings;
   const scanned = run.discovery.files.map((file) => file.displayPath).filter((path) => !run.scanned.unreadablePaths.has(path));
+  const failed = failedSourcePaths(run.diagnostics);
+  const gradedScripts = scanned.filter((path) => run.scanned.evaluatedPaths.has(path) && !failed.has(path));
   return {
     schemaVersion: "gruff.analysis.v3",
     tool: { name: "gruff-ts", version: VERSION },
@@ -500,7 +491,7 @@ function reportFromRun(run: AnalysisRun, options: AnalysisOptions, baselineResul
     findings,
     ...(suppressedCount === undefined ? {} : { suppressedCount }),
     // Score uses evaluated script files. The analysed file count also includes text assets that received raw-text checks.
-    score: scoreReport(findings, scanned.filter((path) => run.scanned.evaluatedPaths.has(path)).length, run.evaluatedPillars),
+    score: scoreReport(findings.filter((finding) => !failed.has(finding.filePath)), gradedScripts.length, run.evaluatedPillars),
     ...(baselineResult.baseline ? { baseline: baselineResult.baseline } : {}),
   };
 }
@@ -861,7 +852,7 @@ function withBaselineIdentities(findings: Finding[], spansByFile: Map<string, De
   return findings.map((finding, index) => {
     const named = identities[index];
     // Publishing the subject beside the identity is what lets the hook state the ordinal instead of re-deriving it.
-    return named === undefined ? finding : { ...finding, baselineIdentity: named.identity, baselineSubject: named.subject };
+    return named === undefined ? finding : { ...finding, baselineIdentity: named.identity, baselineSubject: named.subject, baselineRankMoved: named.rankMoved };
   });
 }
 
@@ -871,13 +862,13 @@ function withBaselineIdentities(findings: Finding[], spansByFile: Map<string, De
  *
  * @param source - raw UTF-8 source text of the script
  * @param parsed - shared parsed syntax tree for the script
- * @returns Declaration spans covering named functions, methods, callable bindings, and measured-only inline callables.
+ * @returns Declaration spans covering named functions, methods, callable bindings, class-field functions, and measured-only inline callables.
  */
 function fileDeclarationSpans(source: string, parsed: ParsedScript): DeclarationSpan[] {
   const blocks = functionBlocks(source, source, parsed);
   // Keep positions for measured inline functions too, so two functions named `<iife>` can have separate baseline entries.
   const measuredOnly = measuredOnlyFunctionBlocks(source, maskNonCode(source), parsed);
-  return keepColumnsOnSharedLines([...blocks, ...measuredOnly].map((block) => blockDeclarationSpan(block, parsed)));
+  return keepColumnsOnSharedLines([...blocks, ...measuredOnly].map((block) => blockDeclarationSpan(block, parsed)).concat(classFieldSpans(parsed.sourceFile, parsed)));
 }
 
 /**
@@ -912,7 +903,7 @@ function keepColumnsOnSharedLines(spans: DeclarationSpan[]): DeclarationSpan[] {
  *
  * @param block - discovered function or callable block; when `callableNode` is absent, only line bounds are returned
  * @param parsed - shared parsed syntax tree owning the block's AST offsets
- * @returns Declaration span with line bounds, plus 1-based start/end columns when `callableNode` is present.
+ * @returns Declaration span with line bounds, plus 1-based start/end columns and any name line when `callableNode` is present.
  */
 function blockDeclarationSpan(block: FunctionBlock, parsed: ParsedScript): DeclarationSpan {
   const endLine = block.startLine + block.lineCount - 1;
@@ -924,6 +915,9 @@ function blockDeclarationSpan(block: FunctionBlock, parsed: ParsedScript): Decla
   const anchorNode = declarationAnchorNode(block.callableNode);
   const startPos = parsed.sourceFile.getLineAndCharacterOfPosition(anchorNode.getStart(parsed.sourceFile));
   const endPos = parsed.sourceFile.getLineAndCharacterOfPosition(block.callableNode.getEnd());
+  // Record the name's line so a comment written below a decorator still counts as this function's comment.
+  const nameNode = (anchorNode as { name?: import("typescript").Node }).name;
+  if (nameNode) span.nameLine = parsed.sourceFile.getLineAndCharacterOfPosition(nameNode.getStart(parsed.sourceFile)).line + 1;
   // Preserve column precision when the declaration starts on the span's own opening line; leading JSDoc/decorators begin at column 1.
   span.startColumn = startPos.line + 1 === block.startLine ? startPos.character + 1 : 1;
   // Record the end column only when the syntax node ends on the block's last line, so a mismatch never narrows the span.
@@ -992,8 +986,8 @@ function analyseSource(file: SourceFile, source: string, config: Config, isWithi
   const findings: Finding[] = [];
   // Size and documentation rules share one comment scan so code-only line counts do not add a second pass.
   const needsDocLinks = ruleEnabled(config, "waste.unused-import") && (source.includes("{@link") || source.includes("@see"));
-  const needsCastComments = isWithinDeepScanBudget && ruleEnabled(config, "modernisation.double-cast");
-  const comments = file.isScript && (needsCastComments || needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
+  const needsSafetyComments = isWithinDeepScanBudget && isAnyRuleEnabled(config, ["modernisation.double-cast", "modernisation.ts-comment-without-rationale"]);
+  const comments = file.isScript && (needsSafetyComments || needsDocLinks || ruleEnabled(config, "size.file-length") || isAnyRuleEnabled(config, COMMENT_QUALITY_RULE_IDS)) ? commentRecords(source) : [];
   analyseTextRules(file, source, comments, config, findings, parsed);
   if (file.isScript && isWithinDeepScanBudget) {
     analyseTypeScriptRules(file, source, comments, config, findings, parsed);
@@ -1519,7 +1513,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
     runRulePass(config, "security.plaintext-transport-literal", () => analysePlaintextTransport(file, parsed.sourceFile, findings));
     runRulePass(config, "security.timing-safe-comparison", () => analyseTimingSafeComparison(file, parsed.sourceFile, findings));
   }
-  runRulePass(config, "waste.unreachable-code", () => analyseUnreachable(file, codeSource, findings));
+  runRulePass(config, "waste.unreachable-code", () => analyseUnreachable(file, findings, parsed));
   // Without a parse, skip docblock checks because they need reliable callable signatures.
   runRuleGroupPass(config, DOCBLOCK_RULE_IDS, () => {
     if (parsed) {
@@ -1587,8 +1581,9 @@ function analyseBlocks(file: SourceFile, source: string, codeSource: string, blo
   const shouldAnalyseParameterNaming = isAnyRuleEnabled(config, PARAMETER_NAMING_RULE_IDS);
   const shouldAnalyseTestQuality = isAnyRuleEnabled(config, TEST_QUALITY_RULE_IDS);
   const variantFindings: Finding[] = [];
-  const assertions = parsed && source.includes("vitest") && isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"])
-    ? analyseVitestRegistrations(file, parsed.sourceFile, codeSource, variantFindings, blocks)
+  const checkDiscarded = ruleEnabled(config, "test-quality.discarded-check");
+  const assertions = parsed && source.includes("vitest") && (checkDiscarded || isAnyRuleEnabled(config, ["test-quality.loop-in-test", "test-quality.trivial-assertion"]))
+    ? analyseVitestRegistrations(file, parsed.sourceFile, codeSource, variantFindings, blocks, checkDiscarded)
     : undefined;
   for (const block of blocks) {
     let context: BlockRuleContext | undefined;

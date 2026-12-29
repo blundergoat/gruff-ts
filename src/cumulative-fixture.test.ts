@@ -76,7 +76,7 @@ const expandedRuleIds = new Set([
 
 test("cumulative expanded fixture covers every new rule with unique fingerprints", () => {
   // Enable the opt-in comment rules explicitly so default profile changes cannot remove this fixture's coverage.
-  const report = analyseProject(cumulativeExpandedFixtureFiles(), withDefaultOffRulesOn({ config: { rules: { "docs.missing-side-effect-doc": { enabled: true }, "docs.missing-invariant-doc": { enabled: true }, "waste.swallowed-catch": { enabled: true } } } }));
+  const report = analyseProject(cumulativeExpandedFixtureFiles(), withDefaultOffRulesOn({ config: { rules: { "docs.missing-side-effect-doc": { enabled: true }, "docs.missing-invariant-doc": { enabled: true }, "docs.missing-why-for-complex-code": { enabled: true }, "waste.swallowed-catch": { enabled: true } } } }));
   const ruleIds = new Set(report.findings.map((finding) => finding.ruleId));
   expandedRuleIds.forEach((ruleId: string) => {
     assert.equal(ruleIds.has(ruleId), true, `expected ${ruleId}`);
@@ -247,7 +247,7 @@ function redundantResult(): string {
   return calculatedResult;
 }
 
-/** Saves widget output. */
+/** Handles widget output. */
 function persistWidgetOutput(path: string): void {
   writeFileSync(path, "ok");
 }

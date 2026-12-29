@@ -366,6 +366,17 @@ test("a file nested too deeply to analyse reports a parse-error, not a read-erro
   assert.match(report.diagnostics[0]?.message ?? "", /^Source nests too deeply to analyse: RangeError: Maximum call stack size exceeded/);
 });
 
+test("a recoverable syntax error contributes neither a file nor a finding to the grade", () => {
+  const files = { "good.ts": "export function total(value: number) { return value + 1; }\n" };
+  const execution = { securityProfile: false, includeRules: ["docs.missing-exported-function-doc"], excludeRules: [], includePillars: [], excludePillars: [] };
+  const good = analyseProject(files, { execution });
+  const partial = analyseProject({ ...files, "broken.ts": "export function broken( {\n" }, { execution });
+  assert.ok(partial.diagnostics.some((issue) => issue.diagnosticType === "parse-error" && issue.filePath === "broken.ts"));
+  assert.ok(partial.findings.some((finding) => finding.filePath === "broken.ts"));
+  assert.equal(partial.score.evaluatedFiles, 1);
+  assert.deepEqual(partial.score.composite, good.score.composite);
+});
+
 // Permission bits do not stop Windows or root from reading a file, so the read cannot be made to fail there.
 // Node defines getuid only on POSIX, so it is reached through the global process instead of a named import that Windows would reject.
 test("a file that cannot be read still reports a read-error", { skip: platform === "win32" || process.getuid?.() === 0 }, () => {

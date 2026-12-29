@@ -1,7 +1,7 @@
 // Shared low-level finding factories and string utilities used across every rule pass. Kept as
 // a leaf module (no rule-specific imports) so block/line/comment/project rule modules can depend
 // on it without forming a cycle.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { basename } from "node:path";
 import { ruleSeverity } from "./config.ts";
 import type { SourceFile } from "./discovery.ts";
@@ -232,6 +232,43 @@ export function changedFiles(mode: string): Set<string> {
  */
 function gitPathSet(args: string[]): Set<string> {
   return new Set(execFileSync("git", args, { encoding: "utf8" }).split(/\r?\n/).filter(Boolean).map((line) => line.replaceAll("\\", "/")));
+}
+
+/**
+ * Spawns `git diff` to list the files with an unresolved merge conflict. Editing a file does not resolve it; only `git add` or `git rm` does.
+ *
+ * @param projectRoot - Directory passed to Git, which the listed paths are relative to.
+ * @returns Conflicted paths under projectRoot. Empty when no merge is unfinished, or when Git cannot run there: reading the diff then says why.
+ */
+export function conflictedFiles(projectRoot: string): Set<string> {
+  const listing = spawnSync("git", ["diff", "--name-only", "--diff-filter=U", "--relative", "-z"], { cwd: projectRoot, encoding: "utf8", maxBuffer: Infinity });
+  return new Set(listing.status === 0 ? listing.stdout.split("\0").filter(Boolean) : []);
+}
+
+/**
+ * Builds the Git arguments that select the scan folder without the given files.
+ *
+ * @param files - Files to leave out, relative to the folder Git runs in. Empty leaves out nothing.
+ * @returns The `--` separator, the folder and one exclusion for each file.
+ */
+export function pathsWithout(files: Set<string>): string[] {
+  return ["--", ".", ...[...files].map((file) => `:(exclude,literal)${file}`)];
+}
+
+/**
+ * Spawns `git rev-parse` to check whether `HEAD` exists so `working-tree` can diff against `HEAD` instead of merging index coordinates.
+ *
+ * @param projectRoot - Directory passed to Git when verifying `HEAD`.
+ * @returns True when `HEAD` resolves to a commit; false in a freshly initialized repository with an unborn `HEAD` or outside a repo.
+ */
+export function hasGitHead(projectRoot: string): boolean {
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: projectRoot, stdio: ["ignore", "ignore", "ignore"] });
+    return true;
+  } catch {
+    // For example, a brand-new repository after `git init` has staged files but no initial commit yet, so `HEAD` does not exist.
+    return false;
+  }
 }
 
 /**

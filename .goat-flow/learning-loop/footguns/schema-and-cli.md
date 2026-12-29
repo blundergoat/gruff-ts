@@ -1,6 +1,6 @@
 ---
 category: schema-and-cli
-last_reviewed: 2026-12-20
+last_reviewed: 2026-12-25
 ---
 
 # Schema + CLI surface footguns
@@ -47,11 +47,9 @@ Third occurrence, 2026-08-11, in two shapes the 2026-08-08 sweep did not cover. 
 **Status:** active | **Created:** 2026-05-27 | **Evidence:** OBSERVED
 **Evidence context:** PR #4 review, Codex P1.
 
-`readExistingPreservedConfig` (`src/init-config.ts`, search: `function readExistingPreservedConfig`) originally called `loadConfig` to recover `paths.ignore` and `minimumSeverity` from the existing file before `init --force` regenerates it. `loadConfig` runs `applySchemaVersionConfig` (`src/config.ts`, search: `function applySchemaVersionConfig`), which throws `ConfigLoadError` on any config without `schemaVersion: gruff-ts.config.v0.1` - exactly the shape of every pre-0.1.2 config in the wild. The `try { ... } catch { return EMPTY }` swallowed the throw and the regenerated file lost the user's curated entries. The CHANGELOG simultaneously promised "init --force preserves … paths.ignore"; the implementation delivered the opposite for the migration cohort.
+**Prevention:** In `src/init-config.ts` (search: `function readOverrides`), supply the current schema version only when it is missing. Validate the resulting settings and stop on errors. See `src/init-config.test.ts` (search: `preserves paths.ignore from a pre-schemaVersion config`).
 
-The fix splits the readers: `src/config-preservation.ts` (search: `extractPreservedConfigFields`) reads the preserved fields permissively (no schemaVersion gate, malformed entries dropped silently) for the migration handoff. The analyser load path still uses the strict validator so misconfigurations surface in context at the next run.
-
-When introducing a strict validator for a new required field, audit every code path that reads existing config for purposes OTHER than running the analyser - preservation, diff, dry-run, doc generation. Each one needs a permissive reader that bypasses the new gate, because "no migration shim" is a contract for the analyser load path, not for tools that translate the user's old config into a new shape. Tests: `init-config.test.ts`, search: `preserves paths.ignore from a pre-schemaVersion config`.
+The original migration path called the strict loader on files predating `schemaVersion`. It caught the rejection and returned empty settings, which silently erased curated ignore paths on `init --force`. The reader in `src/config-preservation.ts` (search: `extractPreservedConfigFields`) keeps the whole document. An earlier refresh copied only recognised gates from a legacy `minimumSeverity` map and silently lost `analyse: error` when `failOn` also contained `report: warning`. Reuse `src/migrate-config.ts` (search: `function hasLegacyCommandGate`) to reject conflicting maps. Validate the entire legacy map after renaming it.
 
 ## Footgun: catching only ConfigLoadError lets raw IO/parse errors escape the formatted error path
 
@@ -66,9 +64,9 @@ Standing rule for any new CLI surface that wraps user input: rewrap raw producer
 
 ## Footgun: schema version strings are public contract
 
-**Status:** active | **Created:** 2026-05-10 | **Updated:** 2026-05-30 | **Evidence:** OBSERVED
+**Status:** active | **Created:** 2026-05-10 | **Updated:** 2026-12-28 | **Evidence:** OBSERVED
 
-Three string literals are part of the public output contract: `gruff.analysis.v3` (`src/types.ts`, search: `schemaVersion: "gruff.analysis.v3";`), `gruff.baseline.v3` (`src/baseline-file.ts`, search: `export const BASELINE_SCHEMA_VERSION`), and `gruff.hotspot.v1` (`src/report-renderers.ts`, search: `schemaVersion: "gruff.hotspot.v1"`). The `analysis` schema bumped v1->v2 in 0.2.0 and is now v3; `baseline` is now v3, and the old v1 string survives only as `LEGACY_BASELINE_SCHEMA_VERSION`, which is refused with a pointer to `--migrate-baseline`. Downstream consumers (CI integrations, baseline files already on disk) match on these strings exactly. `applyBaseline` throws `unsupported baseline schema` (`src/baseline-file.ts`, search: `unsupported baseline schema`) on any other version, so bumping the baseline version invalidates every existing `gruff-baseline.json` in users' repos unless a migration path ships with it. Bump only when the user explicitly asks AND a migration story is in place.
+Three string literals are part of the public output contract: `gruff.analysis.v3` (`src/types.ts`, search: `schemaVersion: "gruff.analysis.v3";`), `gruff.baseline.v4` (`src/baseline-file.ts`, search: `export const BASELINE_SCHEMA_VERSION`), and `gruff.hotspot.v1` (`src/report-renderers.ts`, search: `schemaVersion: "gruff.hotspot.v1"`). The `analysis` schema bumped v1->v2 in 0.2.0 and is now v3; `baseline` moved from v3 to v4 in 0.9.0. TypeScript v3 files stay readable (same file, search: `const PREVIOUS_BASELINE_SCHEMA_VERSION`) but are never replaced, even with `--force`. The old v1 string survives only as `LEGACY_BASELINE_SCHEMA_VERSION`, which is refused with a pointer to `--migrate-baseline`. Downstream consumers (CI integrations, baseline files already on disk) match on these strings exactly. `applyBaseline` throws `unsupported baseline schema` (`src/baseline-file.ts`, search: `unsupported baseline schema`) on any other version, so bumping the baseline version invalidates every existing `gruff-baseline.json` in users' repos unless a migration path ships with it. Bump only when the user explicitly asks AND a migration story is in place.
 
 ## Footgun: `exitFor` returns 2 on any run-invalidating diagnostic, regardless of `--fail-on`
 
@@ -92,7 +90,9 @@ Three string literals are part of the public output contract: `gruff.analysis.v3
 
 **Status:** active | **Created:** 2026-05-24 | **Evidence:** OBSERVED
 
-`writeDefaultConfig` (`src/init-config.ts`, search: `function writeDefaultConfig`) overwrites `.gruff-ts.yaml` with the registry-derived default whenever `--force` is set. As of 2026-05-24 the function preserves the existing `paths.ignore` block (via `readExistingIgnoredPaths`, search: `function readExistingIgnoredPaths`) - reading it from whichever supported config exists (precedence-aware via `existingConfigPath`, search: `existingConfigPath !== undefined ? readExistingIgnoredPaths`) so non-canonical `.gruff.yaml`/`.yml`/`.json` incumbents also keep their entries - but **everything else is still clobbered**: `allowlists.acceptedAbbreviations` custom entries, any per-rule `threshold`/`severity`/`options` tuning, disabled rules, and so on revert to the rendered defaults. A real incident in 2026-05 dropped a project's curated `paths.ignore` (`.agents/**`, `.claude/**`, `.codex/**`, `.github/**`, `.goat-flow/**`, `fixtures/**`) when init was rerun without `--force` protections; the regression was only noticed after the commit had been pushed. When editing the init flow: NEVER add a new regenerated section without either (a) reading the existing value and preserving it, or (b) writing a loud stderr warning that lists what is about to be lost. When asked to regenerate the config in a real project: review the diff before committing - `git diff -- .gruff-ts.yaml` is the only thing standing between the user and a silent customisation loss.
+**Prevention:** Check the selected config even when its name differs from the target. Preserve local settings and verify the rendered YAML before overwriting. In `src/init-config.ts` (search: `function writeDefaultConfig`), a failed comparison stops the write. Review the removed settings reported by `--force`. An explicit choice equal to today's default will follow future changes once removed.
+
+A May 2026 refresh dropped a project's curated `paths.ignore` entries, including `fixtures/**` and the agent directories. Exercise `src/init-config.test.ts` (search: `preserves paths.ignore from a non-canonical supported config`) and the same file (search: `lists redundant defaults and keeps explicit rule and project settings`) when changing the generator.
 
 ## Footgun: rule count and scanned-file-types are mirrored across many docs with no consistency test
 
@@ -233,4 +233,9 @@ The interactive-init prompt originally tested only stdin and stderr, so `gruff-t
 **Status:** resolved | **Created:** 2026-06-11 | **Evidence:** ACTUAL_MEASURED
 **Evidence context:** runtime reproduction plus regression test.
 
-`keysFromDiffBase` (`src/hook-contract.ts`, search: `function keysFromDiffBase`), reached through `hookDiffBaseIdentities`, replays the base ref inside a temp tree built only from materialized paths. It originally materialized just current finding anchor paths, so a multi-file finding (`design.circular-import` anchors one SCC member) could not be reconstructed at the base whenever the other members anchored no findings: the base scan saw a partial import graph, the cycle identity never entered the base set, and a pre-existing cycle was reported as new - false blame in the agent hook. Resolved 2026-06-11 by materializing `metadata.files` members alongside anchors (search: `findingBasePaths`); regression pinned in `src/hook-contract.test.ts` (search: `materializes SCC members`). When adding any finding whose stable identity depends on files beyond its anchor, extend `findingBasePaths` - a partial replay silently breaks the new-only comparison, and a member missing at the base ref is the correct "this cycle is new" signal, not an error.
+`keysFromDiffBase` (`src/hook-contract.ts`, search: `function keysFromDiffBase`), reached through `hookDiffBaseIdentities`, replays the base ref inside a temp tree built only from materialized paths. When a finding depends on a file outside that tree, the base scan misses it, and the hook blames the edit for a pre-existing finding. `design.circular-import` has hit this twice:
+
+- **Members, 2026-06-11.** The tree held only finding anchors, so the base scan saw a partial import graph. Resolved by materializing the `metadata.files` members too; pinned in `src/hook-contract.test.ts` (search: `materializes SCC members`).
+- **Manifest, 2026-12-25.** The tree held no `package.json`, which decides whether a member is an ES module. In an ES module, a decorated property can close a cycle that CommonJS leaves open, so the base scan found none. Resolved by materializing every `package.json` above the members; pinned in `src/changed-region-contract.test.ts` (search: `keeps an old entity cycle suppressed in an ES module project`).
+
+When a rule starts to read any file beyond its anchor, add that file to `findingBasePaths` (search: `function findingBasePaths`). A member missing at the base ref is the correct "this cycle is new" signal, not an error.

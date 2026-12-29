@@ -4,6 +4,12 @@
 tool in a real project with generated files, local naming conventions, or rule
 thresholds that need tuning.
 
+## Starting a project
+
+Run `npx gruff-ts init` to create `.gruff-ts.yaml`. The starter lists ignored paths and the 16 accepted abbreviations. Rules inherit the installed defaults. Uncomment the `size.file-length` example to set a limit and severity together.
+
+For an existing project, [review the upgrade instructions](../UPGRADING.md#refresh-your-config-after-upgrading) before running `init --force`. It keeps local ignores and settings that differ from current defaults, then lists each redundant setting it removed.
+
 ## Discovery Order
 
 `analyse`, `summary`, `report`, and `hook` auto-load the first supported config file in the project root:

@@ -16,7 +16,7 @@ The complete result of one scan: schema version, tool metadata, run metadata, pa
 
 ### Baseline
 
-A reviewed-finding suppression file. `gruff-ts` writes and reads `gruff.baseline.v3`: each row stores a line-free finding identity and the count of findings it accepts, so moving code does not resurface a reviewed finding (ADR-013). Sensitive-data findings are never stored, and a 0.5-era baseline is refused with a pointer to `--migrate-baseline`.
+A reviewed-finding suppression file. `gruff-ts` writes `gruff.baseline.v4` and accepts read-only `gruff.baseline.v3` input. Uncertain v3 reviews stay visible. Each row stores a line-free finding identity and the count of findings it accepts, so moving code does not resurface a reviewed finding (ADR-013). Sensitive-data findings are never stored, and a 0.5-era baseline is refused with a pointer to `--migrate-baseline`.
 
 ### Changed-Code Scan
 
