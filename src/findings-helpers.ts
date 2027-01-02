@@ -317,7 +317,11 @@ export function splitIdentifierWords(identifier: string): string[] {
  * @returns zero-based line number containing the clamped offset
  */
 export function lineOffset(source: string, index: number): number {
-  return source.slice(0, Math.max(0, index)).split("\n").length - 1;
+  let lines = 0;
+  for (let newline = source.indexOf("\n"); newline !== -1 && newline < index; newline = source.indexOf("\n", newline + 1)) {
+    lines += 1;
+  }
+  return lines;
 }
 
 /**

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Enable `waste.async-promise-executor` to find an await that can reject before a new Promise settles. The warning points to the operation and stays off by default.
+
+### Changed
+
+- Single-file checks follow imports without listing the whole project. Full scans also run faster on projects with many findings.
+- Installed commands start faster because the package ships compiled JavaScript. Checkouts still run the TypeScript source. The npm package no longer includes `src/` or needs `tsx` at runtime.
+- **BREAKING:** `test-quality.discarded-check` now warns by default about Vitest matchers that a test reads without calling.
+  A gate that fails on warnings can now fail after upgrading. To opt out, set `rules.test-quality.discarded-check.enabled` to `false`.
+
+### Fixed
+
+- `test-quality.loop-in-test` now accepts subtests that name the case in their title, such as `await t.test(row.name, () => { assert.ok(valid(row)); })`.
+
 ## v0.9.0 - 2026-12-30
 
 ### Added

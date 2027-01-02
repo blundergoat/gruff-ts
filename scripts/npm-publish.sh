@@ -13,7 +13,7 @@
 #      flow with a passkey/security key (default), or use a Bypass 2FA token
 #   3) checks version lockstep and runs the release preflight gate
 #   4) prints a dry-run publish summary, records the tarball shasum, and warns
-#      when packaged files have uncommitted changes
+#      when packaged files or build inputs have uncommitted changes
 #   5) asks for manual confirmation, then rechecks the shasum before each
 #      publish attempt so only the previewed bytes ship; after a cancelled
 #      browser verification the publish can be retried without rerunning checks
@@ -137,18 +137,37 @@ configure_token_from_env() {
 pack_shasum() {
   local pack_json
   pack_json=$(npm pack --dry-run --json --ignore-scripts) || return 1
-  node -e "const raw = process.argv[1]; const records = raw ? JSON.parse(raw) : []; const shasum = records[0]?.shasum ?? ''; if (!shasum) { console.error('npm pack reported no shasum'); process.exit(1); } console.log(shasum);" "$pack_json"
+  node - "$pack_json" <<'NODE'
+const [record] = JSON.parse(process.argv[2]);
+if (!record?.shasum) throw new Error("npm pack reported no shasum");
+const paths = new Set(record.files.map(file => file.path));
+for (const entry of ["cli", "quick-answers", "file-scan-worker-bootstrap", "file-scan-worker-entry"]) {
+  if (!paths.has(`dist/${entry}.mjs`)) throw new Error(`Missing compiled entry: ${entry}`);
+}
+if ([...paths].some(path => path.startsWith("src/"))) throw new Error("Unexpected TypeScript sources in package");
+console.log(record.shasum);
+NODE
 }
 
-# Packaged files that differ from HEAD or are untracked. They ship as they are
-# on disk, so the published tarball would not match any commit.
+# Compiled files in dist are ignored by Git. Check their working-tree inputs
+# alongside the files npm packs directly.
 uncommitted_packaged_files() {
   local pack_json changed
   pack_json=$(npm pack --dry-run --json --ignore-scripts) || return 1
   # quotePath=false keeps non-ASCII paths literal so they match npm's file list.
   changed=$(git -c core.quotePath=false diff --name-only HEAD &&
     git -c core.quotePath=false ls-files --others --exclude-standard) || return 1
-  node -e "const raw = process.argv[1]; const files = new Set((raw ? JSON.parse(raw) : [])[0]?.files?.map((file) => file.path) ?? []); for (const path of process.argv[2].split('\n')) { if (files.has(path)) console.log(path); }" "$pack_json" "$changed"
+  node - "$pack_json" "$changed" <<'NODE'
+const [record] = JSON.parse(process.argv[2]);
+const paths = new Set(record.files.map(file => file.path));
+for (const path of process.argv[3].split("\n")) {
+  const source = path.startsWith("src/") && !path.endsWith(".test.ts")
+    && path !== "src/test-fixtures.ts" && !path.startsWith("src/fixtures/");
+  if (paths.has(path) || source || path === "scripts/build-dist.mjs" || path === "package-lock.json") {
+    console.log(path);
+  }
+}
+NODE
 }
 
 # npm never accepts a second publish of the same version, so catch it before
@@ -251,6 +270,7 @@ main() {
   echo ""
 
   echo "--- Dry run ---"
+  npm run build
   npm publish --dry-run "${publish_args[@]}"
   echo ""
 
@@ -260,7 +280,7 @@ main() {
 
   # A warning only: a failed check (for example, outside a Git checkout) skips it.
   if packaged_changes=$(uncommitted_packaged_files) && [[ -n "$packaged_changes" ]]; then
-    echo "Warning: these packaged files have uncommitted changes and ship as they are on disk:"
+    echo "Warning: these packaged files or build inputs have uncommitted changes:"
     printf '%s\n' "$packaged_changes" | sed 's/^/  /'
   fi
 

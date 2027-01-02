@@ -9,8 +9,10 @@ import { chdir, cwd } from "node:process";
 import test from "node:test";
 import { checkIgnore, checkIgnoreExitCode, renderCheckIgnore } from "./check-ignore.ts";
 import { renderReport } from "./cli.ts";
+import { loadConfig } from "./config.ts";
+import { discoverSources, sourceFileLookup } from "./discovery.ts";
 import { renderDefaultConfig } from "./init-config.ts";
-import { analyseProject, analyseProjectInCurrentDirectory, yamlConfigFixture } from "./test-fixtures.ts";
+import { analyseProject, analyseProjectInCurrentDirectory, writeFixtureFiles, yamlConfigFixture } from "./test-fixtures.ts";
 import type { AnalysisOptions } from "./types.ts";
 
 // A source that would emit findings (`eval` -> security) if it were ever scanned, so "no findings"
@@ -241,6 +243,72 @@ test("fallback names match at any depth while ordinary control directories stay 
   ]);
   assert.equal(report.paths.skipped.some((entry) => entry.path === ".fleet"), true);
   assert.equal(report.paths.skipped.some((entry) => entry.path === "nested/dist"), true);
+});
+
+test("nested ignore rules override a negated parent and anchor paths at their own directory", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-ignore-order-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFixtureFiles(dir, {
+    ".gitignore": "*.ts\n!pkg/\n",
+    "outside.ts": "",
+    "pkg/.gitignore": "/hidden.ts\n*.gen.ts\n!/keep.gen.ts\n",
+    "pkg/hidden.ts": "",
+    "pkg/keep.gen.ts": "",
+    "pkg/sub/keep.gen.ts": "",
+    "pkg/sub/hidden.ts": "",
+  });
+  const options = { ...CHECK_IGNORE_OPTIONS, paths: [], shouldSkipConfig: true };
+  const result = discoverSources(dir, options, loadConfig(dir, options));
+  assert.deepEqual(result.files.map((file) => file.displayPath), ["pkg/keep.gen.ts", "pkg/sub/hidden.ts"]);
+  assert.deepEqual(result.skipped.map(({ path, pattern }) => [path, pattern]), [
+    ["outside.ts", "*.ts"], ["pkg/hidden.ts", "hidden.ts"], ["pkg/sub/keep.gen.ts", "*.gen.ts"],
+  ]);
+});
+
+// An import can reach a re-included file, but it cannot reopen a pruned subtree or bypass config and VCS exclusions.
+// Writes and removes a temporary project containing each of these cases.
+test("import lookup admits the same files as a full walk with and without ignored paths", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gruff-import-lookup-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = {
+    ".gitignore": "excluded/\n*.js\n",
+    "excluded/.gitignore": "!index.ts\n",
+    "excluded/index.ts": "",
+    "lib/.gitignore": "!/index.js\n",
+    "lib/index.js": "",
+    "lib/sub/index.js": "",
+    "lib/sub/index.ts": "",
+    "lib/dist/built.js": "",
+    "lib/config.json": "{}",
+    "lib/ignored.ts": "",
+    ".git/index.ts": "",
+  };
+  writeFixtureFiles(dir, files);
+  for (const shouldIncludeIgnored of [false, true]) {
+    const options = { ...CHECK_IGNORE_OPTIONS, paths: [], shouldSkipConfig: true, shouldIncludeIgnored };
+    const config = { ...loadConfig(dir, options), ignoredPaths: ["lib/ignored.ts"] };
+    const lookup = sourceFileLookup(dir, options, config);
+    const listed = discoverSources(dir, options, config).files;
+    const expected = new Map(listed.map((file) => [file.displayPath, file]));
+    for (const path of [...Object.keys(files), "lib", "lib/missing.ts", "missing/index.ts"]) {
+      assert.deepEqual(lookup(path), expected.get(path), path);
+    }
+  }
+});
+
+test("ignore matching checks every display component of a literal POSIX backslash", { skip: process.platform === "win32" }, () => {
+  const excluded = analyseProject({ ".gitignore": "a/\n", "a\\b.ts": "" });
+  assert.deepEqual(excluded.paths.skipped, [{ path: "a/b.ts", source: "gitignore", pattern: "a" }]);
+  const rules = { ".gitignore": "*.ts\n!a/\n" };
+  // Once included, both spellings must reach the normal portability check.
+  assert.throws(() => analyseProject({ ...rules, "a\\b.ts": "" }), /literal backslash/u);
+  assert.throws(() => analyseProject({ ...rules, "a\\b/app.ts": "" }), /literal backslash/u);
+});
+
+test("a narrow scan stops at the first missing directory of a long unresolved import", () => {
+  const source = 'import "./' + "x/".repeat(10_000) + 'missing";\n';
+  const report = analyseProject({ "main.ts": source }, { paths: ["main.ts"] });
+  assert.equal(report.paths.analysedFiles, 1);
 });
 
 test("an ancestor gitignore disables fallback only for its subtree", () => {

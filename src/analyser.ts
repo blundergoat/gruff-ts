@@ -15,7 +15,7 @@ import { defaultConfigPath, loadConfig, optionBoolean, ruleEnabled, ruleSeverity
 import { applyInlineSuppressions, isInlineSuppressionRelevantRule, unknownGruffSuppressions } from "./inline-suppressions.ts";
 import { applyBuiltInTestPathSkip, partitionSensitiveExclusions } from "./sensitive-exclusions.ts";
 import { VERSION } from "./constants.ts";
-import { absolutize, classifyPathIgnore, discoverSources, displayPath, isScriptFile, type SourceFile } from "./discovery.ts";
+import { absolutize, classifyPathIgnore, discoverSources, displayPath, isScriptFile, sourceFileLookup, type SourceFile } from "./discovery.ts";
 import { makeFinding } from "./findings.ts";
 import { applyConfiguredSeverity, parameterNames } from "./findings-helpers.ts";
 import { commentRecords, type CommentRecord } from "./comment-scanner.ts";
@@ -27,6 +27,7 @@ import { analyseClassRules } from "./class-rules.ts";
 import { analyseDeadCode, analyseUnreachable, analyseUnusedImports } from "./dead-code-rules.ts";
 import { analyseCommentQualityRules } from "./comment-rules.ts";
 import { analyseDocRules, analyseFileOverviewDoc, analyseInterfaceDocs } from "./doc-rules.ts";
+import { analysePromiseExecutors } from "./async-promise-executor.ts";
 import { analyseLineRules } from "./line-rules.ts";
 import { analyseSecurityFlow } from "./security-flow-rules.ts";
 import { analyseJwtVerifyBypass } from "./security-jwt-rule.ts";
@@ -865,9 +866,11 @@ function withBaselineIdentities(findings: Finding[], spansByFile: Map<string, De
  * @returns Declaration spans covering named functions, methods, callable bindings, class-field functions, and measured-only inline callables.
  */
 function fileDeclarationSpans(source: string, parsed: ParsedScript): DeclarationSpan[] {
-  const blocks = functionBlocks(source, source, parsed);
+  // With a parse, names and line bounds come from the syntax tree and the raw lines, so the rule pass's masked scan serves here too.
+  const codeSource = maskNonCode(source);
+  const blocks = functionBlocks(source, codeSource, parsed);
   // Keep positions for measured inline functions too, so two functions named `<iife>` can have separate baseline entries.
-  const measuredOnly = measuredOnlyFunctionBlocks(source, maskNonCode(source), parsed);
+  const measuredOnly = measuredOnlyFunctionBlocks(source, codeSource, parsed);
   return keepColumnsOnSharedLines([...blocks, ...measuredOnly].map((block) => blockDeclarationSpan(block, parsed)).concat(classFieldSpans(parsed.sourceFile, parsed)));
 }
 
@@ -1088,24 +1091,23 @@ function shouldBuildRootCircularContext(projectRoot: string, options: AnalysisOp
  * Read root graph context so that a scoped scan can detect a cycle passing through files outside the request.
  *
  * @param projectRoot - root directory for graph discovery
- * @param options - discovery settings to keep while clearing the requested path operands
+ * @param options - ignore settings for the project-wide lookup
  * @param scopedFiles - requested files whose display paths qualify a cycle for the report
  * @param config - discovery and project-source settings for the root scan
  * @returns Stable circular-import findings touching a requested file, or an empty list if no cycle qualifies.
  */
 function rootCircularImportFindings(projectRoot: string, options: AnalysisOptions, scopedFiles: SourceFile[], config: Config): Finding[] {
   const requestedFiles = new Set(scopedFiles.map((file) => file.displayPath));
-  const rootDiscovery = discoverSources(projectRoot, { ...options, paths: [] }, config, requestedFiles);
-  const rootProjectSources = reachableGraphProjectSources(rootDiscovery.files, requestedFiles, config);
+  const rootProjectSources = reachableGraphProjectSources(sourceFileLookup(projectRoot, options, config), requestedFiles, config);
   const findings: Finding[] = [];
   analyseCircularImportRule(buildProjectIndex(rootProjectSources), findings);
   return findings.filter((finding) => circularImportFindingTouchesRequestedFile(finding, requestedFiles));
 }
 
-// Root scripts and cached candidate lookups, both keyed by display path.
+// The project walk's answer for one path, and cached candidate lookups keyed by display path.
 // An undefined cache entry means a path was checked and supplied no usable project snapshot.
 interface GraphSourceReader {
-  scripts: Map<string, SourceFile>;
+  sourceFile: (path: string) => SourceFile | undefined;
   retained: Map<string, ProjectSource | undefined>;
   config: Config;
 }
@@ -1114,14 +1116,14 @@ interface GraphSourceReader {
  * Build the runtime import graph reachable from the requested files. Only that portion can contain cycles through those files.
  * Probe candidates in the full project's resolution order, so a narrow scan resolves competing imports the same way.
  *
- * @param files - root discovery result; only its scripts can be read
+ * @param sourceFile - admits a path exactly when a root discovery would; only scripts are read
  * @param requestedFiles - display paths of the scoped request, where the walk starts
  * @param config - scan configuration supplying deep-scan budget limits
  * @returns Retained project-index snapshots for the requested scripts and every script their runtime imports reach.
  */
-function reachableGraphProjectSources(files: SourceFile[], requestedFiles: Set<string>, config: Config): ProjectSource[] {
+function reachableGraphProjectSources(sourceFile: GraphSourceReader["sourceFile"], requestedFiles: Set<string>, config: Config): ProjectSource[] {
   const reader: GraphSourceReader = {
-    scripts: new Map(files.filter((file) => file.isScript).map((file) => [file.displayPath, file])),
+    sourceFile,
     retained: new Map(),
     config,
   };
@@ -1146,14 +1148,14 @@ function reachableGraphProjectSources(files: SourceFile[], requestedFiles: Set<s
  * Read one root script for the graph walk on first request and remember the result for every later import that names it.
  * Unreadable or unprocessable scripts count as not retained; the primary scoped scan owns requested-file diagnostics.
  *
- * @param reader - the walk's discovered scripts and the results read so far
+ * @param reader - project file lookup and cached results of earlier reads
  * @param path - display path an import or the request names
  * @returns The script's project-index snapshot when it is a readable, within-budget script the index retains; otherwise undefined.
  */
 function readGraphSource(reader: GraphSourceReader, path: string): ProjectSource | undefined {
   if (!reader.retained.has(path)) {
-    const file = reader.scripts.get(path);
-    reader.retained.set(path, file ? graphProjectSource(file, reader.config) : undefined);
+    const file = reader.sourceFile(path);
+    reader.retained.set(path, file?.isScript ? graphProjectSource(file, reader.config) : undefined);
   }
   return reader.retained.get(path);
 }
@@ -1370,7 +1372,7 @@ function isAnyRuleEnabled(config: Config, ruleIds: readonly string[]): boolean {
  * @param parsed - shared script parse used to exclude decorator text. Without it, decorator-only lines count.
  * @returns Nothing. Appends size findings when enabled and text findings from each group with at least one enabled rule.
  */
-function analyseTextRules(file: SourceFile, source: string, comments: CommentRecord[], config: Config, findings: Finding[], parsed?: ParsedScript): void {
+function analyseTextRules(file: SourceFile, source: string, comments: readonly CommentRecord[], config: Config, findings: Finding[], parsed?: ParsedScript): void {
   // The file-length threshold applies to scripts because it measures code size. Other inputs still receive enabled text checks.
   // The size bands follow FAMILY-CONTRACT.md section 12 under Size and complexity findings in two bands.
   if (file.isScript && ruleEnabled(config, "size.file-length")) {
@@ -1414,7 +1416,7 @@ function analyseTextRules(file: SourceFile, source: string, comments: CommentRec
  * @param parsed - optional script parse enabling decorator masking; without it, decorator-only lines count
  * @returns Count of substantive lines, or 0 for empty source.
  */
-function substantiveLineCount(source: string, comments: CommentRecord[], parsed?: ParsedScript): number {
+function substantiveLineCount(source: string, comments: readonly CommentRecord[], parsed?: ParsedScript): number {
   const withoutComments = maskRecordedComments(source, comments);
   // Mask only the decorator spans so code sharing a line with a decorator still counts.
   // See FAMILY-CONTRACT.md section 12 under Code lines in every line count.
@@ -1432,7 +1434,7 @@ function substantiveLineCount(source: string, comments: CommentRecord[], parsed?
  * @param comments - ordered comment spans whose non-newline characters are masked
  * @returns Source text with recorded comments blanked out and line structure preserved.
  */
-function maskRecordedComments(source: string, comments: CommentRecord[]): string {
+function maskRecordedComments(source: string, comments: readonly CommentRecord[]): string {
   let cursor = 0;
   let masked = "";
   for (const comment of comments) {
@@ -1483,7 +1485,7 @@ function lineCount(source: string): number {
  * @param parsed - shared script parse when available for syntax-backed checks
  * @returns Nothing. Appends findings from enabled passes to the caller's array.
  */
-function analyseTypeScriptRules(file: SourceFile, source: string, comments: CommentRecord[], config: Config, findings: Finding[], parsed?: ParsedScript): void {
+function analyseTypeScriptRules(file: SourceFile, source: string, comments: readonly CommentRecord[], config: Config, findings: Finding[], parsed?: ParsedScript): void {
   if (!isAnyRuleEnabled(config, TYPESCRIPT_RULE_IDS)) {
     return;
   }
@@ -1491,11 +1493,9 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   const blocks = isAnyRuleEnabled(config, BLOCK_DEPENDENT_RULE_IDS) ? functionBlocks(source, codeSource, parsed) : [];
   runRulePass(config, "docs.missing-file-overview", () => analyseFileOverviewDoc(file, source, findings, parsed));
   analyseBlocks(file, source, codeSource, blocks, config, findings, parsed);
-  runRulePass(config, "test-quality.duplicate-test-body", () => {
-    if (parsed) {
-      analyseDuplicateTestGroups(file, parsed, findings);
-    }
-  });
+  if (parsed && ruleEnabled(config, "test-quality.duplicate-test-body")) {
+    analyseDuplicateTestGroups(file, parsed, findings);
+  }
   // Callables only the size and complexity rules measure; the documentation and naming rules never see them.
   runRuleGroupPass(config, BLOCK_MEASURE_RULE_IDS, () => {
     if (parsed) {
@@ -1509,6 +1509,7 @@ function analyseTypeScriptRules(file: SourceFile, source: string, comments: Comm
   runRuleGroupPass(config, SECURITY_FLOW_RULE_IDS, () => analyseSecurityFlow(file, source, findings, parsed?.sourceFile));
   // The rubric rules need reliable AST positions. Errors on a clean parse reach the file scan so workers can retry.
   if (parsed && parsed.diagnostics.length === 0) {
+    runRulePass(config, "waste.async-promise-executor", () => analysePromiseExecutors(file, parsed.sourceFile, findings));
     runRulePass(config, "security.jwt-verify-bypass", () => analyseJwtVerifyBypass(file, parsed.sourceFile, findings));
     runRulePass(config, "security.plaintext-transport-literal", () => analysePlaintextTransport(file, parsed.sourceFile, findings));
     runRulePass(config, "security.timing-safe-comparison", () => analyseTimingSafeComparison(file, parsed.sourceFile, findings));

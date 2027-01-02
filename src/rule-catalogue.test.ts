@@ -12,10 +12,10 @@ import { ruleCatalogueCoverageFindings, ruleCatalogueCoverageRuleIds } from "./t
 import type { AnalysisOptions } from "./types.ts";
 
 const RULE_QUALITY_FIXTURE_CATEGORIES = ["valid", "invalid", "noisy-valid", "missing-invalid"] as const;
-const EXPECTED_RELEASE_RULE_COUNT = 85;
+const EXPECTED_RELEASE_RULE_COUNT = 86;
 // Every medium- and low-confidence rule carries reviewed false-positive guidance; the high-confidence
 // remainder omits the field. Naming both counts keeps the two guards below arithmetically linked.
-const EXPECTED_GUIDED_RULE_COUNT = 53;
+const EXPECTED_GUIDED_RULE_COUNT = 54;
 
 // Check the descriptor's option keys against the catalogue ordering and uniqueness invariant. An absent list counts as empty.
 // Returns nothing. Fails the test if the keys are out of order or repeated, using the rule ID to identify the failure.
@@ -305,7 +305,7 @@ test("documentation catalogue covers comment rule pack", () => {
 
 // Pins the public release count so adding or removing a user-visible rule requires an intentional
 // catalogue and documentation update instead of silently changing the published scanner surface.
-test("release catalogue contains exactly 85 rule descriptors", () => {
+test("release catalogue contains exactly 86 rule descriptors", () => {
   const currentRuleCount = ruleDescriptors().length;
   assert.equal(currentRuleCount, EXPECTED_RELEASE_RULE_COUNT);
 });
@@ -337,7 +337,7 @@ test("every medium and low confidence rule carries reviewed false-positive guida
 test("high confidence rules omit falsePositiveShapes rather than publishing an empty array", () => {
   const highConfidence = ruleDescriptors().filter((descriptor) => descriptor.confidence === "high");
 
-  // The 31 high-confidence rules are the complement of the 53 medium/low rules that carry guidance.
+  // Only medium- and low-confidence rules carry guidance.
   assert.equal(highConfidence.length, EXPECTED_RELEASE_RULE_COUNT - EXPECTED_GUIDED_RULE_COUNT);
 
   const publishingShapes = highConfidence

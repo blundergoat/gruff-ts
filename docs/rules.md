@@ -2,7 +2,7 @@
 
 TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`.
 
-`gruff-ts` exposes 85 rules across 11 pillars. This list is maintained by hand
+`gruff-ts` exposes 86 rules across 11 pillars. This list is maintained by hand
 against the public rule catalogue used by `gruff-ts list-rules`; severity,
 confidence, thresholds, and option names are the defaults before project config
 overrides.
@@ -93,7 +93,7 @@ security and sensitive-data rules skip test, fixture, and example paths (`test`,
 - dead-code: 1
 - design: 4
 - documentation: 15
-- maintainability: 8
+- maintainability: 9
 - modernisation: 9
 - naming: 3
 - security: 26
@@ -178,6 +178,7 @@ Rule IDs in this pillar keep the `waste.` prefix. The pillar was renamed from
 existing config overrides and baselines keep matching.
 
 - `waste.any-type` (warning; medium confidence): Flags any type usage.
+- `waste.async-promise-executor` (warning; medium confidence; off by default) flags an await that can leave the caller waiting. [Enable it and repair an executor](#when-an-async-executor-can-leave-the-caller-waiting).
 - `waste.broad-runtime-version` (advisory; medium confidence): Flags broad runtime dependency version ranges.
 - `waste.exported-any` (warning; medium confidence): Flags exported APIs exposing any. An export that is only named `any` does not count.
 - `waste.swallowed-catch` (warning; medium confidence): Flags empty catch blocks with no comment that gives a reason. A comment of two or more words, a rationale or tracking reference (including a match for `allowlists.trackingTokens`), or an intent marker (`ignore`/`ignored`, `no-op`, `cleanup`, `teardown`, `best-effort`, `non-fatal`, `optional`) clears it; a one-word label such as `/* silent */`, or a comment holding `TODO`, `FIXME` or `XXX`, still reports. Off by default, because a measured sample stayed under the waste floor: enable it with `rules.waste.swallowed-catch.enabled: true`.
@@ -185,6 +186,41 @@ existing config overrides and baselines keep matching.
 - `waste.unused-import` (advisory; medium confidence): Flags unused named imports, including aliases, inline `type` imports and names containing `$`. A parameter can hide an import of the same name. Type references, template expressions and JSDoc `{@link Name}` or `@see Name` targets count as uses. In a file with JSX, so do `h`, `Fragment` and the names in `@jsx` and `@jsxFrag` comments. Check for module side effects before removing the last binding.
 - `waste.useless-catch` (advisory; high confidence): Flags catch blocks that only rethrow the caught value.
 - `waste.useless-return` (advisory; medium confidence): Flags terminal bare return statements in void functions. Only a `return;` that is the last statement of the function counts. One that exits a loop, condition, `try` or `catch` is not reported, and neither is the last `return;` of a function that returns a value elsewhere. Off by default since 0.6.0, because its 0.6.0 precision sample did not establish the floor: enable it with `rules.waste.useless-return.enabled: true`.
+
+### When an async executor can leave the caller waiting
+
+Enable the check in `.gruff-ts.yaml`. If the file already has a `rules` section, add just the rule there.
+
+```yaml
+schemaVersion: gruff-ts.config.v0.1
+rules:
+  waste.async-promise-executor:
+    enabled: true
+```
+
+Run `npx gruff-ts analyse . --fail-on=none`. In this async method, JSON parsing can reject before either callback runs. The constructor ignores the promise returned by the executor.
+
+```ts
+async function readResponse(response: Response) {
+  return new Promise(async (resolve, reject) => {
+    if (response.ok) return resolve(await response.json());
+    return reject(await response.json());
+  });
+}
+```
+
+Let the method return the parsed value or throw the parsed error. If parsing itself fails, the caller now receives that rejection too.
+
+```ts
+async function readResponse(response: Response) {
+  if (response.ok) return response.json();
+  throw await response.json();
+}
+```
+
+If a callback API still needs the constructor, keep the callback’s error handling. Move the await before construction or catch its failure and call the outer reject callback. Removing `async` alone leaves an invalid await.
+
+The check follows direct `new Promise` calls with inline async arrows or functions. It reports at most one exposed await per executor and skips local constructors, nested callback bodies, guards and uncertain settlement paths. It cannot verify whether a helper always fulfills. Set `enabled: false` to turn it off.
 
 ## Modernisation
 
@@ -254,10 +290,10 @@ Every sensitive-data rule skips test, fixture, and example paths (`test`, `tests
 
 ## Test Quality
 
-- `test-quality.discarded-check` (warning; high confidence; opt-in): Flags a known Vitest matcher method read as a standalone expression in a test without calling the matcher.
+- `test-quality.discarded-check` (warning; high confidence): Flags a known Vitest matcher method read as a standalone expression in a test without calling the matcher.
 - `test-quality.duplicate-test-body` (advisory; low confidence; default-on): Flags groups of three or more tests in one container whose normalized bodies match and have at least three statements, recommending labelled table-driven rows (disable with `rules.test-quality.duplicate-test-body.enabled: false`). Identifiers, operations, modifier/options values, whitespace-bearing strings, key/index literals, decorator arguments, and nested type/function/class declarations stay exact while `const` bindings normalize; separate suites, shorter bodies, pairs, and existing table tests stay quiet. Review each member before consolidating.
 - `test-quality.global-state-mutation` (warning; high confidence): Flags tests that leave process or global runtime state changed. Restore the same setting in the `finally` that covers the write, or in an `afterEach` registered for that test's suite or file.
-- `test-quality.loop-in-test` (advisory; medium confidence): Flags test-body loops whose assertions do not identify the failing iteration. This includes Vitest tests registered through `test.extend` or `test.for`. A message identifies the iteration when it names the loop variable or a value taken from it, including through destructuring, several `const` steps or a nested `for...of` over one of its lists.
+- `test-quality.loop-in-test` (advisory; medium confidence): Flags test-body loops whose assertions do not identify the failing iteration. This includes Vitest tests registered through `test.extend` or `test.for`. A message identifies the iteration when it names the loop variable or a value taken from it, including through destructuring, several `const` steps or a nested `for...of` over one of its lists. A named subtest such as `await t.test(row.name, () => { assert.ok(valid(row)); })` also identifies its case. Assertions outside the subtest still need their own labels.
 - `test-quality.static-analysis-redundant-test` (advisory; high confidence): Flags tests that primarily assert code shape rather than behavior, with review guidance for importability sentinels.
 - `test-quality.trivial-assertion` (warning; high confidence): Flags tautological assertions. Equality matchers on a named Vitest `expect` alias also detect self-comparisons.
 - `test-quality.unused-mock` (advisory; medium confidence): Flags mocks created but not used.

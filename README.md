@@ -24,10 +24,10 @@ Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than 
 | --- | --- |
 | Release line | `0.9.0` |
 | Runtime | Node.js `22.12+`; release CI covers 22, 24, and 26 |
-| Runtime dependencies | `commander`, `tsx`, and `typescript` |
+| Runtime dependencies | `commander` and `typescript` |
 | Package | `@blundergoat/gruff-ts` |
 | Binary | `gruff-ts` |
-| Rule catalogue | 85 rules across 11 pillars |
+| Rule catalogue | 86 rules across 11 pillars |
 | Primary config | `.gruff-ts.yaml`; `.gruff.json`, `.gruff.yaml`, and `.gruff.yml` are fallback files |
 | Analysis schema | `gruff.analysis.v3` |
 | Summary schema | `gruff.summary.v3` |
@@ -253,7 +253,7 @@ Semantics:
 
 ## Rules And Pillars
 
-The current catalogue contains 85 rules:
+The current catalogue contains 86 rules:
 
 | Pillar | Rules |
 | --- | ---: |
@@ -261,7 +261,7 @@ The current catalogue contains 85 rules:
 | `dead-code` | 1 |
 | `design` | 4 |
 | `documentation` | 15 |
-| `maintainability` | 8 |
+| `maintainability` | 9 |
 | `modernisation` | 9 |
 | `naming` | 3 |
 | `security` | 26 |
@@ -339,7 +339,7 @@ In polyglot repositories, `gruff-ts` defaults to port `8767`, `gruff-rs` default
 
 ## Trust Boundary
 
-Default scans read local source, config, and package metadata files only. TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`. `gruff-ts` does not execute target application code, run tests, type-check or emit through `tsc`, query package registries, or fetch vulnerability feeds. The runtime `typescript` dependency is used for syntax parsing only, `tsx` runs the shipped TypeScript source, and `commander` owns CLI parsing. Git runs only when you pass a diff mode. Sensitive-data findings print fixed category markers rather than matched secret characters or lengths across terminal, JSON, SARIF, GitHub, Markdown, hotspot, and HTML output.
+Default scans read local source, config, and package metadata files only. TypeScript and JavaScript scans include `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, and `.cts`. `gruff-ts` does not execute target application code, run tests, type-check or emit through `tsc`, query package registries, or fetch vulnerability feeds. Installed commands run compiled JavaScript. `typescript` parses syntax only and `commander` parses CLI arguments. Source checkouts use the development dependency `tsx`. Git runs only when you pass a diff mode. Sensitive-data findings print fixed category markers rather than matched secret characters or lengths across terminal, JSON, SARIF, GitHub, Markdown, hotspot, and HTML output.
 
 ## Stability Contract
 

@@ -127,7 +127,7 @@ const VARIABLE_NAMING_RULE_IDS = [
  * @param parsed - Optional syntax tree. Literal guards use text behavior when the parse is absent or has diagnostics.
  * @returns Nothing. Appends findings and resets the shared variable matcher before checking each line.
  */
-export function analyseLineRules(file: SourceFile, source: string, codeSource: string, config: Config, findings: Finding[], comments: CommentRecord[], parsed?: ParsedScript): void {
+export function analyseLineRules(file: SourceFile, source: string, codeSource: string, config: Config, findings: Finding[], comments: readonly CommentRecord[], parsed?: ParsedScript): void {
   const syntax = parsed?.diagnostics.length === 0 ? parsed.sourceFile : undefined;
   const sourceLines = source.split(/\r?\n/);
   const codeLines = codeSource.split(/\r?\n/);
@@ -1137,10 +1137,7 @@ function recordGlobalBinding(node: TsNode, bindings: Map<string, Set<TsNode>>): 
   const name = (node.name as import("typescript").Identifier).text;
   if (name !== "document" && !TIMER_SINKS.has(name) && !GLOBAL_OBJECTS.has(name)) return;
   if (isAmbientDeclaration(node)) return;
-  const owner = typescriptSyntax.isBindingElement(node)
-    ? typescriptSyntax.findAncestor(node.parent, (ancestor) => typescriptSyntax.isVariableDeclaration(ancestor) || typescriptSyntax.isParameter(ancestor))
-    : node;
-  const scope = owner && globalBindingScope(owner);
+  const scope = globalBindingScope(node);
   if (scope) {
     const scopes = bindings.get(name) ?? new Set<TsNode>();
     scopes.add(scope);
@@ -1152,10 +1149,22 @@ function recordGlobalBinding(node: TsNode, bindings: Map<string, Set<TsNode>>): 
  * Finds a runtime binding's scope. The syntax tree lacks a binder, so `var`, parameters, imports and lexical
  * declarations need separate handling to keep shadowing inside the correct scope.
  *
- * @param owner - Declaration owning an identifier or binding pattern.
+ * @param node - Declaration or destructured binding element to locate.
  * @returns Scope node governing references to the name, or undefined for a name that is not a runtime binding.
  */
-function globalBindingScope(owner: TsNode): TsNode | undefined {
+export function globalBindingScope(node: TsNode): TsNode | undefined {
+  const owner = typescriptSyntax.isBindingElement(node)
+    ? typescriptSyntax.findAncestor(node.parent, (ancestor) => typescriptSyntax.isVariableDeclaration(ancestor) || typescriptSyntax.isParameter(ancestor))
+    : node;
+  return owner && declarationScope(owner);
+}
+
+/**
+ * Resolve the enclosing scope after destructuring has been traced to its declaration.
+ * @param owner - Declaration that may introduce a runtime name.
+ * @returns The scope that owns the name, or undefined for type-only or unrelated syntax.
+ */
+function declarationScope(owner: TsNode): TsNode | undefined {
   if (typescriptSyntax.isParameter(owner)) return owner.parent;
   if (typescriptSyntax.isFunctionExpression(owner) || typescriptSyntax.isClassExpression(owner)) return owner;
   if (typescriptSyntax.isImportEqualsDeclaration(owner)) return owner.isTypeOnly ? undefined : owner.parent;

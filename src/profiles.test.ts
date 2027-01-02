@@ -186,7 +186,7 @@ test("profile summaries report all three built-ins with monotonic enabled counts
     "sensitive-data.aws-access-key",
     "sensitive-data.database-url-password",
     "sensitive-data.jwt-token",
-    "test-quality.discarded-check",
+    "waste.async-promise-executor",
     "waste.swallowed-catch",
     "waste.useless-return",
   ]);

@@ -22,7 +22,7 @@ The Never tier and accepted ADR safety constraints are non-overridable. Approval
 
 - **Always:** Read source before changing it; run `npm run check` on changed `.ts`; edit within declared scope; append progress lines to the active session log when one exists.
 - **Ask First:** Before touching any of: schema strings (`gruff.analysis.v3`, `gruff.summary.v3`, `gruff.baseline.v4`, read-only `gruff.baseline.v3`, `gruff.hotspot.v1`, `gruff.hook.v2`), the `Finding` shape, the default-ignored directory list, baseline file format, dashboard wire format, or `package.json`/`tsconfig.json`. State boundary touched, related code read (file:symbol), footgun checked, local instruction checked, rollback command.
-- **Never:** Keep writing after an interruption or a "no changes" instruction; commit/push without explicit ask; relax `tsconfig.json` strict flags; introduce runtime dependencies beyond `commander`, `tsx`, and `typescript` (syntax-only parsing per ADR-012); bypass `.goat-flow/hooks/deny-dangerous.mjs` or `.goat-flow/hooks/deny-git-mutations.mjs`; edit `CLAUDE.md` or `.claude/` (peer agent surfaces).
+- **Never:** Keep writing after an interruption or a "no changes" instruction; commit/push without explicit ask; relax `tsconfig.json` strict flags; introduce runtime dependencies beyond `commander` and `typescript` (syntax-only parsing per ADR-012); bypass `.goat-flow/hooks/deny-dangerous.mjs` or `.goat-flow/hooks/deny-git-mutations.mjs`; edit `CLAUDE.md` or `.claude/` (peer agent surfaces).
 
 ## Hard Rules
 

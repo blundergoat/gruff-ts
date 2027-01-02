@@ -16,11 +16,26 @@ import { chdir, cwd } from "node:process";
 import test from "node:test";
 import { BASELINE_SCHEMA_VERSION } from "./baseline-file.ts";
 import { EXACT_SECRET_TEXT_FILES, SCRIPT_FILE_EXTENSIONS, TEXT_FILE_EXTENSIONS } from "./discovery.ts";
-import { renderHookCapabilities } from "./hook-contract.ts";
+import { VERSION } from "./constants.ts";
+import { quickAnswer, renderHookCapabilities } from "./quick-answers.ts";
 import { renderReport, renderSummaryJson } from "./report-renderers.ts";
 import { ruleDescriptors } from "./rules.ts";
 import { analyseProjectInCurrentDirectory, REPO_ROOT, setupAnalyseProjectDirectory } from "./test-fixtures.ts";
 import type { AnalysisReport } from "./types.ts";
+
+test("launcher answers only the exact version and capability requests", () => {
+  assert.equal(quickAnswer(["--version"]), `gruff-ts ${VERSION}\n`);
+  assert.equal(quickAnswer(["hook", "--capabilities", "--format", "json"]), renderHookCapabilities());
+  for (const args of [
+    ["hook --capabilities", "--format", "json"],
+    ["hook", "--capabilities", "--format json"],
+    ["hook", "--capabilities", "--format", "json", "--unknown"],
+    ["--version", "--unknown"],
+    ["analyse", "--version"],
+  ]) {
+    assert.equal(quickAnswer(args), undefined, JSON.stringify(args));
+  }
+});
 
 const EVALUATION_CALL = ["ev", "al"].join("");
 const DETERMINISM_FIXTURE_SOURCE = [

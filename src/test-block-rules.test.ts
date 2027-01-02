@@ -28,9 +28,10 @@ test("discarded Vitest matchers report their statement and exclude consumed or u
     'test("foreign", () => { check(value).toBeNull; });',
   ].join("\n");
   const options = { fileName: "bounds.test.ts" };
-  const enabled = analyseFixture(source, { ...options, config: { rules: { [ruleId]: { enabled: true } } } });
+  const enabled = analyseFixture(source, options);
   assert.deepEqual(enabled.findings.filter(row => row.ruleId === ruleId).map(row => [row.symbol, row.line]), [["bounds", 4], ["bounds", 5]]);
-  assert.equal(analyseFixture(source, options).findings.some(row => row.ruleId === ruleId), false);
+  const disabled = analyseFixture(source, { ...options, config: { rules: { [ruleId]: { enabled: false } } } });
+  assert.equal(disabled.findings.some(row => row.ruleId === ruleId), false);
 });
 
 // Run real registrations beside local getters to guard both missed comparisons and false warnings.
@@ -659,6 +660,22 @@ const TEST_BLOCK_STRUCTURE_CASES: ReadonlyArray<{ name: string; body: string; ru
   { name: "braceless case message", body: "for (const row of rows) assert.deepEqual(parse(row), { ok: true }, row);", rule: "loop-in-test", reports: false },
   { name: "braceless case message over several lines", body: "for (const row of rows) assert.ok(\n  valid(row),\n  row,\n);", rule: "loop-in-test", reports: false },
   { name: "braceless helper that may not print the case", body: "for (const row of rows) expectMatch(schema, row);", rule: "loop-in-test", reports: true },
+  { name: "subtest title names the case", body: "for (const row of rows) { await t.test(`${row} case`, () => { assert.ok(valid(row)); }); }", rule: "loop-in-test", reports: false },
+  { name: "subtest title is a local taken from the case", body: "for (const row of rows) { const label = `row ${row}`; await t.test(label, () => { assert.ok(valid(row)); }); }", rule: "loop-in-test", reports: false },
+  { name: "subtest options before the callback", body: "for (const row of rows) { await t.test(`${row} case`, { timeout: 1000 }, () => { assert.ok(valid(row)); }); }", rule: "loop-in-test", reports: false },
+  { name: "subtest title names both nested cases", body: "for (const row of rows) { for (const flag of flags) { await t.test(`${row} ${flag}`, () => { assert.ok(valid(row, flag)); }); } }", rule: "loop-in-test", reports: false },
+  { name: "branch inside a named subtest", body: "for (const row of rows) { await t.test(`${row} case`, () => { if (row.ok) { assert.ok(valid(row)); } }); }", rule: "loop-in-test", reports: false },
+  { name: "braceless loop over a named subtest", body: "for (const row of rows) await t.test(`${row} case`, () => { assert.ok(valid(row)); });", rule: "loop-in-test", reports: false },
+  { name: "subtest title is constant", body: "for (const row of rows) { await t.test('one case', () => { assert.ok(valid(row)); }); }", rule: "loop-in-test", reports: true },
+  { name: "subtest title reads a case property", body: "for (const row of rows) { await t.test(row.name, () => { assert.ok(valid(row)); }); }", rule: "loop-in-test", reports: false },
+  { name: "subtest property only shares the case name", body: "for (const row of rows) { await t.test(fixed.row, () => { assert.ok(valid(row)); }); }", rule: "loop-in-test", reports: true },
+  { name: "derived label uses an unrelated property", body: "for (const row of rows) { const label = fixed?.row; assert.ok(valid(row), label); }", rule: "loop-in-test", reports: true },
+  { name: "message looks up the case by key", body: "for (const row of rows) { assert.ok(valid(row), labels[row]); }", rule: "loop-in-test", reports: false },
+  { name: "message property only shares the case name", body: "for (const row of rows) { assert.ok(valid(row), fixed.row); }", rule: "loop-in-test", reports: true },
+  { name: "subtest title names only the inner case", body: "for (const row of rows) { for (const flag of flags) { await t.test(`flag ${flag}`, () => { assert.ok(valid(row, flag)); }); } }", rule: "loop-in-test", reports: true },
+  { name: "assertion beside a named subtest", body: "for (const row of rows) { assert.ok(row); await t.test(`${row} case`, () => { assert.ok(valid(row)); }); }", rule: "loop-in-test", reports: true },
+  { name: "unlabelled loop inside a named subtest", body: "for (const row of rows) { await t.test(`${row} case`, () => { for (const flag of flags) { assert.ok(valid(row, flag)); } }); }", rule: "loop-in-test", reports: true },
+  { name: "pattern check is not a subtest", body: "for (const row of rows) { assert.ok(pattern.test(row)); }", rule: "loop-in-test", reports: true },
   { name: "braceless loop without a message", body: "for (const row of rows) assert.ok(valid(row)); assert.ok(done, row);", rule: "loop-in-test", reports: true },
 ];
 

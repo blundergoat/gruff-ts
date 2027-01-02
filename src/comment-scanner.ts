@@ -33,11 +33,17 @@ type CommentScanHandler = (source: string, index: number, state: CommentScanStat
  * @param source - the whole file text to scan for line and block comments
  * @returns comment records in source order, or an empty array when the lexer recognises no source comments
  */
-export function commentRecords(source: string): CommentRecord[] {
-  const records: CommentRecord[] = [];
-  visitSourceComments(source, record => records.push(record));
-  return records;
+export function commentRecords(source: string): readonly CommentRecord[] {
+  if (lastComments?.source !== source) {
+    const records: CommentRecord[] = [];
+    visitSourceComments(source, record => records.push(record));
+    lastComments = { source, records };
+  }
+  return lastComments.records;
 }
+
+// The size, comment, import and code-line passes read one file's comments in turn, so the latest file's records are kept.
+let lastComments: { source: string; records: readonly CommentRecord[] } | undefined;
 
 /**
  * Visits each source comment immediately so a caller can discard comments unrelated to its check.
@@ -450,7 +456,7 @@ function normalizedBlockCommentText(text: string): string {
  * @param finalComment - trailing comment record whose contiguous preceding line comments should be merged
  * @returns merged comment record anchored at `finalComment`, or `finalComment` unchanged if it is a block comment or absent from `comments`
  */
-export function combinedContextLineComment(comments: CommentRecord[], finalComment: CommentRecord): CommentRecord {
+export function combinedContextLineComment(comments: readonly CommentRecord[], finalComment: CommentRecord): CommentRecord {
   if (finalComment.kind !== "line") {
     return finalComment;
   }
@@ -529,6 +535,10 @@ function leadingProseEndIndex(lines: string[], line: number): number | undefined
  * @returns zero-based index of the opening line, or undefined when the line holds code or closes no such block
  */
 function standaloneBlockStart(lines: string[], endIndex: number): number | undefined {
+  // A line of code closes no comment. Without this check every undocumented function searches back to the nearest `/*`.
+  if (!(lines[endIndex] ?? "").trimEnd().endsWith("*/")) {
+    return undefined;
+  }
   const startIndex = commentStartIndex(lines, endIndex);
   const block = lines.slice(startIndex, endIndex + 1).join("\n").trim();
   return block.startsWith("/*") && block.indexOf("*/") === block.length - 2 ? startIndex : undefined;

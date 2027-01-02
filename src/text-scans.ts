@@ -50,12 +50,9 @@ function firstLine(source: string, pattern: RegExp): number {
  * @returns One-based line number at `index`.
  */
 function byteLine(source: string, index: number): number {
-  const end = Math.max(0, index);
   let line = 1;
-  for (let offset = 0; offset < end; offset += 1) {
-    if (source.charCodeAt(offset) === 10) {
-      line += 1;
-    }
+  for (let newline = source.indexOf("\n"); newline !== -1 && newline < index; newline = source.indexOf("\n", newline + 1)) {
+    line += 1;
   }
   return line;
 }
