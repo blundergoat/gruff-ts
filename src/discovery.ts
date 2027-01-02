@@ -146,7 +146,82 @@ function discoverSourceInput(projectRoot: string, input: string, options: Analys
     return;
   }
   const gitIgnoreRules = options.shouldIncludeIgnored ? [] : gitIgnoreRulesForDirectory(projectRoot, absolute);
-  walk(projectRoot, absolute, options, config, discovery.skipped, discovery.files, gitIgnoreRules);
+  const parentMatch = lastGitIgnoreMatch(gitIgnoreRules, displayPath(projectRoot, absolute), true);
+  walk(projectRoot, absolute, options, config, discovery, gitIgnoreRules, parentMatch);
+}
+
+// A directory the full walk would have entered: its real files and subdirectories, and the Git rules in force inside it.
+interface ListedDirectory {
+  entries: Map<string, boolean>;
+  gitIgnoreRules: GitIgnoreRule[];
+}
+
+/**
+ * Answer whether a full-project walk would admit one path, reading only the directories on the way to it.
+ * A narrow scan uses this to follow imports, so its cost depends on the files it reaches and not on the repository's size.
+ *
+ * @param projectRoot - base directory for display paths and ignore-rule ownership
+ * @param options - controls whether to bypass Git rules and non-VCS defaults
+ * @param config - user configuration supplying explicit ignore patterns
+ * @returns A lookup from a project-relative display path to its source record, or undefined when the walk would not admit it.
+ */
+export function sourceFileLookup(projectRoot: string, options: AnalysisOptions, config: Config): (display: string) => SourceFile | undefined {
+  const listed = new Map<string, ListedDirectory>();
+
+  /**
+   * Apply the walk's ignore rules to an entry in a listed directory.
+   *
+   * @param parent - directory supplying the inherited rules
+   * @param display - project-relative path of the entry
+   * @param isDirectory - whether directory-only patterns can match the entry
+   * @returns True when the walk would visit this entry.
+   */
+  const isAdmitted = (parent: ListedDirectory, display: string, isDirectory: boolean): boolean => classifyIgnore({
+    projectRoot,
+    absolute: join(projectRoot, display),
+    display,
+    isDirectory,
+    options,
+    config,
+    gitIgnoreRules: parent.gitIgnoreRules,
+    isExplicitFile: false,
+  }) === undefined;
+
+  /**
+   * Cache the real files and directories under an admitted path. Like the walk, skip links.
+   *
+   * @param display - project-relative directory path
+   * @param inherited - rules in effect in the parent directory
+   * @returns Entries and rules for lookups inside this directory.
+   */
+  const list = (display: string, inherited: GitIgnoreRule[]): ListedDirectory => {
+    const absolute = join(projectRoot, display);
+    const entries = new Map<string, boolean>();
+    for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+      if (entry.isDirectory() || entry.isFile()) entries.set(entry.name, entry.isDirectory());
+    }
+    const gitIgnoreRules = options.shouldIncludeIgnored ? [] : appendGitIgnoreRules(projectRoot, absolute, inherited);
+    const found = { entries, gitIgnoreRules };
+    listed.set(display, found);
+    return found;
+  };
+
+  return (display) => {
+    let parent = listed.get(".") ?? list(".", []);
+    // An unresolved import can name arbitrarily many directories. Stop at the first missing or excluded component.
+    let start = 0;
+    for (let slash = display.indexOf("/"); slash !== -1; slash = display.indexOf("/", start)) {
+      if (parent.entries.get(display.slice(start, slash)) !== true) return undefined;
+      const path = display.slice(0, slash);
+      const cached = listed.get(path);
+      if (!cached && !isAdmitted(parent, path, true)) return undefined;
+      parent = cached ?? list(path, parent.gitIgnoreRules);
+      start = slash + 1;
+    }
+    const name = display.slice(start);
+    if (parent.entries.get(name) !== false || !isScannableSourceFile(name) || !isAdmitted(parent, display, false)) return undefined;
+    return { absolutePath: join(projectRoot, display), displayPath: display, isScript: isScriptFile(name) };
+  };
 }
 
 /**
@@ -156,23 +231,25 @@ function discoverSourceInput(projectRoot: string, input: string, options: Analys
  * @param directory - directory whose entries are scanned
  * @param options - controls whether to bypass Git rules and non-VCS defaults
  * @param config - user configuration supplying explicit ignore patterns
- * @param skipped - map mutated with excluded paths and their reasons
- * @param files - array mutated with admitted source records
+ * @param discovery - accumulates admitted files and the reasons for excluded paths
  * @param gitIgnoreRules - inherited rules extended for each child directory unless ignored paths are included
- * @returns Nothing. Adds eligible source records to files and records exclusions in skipped.
+ * @param parentMatch - index of the last rule matching this directory or a parent, or -1; entries then test only their own name or path
+ * @returns Nothing. Records files and exclusions in discovery.
  */
 function walk(
   projectRoot: string,
   directory: string,
   options: AnalysisOptions,
   config: Config,
-  skipped: Map<string, SkippedPath>,
-  files: SourceFile[],
+  discovery: SourceDiscovery,
   gitIgnoreRules: GitIgnoreRule[],
+  parentMatch: number,
 ): void {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const absolute = join(directory, entry.name);
     const display = displayPath(projectRoot, absolute);
+    // A literal POSIX backslash turns into a slash in display paths. The walk never visited those extra ancestors.
+    const inheritedMatch = entry.name.includes("\\") ? undefined : parentMatch;
     if (entry.isDirectory() || entry.isFile()) {
       const match = classifyIgnore({
         projectRoot,
@@ -182,20 +259,23 @@ function walk(
         options,
         config,
         gitIgnoreRules,
+        parentMatch: inheritedMatch,
         isExplicitFile: false,
       });
       if (match) {
         // Default minified-file exclusions record skips only for scannable file types; explicit config or .gitignore rules always record skips.
         if (match.source !== "default" || match.pattern !== MINIFIED_FILE_PATTERN || isScannableSourceFile(absolute)) {
-          skipped.set(display, { path: display, source: match.source, pattern: match.pattern });
+          discovery.skipped.set(display, { path: display, source: match.source, pattern: match.pattern });
         }
         continue;
       }
     }
     if (entry.isDirectory()) {
-      walk(projectRoot, absolute, options, config, skipped, files, options.shouldIncludeIgnored ? gitIgnoreRules : appendGitIgnoreRules(projectRoot, absolute, gitIgnoreRules));
+      const childMatch = lastGitIgnoreMatch(gitIgnoreRules, display, true, inheritedMatch);
+      const childRules = options.shouldIncludeIgnored ? gitIgnoreRules : appendGitIgnoreRules(projectRoot, absolute, gitIgnoreRules);
+      walk(projectRoot, absolute, options, config, discovery, childRules, childMatch);
     } else if (entry.isFile()) {
-      pushSourceFile(projectRoot, absolute, files);
+      pushSourceFile(projectRoot, absolute, discovery.files);
     }
   }
 }
@@ -304,6 +384,8 @@ interface IgnoreClassificationInput {
   options: AnalysisOptions;
   config: Config;
   gitIgnoreRules: GitIgnoreRule[];
+  // Set by the walk, which already knows the last rule matching the parent directory. Other callers test every parent.
+  parentMatch?: number | undefined;
   isExplicitFile: boolean;
 }
 
@@ -329,8 +411,8 @@ function classifyIgnore(input: IgnoreClassificationInput): IgnoreMatch | undefin
   if (options.shouldIncludeIgnored || isExplicitFile) {
     return undefined;
   }
-  const rule = matchedGitIgnoreRule(gitIgnoreRules, display, isDirectory);
-  if (rule) {
+  const rule = gitIgnoreRules[lastGitIgnoreMatch(gitIgnoreRules, display, isDirectory, input.parentMatch)];
+  if (rule && !rule.isNegated) {
     return { source: "gitignore", pattern: rule.pattern };
   }
   // When Git has no match, a third-party directory takes priority over a minified file name in the reported reason.
@@ -592,24 +674,41 @@ function normalizedGitIgnorePattern(line: string): string {
 }
 
 /**
- * Evaluates rules in inherited file order against display so later negations can clear an earlier exclusion.
- * The last matching rule decides whether the path is ignored.
+ * Find the last rule that matches a path or one of its parents; in Git the last match decides, and a negated one re-includes the path.
  *
- * @param rules - ordered .gitignore rules from root through parent directories
- * @param display - candidate path formatted relative to the project root
- * @param isDirectory - identifies whether the candidate path is a directory
- * @returns the deciding rule for an ignored path, or undefined when no rule matches or the last match is a negation
+ * @param rules - rules in precedence order, parents' files first
+ * @param display - project-relative path to test
+ * @param isDirectory - whether the path is a directory, which directory-only rules require
+ * @param parentMatch - result for the parent directory, when known. Only the path itself is then tested. Omit it to test every parent.
+ * @returns Index of the last matching rule, or -1.
  */
-function matchedGitIgnoreRule(rules: GitIgnoreRule[], display: string, isDirectory: boolean): GitIgnoreRule | undefined {
-  let matched: GitIgnoreRule | undefined;
-  let isIgnored = false;
-  for (const rule of rules) {
-    if (gitIgnoreRuleMatches(rule, display, isDirectory)) {
-      isIgnored = !rule.isNegated;
-      matched = rule;
+function lastGitIgnoreMatch(rules: GitIgnoreRule[], display: string, isDirectory: boolean, parentMatch?: number): number {
+  for (let index = rules.length - 1; index >= 0; index -= 1) {
+    const rule = rules[index];
+    if (index === parentMatch || rule && (parentMatch === undefined ? gitIgnoreRuleMatches(rule, display, isDirectory) : gitIgnoreRuleMatchesEntry(rule, display, isDirectory))) {
+      return index;
     }
   }
-  return isIgnored ? matched : undefined;
+  return -1;
+}
+
+/**
+ * Test one rule against a path itself, leaving its parents to the caller, which already holds their result.
+ *
+ * @param rule - parsed rule with its base directory
+ * @param display - project-relative path to test
+ * @param isDirectory - whether the path is a directory
+ * @returns True when the rule's pattern matches the whole relative path, or the entry's name for a pattern without a slash.
+ */
+function gitIgnoreRuleMatchesEntry(rule: GitIgnoreRule, display: string, isDirectory: boolean): boolean {
+  if (rule.isDirectoryOnly && !isDirectory) {
+    return false;
+  }
+  const relativePath = pathRelativeToBase(rule.basePath, display);
+  if (relativePath === undefined || relativePath.length === 0) {
+    return false;
+  }
+  return gitIgnoreGlobMatches(rule, isPathScopedGitIgnoreRule(rule) ? relativePath : relativePath.slice(relativePath.lastIndexOf("/") + 1));
 }
 
 /**

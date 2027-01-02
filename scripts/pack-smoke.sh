@@ -77,6 +77,7 @@ mkdir -p "$PACKAGE_OUTPUT_DIRECTORY" "$CONSUMER_PROJECT_DIRECTORY/src" "$CALLER_
 if (( $# == 0 )); then
   (
     cd "$REPOSITORY_ROOT"
+    npm run build
     npm pack --pack-destination "$PACKAGE_OUTPUT_DIRECTORY" --ignore-scripts --loglevel=error >/dev/null
   )
 elif (( $# == 1 )); then
@@ -100,9 +101,11 @@ tar -tzf "$PACKAGE_TARBALL_PATH" > "$PACKAGE_CONTENTS_FILE"
 require_package_entry "package.json"
 require_package_entry "bin/gruff-ts"
 require_package_entry "bin/gruff-ts.mjs"
-require_package_entry "src/cli.ts"
-reject_package_pattern '^package/src/.*\.test\.ts$' "TypeScript test files"
-reject_package_pattern '^package/src/fixtures(/|$)' "source fixture directories"
+require_package_entry "dist/cli.mjs"
+require_package_entry "dist/quick-answers.mjs"
+require_package_entry "dist/file-scan-worker-bootstrap.mjs"
+require_package_entry "dist/file-scan-worker-entry.mjs"
+reject_package_pattern '^package/src(/|$)' "TypeScript source"
 reject_package_pattern '^package/scripts(/|$)' "maintainer scripts"
 reject_package_pattern '^package/(\.agents|\.goat-flow|\.github)(/|$)' "agent or repository workflow files"
 
@@ -114,6 +117,7 @@ const { readFileSync } = require("node:fs");
 const [checkoutPath, packedPath, tarball] = process.argv.slice(2);
 const checkout = JSON.parse(readFileSync(checkoutPath, "utf8"));
 const packed = JSON.parse(readFileSync(packedPath, "utf8"));
+require("node:assert/strict").deepEqual(Object.keys(packed.dependencies).sort(), ["commander", "typescript"]);
 if (packed.name !== checkout.name || packed.version !== checkout.version) {
   console.error(`Pack smoke failed: expected ${checkout.name}@${checkout.version}, got ${packed.name}@${packed.version}`);
   process.exit(1);
@@ -177,6 +181,8 @@ printf '%s\n' '// File overview: clean release fixture.' 'export const releaseCh
   cd "$CALLER_DIRECTORY"
   "${HOOK_COMMAND[@]}" --version > version.txt
   "${HOOK_COMMAND[@]}" hook --capabilities --format=json > capabilities.json
+  "${HOOK_COMMAND[@]}" hook --capabilities --format json > quick-capabilities.json
+  cmp capabilities.json quick-capabilities.json
   "${HOOK_COMMAND[@]}" hook --format=json "$GENERATED_FIXTURE_PATH" > finding.json
   "${HOOK_COMMAND[@]}" hook --format=json "$CLEAN_FIXTURE_PATH" > clean.json
 
@@ -223,21 +229,44 @@ if ((FINDING_EXIT_STATUS != 1)); then
   stop_pack_smoke "installed binary returned $FINDING_EXIT_STATUS instead of one for a gated finding"
 fi
 
-mkdir -p "$INSTALLED_PACKAGE/node_modules"
-mv -- "$CONSUMER_PROJECT_DIRECTORY/node_modules/tsx" "$INSTALLED_PACKAGE/node_modules/tsx"
-(
-  cd "$CALLER_DIRECTORY"
-  "$PACKAGED_BINARY" analyse "$GENERATED_FIXTURE_PATH" --format=json --fail-on=none --no-config --no-baseline > "$SUCCESS_REPORT_FILE"
-)
-require_report_text '"analysedFiles": 1' "single-file scan with nested tsx"
+# A CLI scan retries missing work on the main thread. Start the installed worker
+# directly and require a completed scan for the same fixture. A real script keeps
+# Node from passing eval-only flags to the worker.
+cat > "$CALLER_DIRECTORY/worker-smoke.mjs" <<'NODE'
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { MessageChannel, Worker } from "node:worker_threads";
 
-mkdir -p "$CALLER_DIRECTORY/node_modules"
-mv -- "$INSTALLED_PACKAGE/node_modules/tsx" "$CALLER_DIRECTORY/node_modules/tsx"
-ln -s -- "$CONSUMER_PROJECT_DIRECTORY/node_modules/esbuild" "$CALLER_DIRECTORY/node_modules/esbuild"
-(
-  cd "$CALLER_DIRECTORY"
-  "$PACKAGED_BINARY" analyse "$GENERATED_FIXTURE_PATH" --format=json --fail-on=none --no-config --no-baseline > "$SUCCESS_REPORT_FILE"
-)
-require_report_text '"analysedFiles": 1' "single-file scan with caller-provided tsx"
-
-printf 'Pack smoke passed: hoisted, nested, and caller-provided tsx, installed scan output, and finding exit semantics verified.\n'
+const [entry, absolutePath] = process.argv.slice(2);
+const files = [{ absolutePath, displayPath: "src/release-smoke.ts", isScript: true }];
+const config = {
+  schemaVersion: "gruff-ts.config.v0.1", ignoredPaths: [], acceptedAbbreviations: new Set(),
+  acceptedClassFilePairs: new Set(), placeholderNames: new Set(), trackingTokens: [],
+  minimumSeverity: new Map(), rules: new Map(), sensitiveExclusions: [],
+  deepScanBudget: { enabled: true, maxLines: 20_000, maxBytes: 2_000_000, override: "default" },
+};
+const shared = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
+const { port1, port2 } = new MessageChannel();
+const worker = new Worker(entry, {
+  workerData: { files, config, shared, port: port2 },
+  transferList: [port2],
+  resourceLimits: { stackSizeMb: 0.5 },
+});
+const timer = setTimeout(() => worker.terminate(), 30_000);
+try {
+  let result;
+  port1.on("message", message => { result = message; });
+  // Drain the message channel even if the worker exits before the parent reads it.
+  const [[status]] = await Promise.all([once(worker, "exit"), once(port1, "close")]);
+  assert.equal(status, 0);
+  assert.equal(Atomics.load(shared, 1), 1);
+  assert.equal(result?.index, 0);
+  assert.equal(result.scan?.isEvaluated, true, "worker did not finish the file");
+  assert.ok(result.scan.findings.some(finding => finding.ruleId === "security.eval-call"));
+} finally {
+  clearTimeout(timer);
+  port1.close();
+}
+NODE
+node "$CALLER_DIRECTORY/worker-smoke.mjs" "$INSTALLED_PACKAGE/dist/file-scan-worker-bootstrap.mjs" "$GENERATED_FIXTURE_PATH"
+printf 'Pack smoke passed: installed worker completed one scan, installed CLI output and finding exit verified.\n'

@@ -462,6 +462,7 @@ export function ruleCatalogueCoverageFindings(): Finding[] {
 function catalogueCoverageFiles(): Record<string, string> {
   return {
       "src/catalogue.ts": catalogueRuntimeCoverageSource(),
+      "src/request.ts": `export const request = new Promise(async resolve => resolve(await response.json()));`,
       "src/dep.ts": `export const usedThing = "used";
 `,
       "src/helpers.ts": `/** Handles payment requests in the catalogue coverage project. */
@@ -862,6 +863,7 @@ function catalogueCoverageOptions(): AnalyseProjectOptions {
           "docs.missing-side-effect-doc": { enabled: true },
           "docs.missing-invariant-doc": { enabled: true },
           "docs.missing-why-for-complex-code": { enabled: true },
+          "waste.async-promise-executor": { enabled: true },
           // Exercise the fixture's empty catch block with swallowed-catch detection enabled.
           "waste.swallowed-catch": { enabled: true },
           "security.inner-html": { enabled: true },

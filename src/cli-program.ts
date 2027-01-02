@@ -18,9 +18,10 @@ import { loadConfig, minimumSeverityFor } from "./config.ts";
 import { VERSION } from "./constants.ts";
 import { startDashboard } from "./dashboard.ts";
 import { isScannableSourceFile } from "./discovery.ts";
-import { hookExitCode, renderHookCapabilities, renderHookConfigError, renderHookFatal, renderHookReport, resolveSizeCommit, type HookExitGate } from "./hook-contract.ts";
+import { hookExitCode, renderHookConfigError, renderHookFatal, renderHookReport, resolveSizeCommit, type HookExitGate } from "./hook-contract.ts";
 import { promptYesNo, shouldPromptForInit, writeDefaultConfig } from "./init-config.ts";
 import { migrateConfigText } from "./migrate-config.ts";
+import { renderHookCapabilities } from "./quick-answers.ts";
 import { renderReport, renderSummary, renderSummaryJson, saveReceipt } from "./report-renderers.ts";
 import { completionShell, getRuleDescriptor, renderCompletionScript, renderConsoleList, renderProfileList, renderRuleDetail, renderRuleList, type RuleListFormat } from "./rule-list.ts";
 import { exitFor, summarize } from "./scoring.ts";
@@ -356,7 +357,7 @@ function registerAnalyseCommand(program: Command, runAnalyse: AnalyseRunner): vo
     .option("--fail-on <severity>", "Finding severity that fails the run: advisory, warning, error, or none.", parseFailOn, "advisory")
     .option("--min-confidence <confidence>", "Lowest analyser confidence that may fail the run: low, medium, or high. Filters nothing.", parseConfidence, "low")
     .option("--min-severity <severity>", "Hide findings below this severity from the report. The score and the exit code are unchanged.", parseMinSeverity)
-    .option("--include-rule <ids>", "Run only these rules, so the score reflects them alone. Repeatable, or comma-separated.", collectSelectorList, [])
+    .option("--include-rule <ids>", "Run only these rules, even if project settings turn them off, so the score reflects them alone. Repeatable, or comma-separated.", collectSelectorList, [])
     .option("--exclude-rule <ids>", "Do not run these rules, so they cannot affect the score. Repeatable, or comma-separated.", collectSelectorList, [])
     .option("--include-pillar <names>", "Run only these pillars, so the score reflects them alone. Repeatable, or comma-separated.", collectSelectorList, [])
     .option("--exclude-pillar <names>", "Do not run these pillars, so they cannot affect the score. Repeatable, or comma-separated.", collectSelectorList, [])

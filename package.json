@@ -1,7 +1,7 @@
 {
   "name": "@blundergoat/gruff-ts",
   "version": "0.9.0",
-  "description": "Governs AI-generated code so a human can verify it: a TypeScript/JavaScript static analyzer - 85 rules across 11 quality pillars, SARIF output, baselines, and a local dashboard.",
+  "description": "Static analyzer for reviewing AI-assisted TypeScript and JavaScript: tests that skip their own checks, security risks and hard-to-read code. 86 rules across 11 quality pillars, SARIF, baselines and a local dashboard.",
   "license": "MIT",
   "author": "Matthew Hansen (https://www.blundergoat.com/about)",
   "homepage": "https://github.com/blundergoat/gruff-ts#readme",
@@ -17,6 +17,9 @@
     "javascript",
     "static-analysis",
     "code-quality",
+    "code-review",
+    "test-quality",
+    "vitest",
     "linter",
     "analyzer",
     "cli",
@@ -38,10 +41,7 @@
   "type": "module",
   "files": [
     "bin/",
-    "src/",
-    "!src/**/*.test.ts",
-    "!src/test-fixtures.ts",
-    "!src/fixtures/",
+    "dist/",
     "docs/",
     "!docs/releasing.md",
     "!docs/coding-standards/",
@@ -57,17 +57,19 @@
     "gruff-ts": "bin/gruff-ts.mjs"
   },
   "scripts": {
+    "build": "node scripts/build-dist.mjs",
     "check": "tsc --noEmit && npm test",
     "test": "node --import tsx --test \"src/**/*.test.ts\"",
     "start-dev": "tsx src/cli.ts dashboard"
   },
   "dependencies": {
     "commander": "^15.1.0",
-    "tsx": "^4.23.16",
     "typescript": "^6.0.3"
   },
   "devDependencies": {
     "@blundergoat/goat-flow": "^1.22.0",
-    "@types/node": "^22.20.8"
+    "@types/node": "^22.20.8",
+    "esbuild": "~0.28.2",
+    "tsx": "^4.23.16"
   }
 }

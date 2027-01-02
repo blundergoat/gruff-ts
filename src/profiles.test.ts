@@ -162,6 +162,18 @@ test("CLI profile strict overrides a config profile minimal", () => {
   assert.equal(analyseProject(namingFixture, { config: minimalConfig, profile: "gruff.strict" }).findings.some((finding) => finding.ruleId === "naming.short-variable"), true, "CLI strict re-enables naming over config minimal");
 });
 
+// A rule the user names must run or the empty report would look like a passed check. The mixed list used to hide the one that was off.
+test("a rule named on the command line runs where the project turned it off", () => {
+  const files = { "long.ts": `const xy = 1;\n${"console.log(xy);\n".repeat(4)}` };
+  const config = { profile: "gruff.minimal", rules: { "size.file-length": { enabled: false, threshold: 3 }, "naming.short-variable": { enabled: true } } };
+  const execution = { includeRules: ["size.file-length", "naming.short-variable"], excludeRules: [], includePillars: [], excludePillars: [] };
+  // Returns the sorted rule IDs reported when these selectors run against the project above.
+  const reported = (selectors: typeof execution): string[] => analyseProject(files, { config, execution: selectors }).findings.map((finding) => finding.ruleId).sort();
+  assert.deepEqual(reported(execution), ["naming.short-variable", "size.file-length"]);
+  assert.deepEqual(reported({ ...execution, includeRules: ["size.file-length"] }), ["size.file-length"]);
+  assert.deepEqual(reported({ ...execution, excludeRules: ["size.file-length"] as never[] }), ["naming.short-variable"]);
+});
+
 test("built-in profiles reference only catalogue rule ids", () => {
   const offenders = [...BUILT_IN_PROFILES.entries()].flatMap(([name, definition]) => [...definition.rules.keys()].filter((ruleId) => !isKnownRuleId(ruleId)).map((ruleId) => `${name}:${ruleId}`));
   assert.deepEqual(offenders, [], "built-in profiles reference unknown rule ids");
@@ -186,7 +198,7 @@ test("profile summaries report all three built-ins with monotonic enabled counts
     "sensitive-data.aws-access-key",
     "sensitive-data.database-url-password",
     "sensitive-data.jwt-token",
-    "test-quality.discarded-check",
+    "waste.async-promise-executor",
     "waste.swallowed-catch",
     "waste.useless-return",
   ]);

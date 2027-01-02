@@ -130,7 +130,7 @@ function isHoisted(statement: Statement): boolean {
  * @param comments - optional precomputed comments from the same source snapshot
  * @returns Nothing. Writes `waste.unused-import` findings to `findings` in stable order.
  */
-export function analyseUnusedImports(file: SourceFile, source: string, rawSource: string, findings: Finding[], parsed?: ParsedScript, comments?: CommentRecord[]): void {
+export function analyseUnusedImports(file: SourceFile, source: string, rawSource: string, findings: Finding[], parsed?: ParsedScript, comments?: readonly CommentRecord[]): void {
   const linked = jsDocLinkTargets(rawSource, comments);
   if (parsed) {
     const bindings = namedImportBindings(parsed).filter((binding) => !linked.has(binding.name));
@@ -237,7 +237,7 @@ function isTypeHeritageReference(node: Node): boolean {
  * @param comments - comment spans already collected by the analyser when available
  * @returns Local names targeted by inline links or see tags.
  */
-function jsDocLinkTargets(source: string, comments?: CommentRecord[]): Set<string> {
+function jsDocLinkTargets(source: string, comments?: readonly CommentRecord[]): Set<string> {
   const names = new Set<string>();
   if (!source.includes("{@link") && !source.includes("@see")) return names;
   for (const record of comments ?? commentRecords(source)) {

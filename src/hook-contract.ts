@@ -14,14 +14,13 @@ import type { DeclarationSpan } from "./baseline-identity.ts";
 import { ChangedRegionError } from "./changed-regions.ts";
 import { defaultConfigPath } from "./config.ts";
 import { absolutize, displayPath, linkTargetPath } from "./discovery.ts";
-import { VERSION } from "./constants.ts";
 import { conflictedFiles } from "./findings-helpers.ts";
+import { analyzerInfo, HOOK_CONTRACT_VERSION } from "./quick-answers.ts";
 import { BUILT_IN_PROFILES } from "./profiles.ts";
 import { ruleDescriptors } from "./rules.ts";
 import type { AnalysisOptions, AnalysisReport, Confidence, Finding, HookAnalysisReports as HookAnalysisViews, RunDiagnostic, Severity, SkippedPath, SuppressionSummary } from "./types.ts";
 
 type HookScope = "line" | "symbol" | "file" | "project";
-type FlagOrder = "any" | "flags-before-path";
 type HookAnalysisRunner = ((options: AnalysisOptions) => AnalysisReport) & {
   hookViews?: typeof analyseHookReports;
 };
@@ -139,7 +138,6 @@ interface HookFinding {
 // What a baseline made of each finding this run produced, so the payload can report a status per finding.
 type HookBaselineStatuses = Map<string, string>;
 
-const HOOK_CONTRACT_VERSION = "gruff.hook.v2";
 const FILE_SCOPE_RULE_IDS = new Set(["design.large-module-concentration", "docs.missing-file-overview", "size.file-length"]);
 const PROJECT_SCOPE_RULE_IDS = new Set(["design.circular-import"]);
 const SEVERITY_RANK: Record<Severity, number> = { error: 0, warning: 1, advisory: 2 };
@@ -150,45 +148,6 @@ const DESCRIPTORS = new Map(ruleDescriptors().map((descriptor) => [descriptor.ru
 // Every number a finding's subject can carry after its symbol; the trailing group is the declaration ordinal.
 const TRAILING_ORDINAL = /#(\d+)$/u;
 const CONFIG_ERROR_REMEDIATION = "Fix the reported problem in .gruff-ts.yaml, or pass --no-config to run without it.";
-
-/**
- * Builds the `gruff.hook.v2` capability handshake so consumers can use its stable `supports` and `flags` fields before requesting analysis.
- *
- * @returns Pretty-printed JSON with a trailing newline advertising contract version, analyzer info, supported features, and CLI flags.
- */
-export function renderHookCapabilities(): string {
-  return JSON.stringify({
-    contractVersion: HOOK_CONTRACT_VERSION,
-    analyzer: analyzerInfo(),
-    supports: {
-      baseline: true,
-      baselineV3: true,
-      changedRanges: true,
-      confidenceGate: true,
-      deepScanBudget: true,
-      // Producer advertisement only: diagnostics are always reported in-band; the advertised
-      // failOnDiagnostics flag is the explicit consumer request that changes exit semantics.
-      diagnostics: true,
-      diff: true,
-      ignoreReport: true,
-      metadata: true,
-      newOnly: true,
-      scopeField: true,
-      sizeBandCrossings: true,
-      stableIdentity: true,
-    },
-    flags: {
-      baseline: "--baseline",
-      changedRanges: "--changed-ranges",
-      deepScanBudget: "--deep-scan-budget",
-      diff: "--diff",
-      failOnDiagnostics: "--fail-on-diagnostics",
-      minConfidence: "--min-confidence",
-      sizeBandCrossings: "--report-size-crossings",
-    },
-    flagOrder: "any" satisfies FlagOrder,
-  }, null, 2) + "\n";
-}
 
 /**
  * Builds the hook response from the findings the integration can act on for this edit.
@@ -469,15 +428,6 @@ function reachesHookGate(finding: HookFinding, gate: HookExitGate): boolean {
   const severity = SEVERITY_GATE_RANK[finding.severity] ?? 0;
   const confidence = CONFIDENCE_GATE_RANK[finding.confidence] ?? CONFIDENCE_GATE_RANK.high;
   return severity >= SEVERITY_GATE_RANK[gate.failOn] && confidence >= CONFIDENCE_GATE_RANK[gate.minConfidence];
-}
-
-/**
- * Builds the analyzer identity block shared by the capability and report envelopes.
- *
- * @returns Object identifying the analyzer name (`"gruff-ts"`) and current `VERSION`.
- */
-function analyzerInfo(): { name: "gruff-ts"; version: string } {
-  return { name: "gruff-ts", version: VERSION };
 }
 
 /**

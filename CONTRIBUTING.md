@@ -49,7 +49,7 @@ Runtime code lives under `src/`:
   packs, fixtures, reports, and CLI surfaces.
 
 Keep changes small and local. Do not add runtime dependencies beyond
-`commander`, `tsx`, and `typescript` unless explicitly approved first.
+`commander` and `typescript`. Checkouts use `tsx` for development, and `npm run build` uses `esbuild` to prepare the installed package.
 
 ## Making Rule Changes
 

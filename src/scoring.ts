@@ -59,8 +59,8 @@ function scoreReport(findings: Finding[], evaluatedFiles: number, evaluatedPilla
   const penalties = scoringPenaltyMap(findings);
   // Use each finding in both the pillar breakdown and the list of files a user can address.
   for (const finding of findings) {
-    byPillar.set(finding.pillar, [...(byPillar.get(finding.pillar) ?? []), finding]);
-    byFile.set(finding.filePath, [...(byFile.get(finding.filePath) ?? []), finding]);
+    appendToGroup(byPillar, finding.pillar, finding);
+    appendToGroup(byFile, finding.filePath, finding);
   }
   const scoredPillars = [...new Set([...evaluatedPillars, ...byPillar.keys()])];
   const pillars = scoredPillars.map((pillar) => {
@@ -105,7 +105,7 @@ function correlatedClusters(findings: Finding[], penalties: ReadonlyMap<Finding,
   for (const finding of findings) {
     const key = complexityClusterKey(finding);
     if (key) {
-      groups.set(key, [...(groups.get(key) ?? []), finding]);
+      appendToGroup(groups, key, finding);
     }
   }
   return [...groups.values()]
@@ -256,7 +256,7 @@ function scoringPenaltyMap(findings: Finding[]): Map<Finding, number> {
     penalties.set(finding, findingWeight(finding));
     const key = complexityClusterKey(finding);
     if (key) {
-      clusters.set(key, [...(clusters.get(key) ?? []), finding]);
+      appendToGroup(clusters, key, finding);
     }
   }
   for (const cluster of clusters.values()) {
@@ -343,6 +343,23 @@ function compositeLine(composite: number | null, gradeLetter: string | null): st
   return composite === null || gradeLetter === null
     ? "Composite: n/a (nothing evaluated)"
     : `Composite: ${gradeLetter} (${composite.toFixed(2)} / 100)`;
+}
+
+/**
+ * Add one finding to its group in place, so grouping a large scan stays linear in its findings.
+ *
+ * @param groups - group lists this module owns, keyed by pillar, file or cluster
+ * @param key - group the finding belongs to
+ * @param finding - finding to append
+ * @returns Nothing. Appends to the group's list, creating it for the first member.
+ */
+function appendToGroup<Key>(groups: Map<Key, Finding[]>, key: Key, finding: Finding): void {
+  const group = groups.get(key);
+  if (group) {
+    group.push(finding);
+  } else {
+    groups.set(key, [finding]);
+  }
 }
 
 export { compositeLine, scoreReport, summarize, exitFor, severityGradeBreakdown };

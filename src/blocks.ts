@@ -60,6 +60,7 @@ interface FunctionBlockScan {
   isCodeLine: readonly boolean[];
   patterns: RegExp[];
   reExportedNames: ReadonlySet<string>;
+  blocks?: FunctionBlock[];
 }
 
 const FUNCTION_BLOCK_PATTERNS = functionBlockPatterns();
@@ -447,10 +448,14 @@ function isTestInvocationLine(line: string): boolean {
  */
 export function functionBlocks(source: string, codeSource = source, parsed?: ParsedScript): FunctionBlock[] {
   const scan = functionBlockScan(source, codeSource, parsed);
-  const matchPoints = matchPointsFor(scan, parsed);
-  const ownedCallableNodes = ownedCallables(matchPoints, parsed);
-  // Share ownership so enclosing block metrics skip nested callables that have their own blocks.
-  return matchPoints.map((point) => functionBlockFromPoint(scan, point, ownedCallableNodes));
+  // The baseline's spans and the rule pass ask for the same blocks, so each scan builds them once.
+  if (!scan.blocks) {
+    const matchPoints = matchPointsFor(scan, parsed);
+    const ownedCallableNodes = ownedCallables(matchPoints, parsed);
+    // Share ownership so enclosing block metrics skip nested callables that have their own blocks.
+    scan.blocks = matchPoints.map((point) => functionBlockFromPoint(scan, point, ownedCallableNodes));
+  }
+  return scan.blocks;
 }
 
 /**

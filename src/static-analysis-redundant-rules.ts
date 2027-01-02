@@ -141,6 +141,10 @@ function staticAnalysisRedundantAssertions(file: SourceFile, block: FunctionBloc
  * @returns Matching typeof-function redundant assertion candidates across all supported patterns.
  */
 function typeofFunctionAssertions(file: SourceFile, rawSource: string, codeSource: string, staticContext: StaticAnalysisSourceContext): StaticAnalysisRedundantAssertion[] {
+  // Collecting the facts reads the whole file, and few test bodies hold an assertion that needs them.
+  if (!rawSource.includes("typeof")) {
+    return [];
+  }
   const functionFacts = staticFunctionFacts(file, staticContext);
   return TYPEOF_FUNCTION_ASSERTION_PATTERNS.flatMap((pattern) => typeofFunctionAssertionsForPattern(file, rawSource, codeSource, functionFacts, pattern));
 }

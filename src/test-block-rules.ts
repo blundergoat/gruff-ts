@@ -439,7 +439,7 @@ function controlFlowContainsNonFixtureLoop(source: string): boolean {
  * @param source - masked test body, read past the segment when a loop without braces spans several lines
  * @param start - character offset in source where the loop keyword begins
  * @param segment - masked loop text containing the header and body to check
- * @returns True if each recognized chain has a label. False for an unrecognized loop, an unsafe branch, or missing bindings or recognized calls.
+ * @returns True if a subtest title or the assertion itself identifies each case.
  */
 function isLabeledCaseLoop(source: string, start: number, segment: string): boolean {
   const hasBodyBrace = controlFlowBodyBraceIndex(segment, 0, -1) !== undefined;
@@ -447,18 +447,22 @@ function isLabeledCaseLoop(source: string, start: number, segment: string): bool
   if (!parts) {
     return false;
   }
-  if (hasUnsafeFixtureLoopBranch("", parts.body)) {
-    return false;
-  }
   const boundNames = loopBoundNames(parts.header);
   if (boundNames.length === 0) {
     return false;
   }
-  // Reject the exemption when the loop mixes in assertion forms (`should.be`, `.resolves`/`.rejects`) that have no verified per-case label.
-  if (/\.\s*should\s*\.\s*be\s*\./.test(parts.body) || /\.\s*(?:rejects|resolves)\b/.test(parts.body)) {
+  const body = withoutNamedSubtests(parts.body, boundNames);
+  if (body !== parts.body && !hasAssertion(body)) {
+    return true;
+  }
+  if (hasUnsafeFixtureLoopBranch("", body)) {
     return false;
   }
-  const assertionCalls = assertionCallChains(parts.body);
+  // Reject the exemption when the loop mixes in assertion forms (`should.be`, `.resolves`/`.rejects`) that have no verified per-case label.
+  if (/\.\s*should\s*\.\s*be\s*\./.test(body) || /\.\s*(?:rejects|resolves)\b/.test(body)) {
+    return false;
+  }
+  const assertionCalls = assertionCallChains(body);
   if (assertionCalls.length === 0) {
     return false;
   }
@@ -466,8 +470,38 @@ function isLabeledCaseLoop(source: string, start: number, segment: string): bool
   if (!hasBodyBrace && !assertionCalls.every((call) => /^(?:assert(?:\.[A-Za-z]+)?|expect)\s*[(<]/.test(call))) {
     return false;
   }
-  const labelNames = loopDerivedLocalNames(parts.body, boundNames);
+  const labelNames = loopDerivedLocalNames(body, boundNames);
   return assertionCalls.every((call) => hasLoopCaseLabel(call, labelNames));
+}
+
+// A context method such as t.test(title, options, callback). A bare test() registers a different test.
+const SUBTEST_CALL_OPENER = /\b[A-Za-z_$][\w$]*\s*\.\s*test\s*\(/g;
+
+/**
+ * Skip assertions covered by a subtest title that the runner prints on failure.
+ * The outer scan still visits loops nested inside each callback.
+ *
+ * @param body - masked loop body, including any assertions beside the subtests
+ * @param boundNames - names introduced by the loop header
+ * @returns The body with named subtests removed, retaining separate statements on each side.
+ */
+function withoutNamedSubtests(body: string, boundNames: string[]): string {
+  let labels: Set<string> | undefined;
+  let start = 0;
+  const remaining: string[] = [];
+  for (const match of body.matchAll(SUBTEST_CALL_OPENER)) {
+    if (match.index < start) continue;
+    const close = matchingCloseParen(body, match.index + match[0].length - 1);
+    if (close === undefined) continue;
+    const [title = "", ...rest] = assertionArguments(body.slice(match.index, close + 1));
+    // A RegExp.test(value) call has no callback. Options may precede a subtest callback.
+    if (!rest.some((arg) => /^\s*(?:async\s*)?(?:function\b|(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>)/.test(arg))) continue;
+    labels ??= loopDerivedLocalNames(body, boundNames);
+    if (!mentionsName(title, labels)) continue;
+    remaining.push(body.slice(start, match.index));
+    start = close + 1;
+  }
+  return remaining.concat(body.slice(start)).join(" ");
 }
 
 // Only call forms with supported per-case label arguments can clear a loop warning; `.should.be` matchers have no proved label form.
@@ -518,7 +552,7 @@ const VALUE_BINDING = /\b(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^{};]*\}
  * @param boundNames - names bound by the loop itself
  * @returns The loop's own names, followed by the local names derived from them.
  */
-function loopDerivedLocalNames(body: string, boundNames: string[]): string[] {
+function loopDerivedLocalNames(body: string, boundNames: string[]): Set<string> {
   const caseNames = new Set(boundNames);
   for (const match of body.matchAll(VALUE_BINDING)) {
     const [text, keyword, pattern = "", operator] = match;
@@ -530,7 +564,7 @@ function loopDerivedLocalNames(body: string, boundNames: string[]): string[] {
     if (isNestedLoop && /\b(?:entries|keys)\s*\(/.test(origin)) continue;
     if (mentionsName(origin, caseNames)) patternNames(pattern).forEach((name) => caseNames.add(name));
   }
-  return [...caseNames];
+  return caseNames;
 }
 
 /**
@@ -552,7 +586,8 @@ function patternNames(pattern: string): string[] {
  * @returns True when a name appears.
  */
 function mentionsName(expression: string, names: ReadonlySet<string>): boolean {
-  return (expression.match(/[A-Za-z0-9_$]+/g) ?? []).some((word) => names.has(word));
+  // Keep the dot on property names so fixed.row cannot stand in for row. Spread leaves its operand visible.
+  return (expression.match(/\.\.\.|(?:\.\s*)?[\w$]+/g) ?? []).some((word) => names.has(word));
 }
 
 /**
@@ -612,14 +647,14 @@ function loopBoundNames(header: string): string[] {
  * @param boundNames - loop bindings and derived local names accepted as case labels
  * @returns True when the assertion message or expected operand matches a label name; false otherwise.
  */
-function hasLoopCaseLabel(statement: string, boundNames: string[]): boolean {
+function hasLoopCaseLabel(statement: string, boundNames: ReadonlySet<string>): boolean {
   const argumentsList = assertionArguments(statement);
   const isBinaryAssert = /^assert\.(?:(?:not)?(?:strictEqual|deepStrictEqual|equal|deepEqual)|throws|rejects|match|doesNotMatch)\b/i.test(statement);
   const isExpect = /^expect\s*\(/.test(statement);
   const message = argumentsList[isBinaryAssert ? 2 : 1] ?? "";
   const matcher = isExpect ? statement.slice((matchingCloseParen(statement, statement.indexOf("(")) ?? statement.length) + 1) : "";
   const expected = isBinaryAssert ? argumentsList[1] ?? "" : isExpect ? assertionArguments(matcher)[0] ?? "" : "";
-  return boundNames.some((name) => new RegExp(`(?<![\\w$])${escapeRegex(name)}(?![\\w$])`).test(message) || expected.trim() === name);
+  return mentionsName(message, boundNames) || boundNames.has(expected.trim());
 }
 
 /**

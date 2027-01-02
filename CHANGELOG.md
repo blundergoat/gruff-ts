@@ -1,72 +1,93 @@
 # Changelog
 
-## v0.9.0 - 2026-12-27
+## Unreleased
 
 ### Added
 
-- Enable `test-quality.discarded-check` to flag Vitest matcher methods that a test reads without calling, including awaited promise matchers.
+- Enable `waste.async-promise-executor` to find an await that can reject before a new Promise settles. The warning points to the operation and stays off by default.
 
 ### Changed
 
-- `init` now writes a smaller config that inherits rule defaults on upgrade. `init --force` keeps local ignores and overrides that differ from current defaults, and lists each setting it removes.
-- Text reports show scan status and reviewed counts. Security findings come first, and selected documentation rules show at most ten examples each. Use `analyse --format json` for the complete list.
-- When no script can be parsed, the composite grade is now `n/a` and the JSON score is `null`. The scan still exits 2 on parse failures.
-
-- **BREAKING: TypeScript baselines now use `gruff.baseline.v4`.** Older readers could hide a new warning on a different function with the same name. They refuse v4. Version 0.9.0 reads v3 conservatively and requires a separate file even with `--force`. Reviews of `docs.missing-error-behavior-doc` and of a second function with the same name come back as new. So do reviews of a name that a function shares with a class-field function, or with a variable or type that has a warning. A few code-scanning alerts can close and reopen once: 244 of 42,540 identities changed in eight projects. [Verify the original reviews before upgrading](UPGRADING.md#upgrade-a-typescript-v3-baseline).
-- `analyse` and `summary` refuse to overwrite a baseline if a narrower scan would discard unchecked reviews. Repeat the original scan or pass `--force` to discard them.
-- A successful baseline save exits `0` when it accepts all findings. Only unsaved findings can trip the exit gate.
-- A bare `--generate-baseline` now writes `gruff-baseline.json` at the project root. To keep saving in the current directory, type `--generate-baseline gruff-baseline.json`.
-- **BREAKING** Changed-line runs can no longer save a baseline, even with `--force`. Run `--generate-baseline` separately without a diff or line filter.
-- `sensitive-data.private-key` also reports private keys with a password and OpenPGP private keys.
-- `docs.todo-without-tracking` and `docs.fixture-purpose-missing` now give advice that clears the finding, such as adding a tracking URL, issue id, owner or date to a TODO.
-- `docs.missing-why-for-complex-code` is now off by default. Set `rules.docs.missing-why-for-complex-code.enabled` to `true` to keep the check. It reads only the leading comment and now advises keeping useful explanations beside the branch.
-- `init` suggests `analyse . --generate-baseline` and then a plain `analyse .`, because `analyse` finds `gruff-baseline.json` on its own.
-- `hook --diff -` now reports whole-file findings, such as `size.file-length`, for files that the patch adds, renames or copies, so `--fail-on` can stop on them. For files that the patch only edits, they stay hidden.
+- **BREAKING:** `analyse --include-rule` now runs the rule you name even if it is off by default or your project turned it off. Before, it exited `2` for that rule alone and skipped it without a message in a longer list.
+  A script that names a disabled rule can get new findings and fail its gate. To keep the rule off, remove it from `--include-rule`.
+- Single-file checks follow imports without listing the whole project. Full scans also run faster on projects with many findings.
+- Installed commands start faster because the package ships compiled JavaScript. Checkouts still run the TypeScript source. The npm package no longer includes `src/` or needs `tsx` at runtime.
+- **BREAKING:** `test-quality.discarded-check` now warns by default about Vitest matchers that a test reads without calling.
+  A gate that fails on warnings can now fail after upgrading. To opt out, set `rules.test-quality.discarded-check.enabled` to `false`.
 
 ### Fixed
 
-- `waste.useless-return` no longer asks you to delete a `return;` that the code needs. It now reports only the last statement of a function that returns nothing, not an early exit from a loop, condition or `try`.
-- `test-quality.loop-in-test` now accepts a failure message that names a value taken from the loop variable, such as a destructured field, a second `const` or an item from a nested list. It also reads messages in loops written without braces.
-- `docs.missing-error-behavior-doc` no longer asks for a `@throws` tag on a commented `test(...)` or `it(...)` call. Helper functions in test files still need one.
-- `docs.missing-side-effect-doc` now accepts a comment that names the change in ordinary words, such as "Saves the report" or "Runs the build". It no longer reports type declarations, or a function whose name is the only thing that looks like a change.
-- `docs.missing-invariant-doc` now reports only a function that returns a sorted list or uses a `schemaVersion` or `fingerprint` field, or an interface that declares one. Everyday words such as `baseline` and `finding` no longer trigger it, and a comment that mentions the order passes.
-- Comment checks no longer judge a function by a comment that belongs to the code before it. A comment above a test, class, outer function or variable used to count as the comment of a function on the next line, which mostly led to wrong `docs.missing-error-behavior-doc` findings. A comment above the function's own decorator, modifier or overload signature still counts.
-- `design.circular-import` no longer reports a cycle that exists only in type annotations, or between ORM entities that name each other in decorator callbacks such as `@ManyToOne(() => User)`. It still reports entity pairs that can crash when they load: a class that extends the other, or a plain `user: User` property in an ES module.
-- `design.circular-import` now follows imports without names, such as `import "./register"`.
-- `docs.fixture-purpose-missing` no longer mistakes Angular's `ComponentFixture` for test data.
-- `docs.todo-without-tracking` now accepts an owner or ticket in the marker, such as `TODO(alex)`, and a link on another line of the same comment.
-- `docs.suppression-without-rationale` now reads a reason after a colon, as Biome and Istanbul write it, and a comment above the directive that mentions the tool, such as "Prettier would drop these parentheses". Prose that only mentions a directive no longer counts as one.
-- `modernisation.ts-comment-without-rationale` now accepts a short reason such as `-- untyped`, and no longer reads directives inside strings. It also finds a bare `/* @ts-ignore */` that shares its line with code.
-- `naming.class-file-mismatch` now accepts a path that already names the class, such as `photo.entity.ts` for `Photo` or `db2/src/query.ts` for `Db2Query`. It skips `index`, `main` and test files.
-- Missing-comment checks now find a comment above a multi-line decorator or above a block that holds only tags, such as `/** @internal */`.
-- `docs.stale-param-tag` now accepts a tag for another overload's parameter, for a destructured key or for TypeScript's `this`. `docs.missing-param-tag` no longer asks for a tag on `this`.
-- Findings on a class method now point at the method. A decorated field directly above it, such as `@Input() data = [];`, used to pull the line up. Line-based fingerprints of these findings change.
-- `waste.unused-import` no longer reports `h`, `Fragment` or an `@jsx` function that JSX in the file uses.
-- `test-quality.global-state-mutation` now accepts a value that the test restores in a covering `finally` or a registered `afterEach` in its suite or file.
-- `modernisation.tsconfig-strict-disabled` knows that TypeScript 6 turns `strict` on by default. The three `tsconfig` checks skip solution files, which only list other projects.
-- `security.url-dependency` no longer reports a `file:` folder inside the project. Archives and folders outside it still report.
-- `security.new-function` no longer reports fixed text, `security.eval-call` no longer reports `page.$eval`, and `security.sql-concatenation` accepts a statement that inserts only names quoted by a helper such as `escapeId(table)`.
-- `modernisation.var-declaration` accepts `var` inside `declare global`, and `waste.exported-any` ignores an export that is only named `any`.
-- `waste.unreachable-code` now reads whole statements. It no longer reports code after an `if` without braces, however its condition is laid out, after `process.exit = value`, or a function declared below a `return`. It now also finds code after `break`, `continue`, an empty line, or an `if` whose two branches both leave.
-- A `.gitignore` class with a reversed range, such as `[z-a]`, or with a dash after `!`, such as `[!-.]`, no longer stops the scan. Gruff now reads dashes in a class as Git does, including the escaped dash in `[a\-z]`.
-- `security.inner-html` no longer reports a plain read such as `props.dangerouslySetInnerHTML`, or HTML that is fixed text or cleaned by `dompurify`, `isomorphic-dompurify` or `sanitize-html`. A sanitizer whose options let scripts through, such as `allowedTags: false`, still reports.
-- `security.javascript-url` no longer reports a check such as `url.startsWith("javascript:")` or a list of blocked schemes. `security.eval-call` no longer reports a method named `eval` on another object, such as `redis.eval(script)`. The `eval` of a browser window still reports, such as `frame.contentWindow.eval(code)`.
-- `security.github-actions-unpinned-action` accepts a container image pinned by digest, and `test-quality.unused-mock` counts the uses of a mock whose name starts with `$`.
-- `security.github-actions-unpinned-action` no longer reports actions of the project's own GitHub owner. It reads the owner from `repository` in `package.json`.
-- `sensitive-data.private-key` no longer reports a block that is empty or holds only a mask, such as `...` or `****`, or a placeholder such as `<your key here>`.
-- `modernisation.ts-comment-without-rationale` now reports a bare `// @ts-nocheck`. It skips a directive that is not on the last line of its comment, because TypeScript ignores it there.
-- If you use a baseline, two kinds of reviewed findings can come back once: `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Generate the baseline again to accept them.
-- The refusal for another Gruff tool's baseline now names that tool and suggests a separate filename, whichever baseline format the file uses. A newer format used to be reported only as unsupported.
-- A config file, `tsconfig.json` or default baseline that is a pipe or a link to a device no longer makes gruff-ts hang or run out of memory. Scans treat such a file as missing, and `init --force` does not overwrite it.
-- gruff-ts no longer loads its own code with the settings of the scanned project's `tsconfig.json`. When you ran it from a checkout of its repository, a `paths` entry there could make it run a file of that project. The installed package was not affected.
+- `security.sql-concatenation` no longer misses a value joined inside SQL quotes, such as `db.query("SELECT * FROM users WHERE id = '" + id + "'")`, or the same query with the two kinds of quote swapped.
+  These are still low-confidence warnings. `--fail-on warning` can now exit `1` on them unless you also set `--min-confidence medium`.
+- `test-quality.loop-in-test` now accepts subtests that name the case in their title, such as `await t.test(row.name, () => { assert.ok(valid(row)); })`.
+
+## v0.9.0 - 2026-12-30
+
+### Added
+
+- `test-quality.discarded-check` flags Vitest matchers that a test reads without calling, including awaited promise matchers. It is off by default.
+
+### Changed
+
+- **BREAKING: TypeScript baselines now use `gruff.baseline.v4`.** Older versions refuse v4, and could hide a new warning on a different function with the same name. Version 0.9.0 still reads v3 but never replaces the file, even with `--force`. These reviews come back as new: `docs.missing-error-behavior-doc`, a second function with the same name, and any name that a function shares with a class-field function, or with a variable or type that has a warning. A few code-scanning alerts can close and reopen once: 244 of 42,540 identities changed in eight projects. [Verify the original reviews before upgrading](UPGRADING.md#upgrade-a-typescript-v3-baseline).
+- **BREAKING:** Changed-line runs can no longer save a baseline, even with `--force`. Run `--generate-baseline` separately, without a diff or line filter.
+- If you use a baseline, two more kinds of reviewed findings can come back once: `docs.missing-public-doc` on a class with a decorator, and `design.circular-import` on a cycle that now has fewer files. Generate the baseline again to accept them.
+- `analyse` and `summary` refuse to overwrite a baseline if a narrower scan would drop reviews it did not check. Repeat the original scan, or pass `--force` to drop them.
+- Saving a baseline exits `0` when it accepts every finding. Only unsaved findings can trip the exit gate.
+- A bare `--generate-baseline` now writes `gruff-baseline.json` at the project root. To save in the current directory, type `--generate-baseline gruff-baseline.json`.
+- `init` writes a smaller config that inherits rule defaults on upgrade. `init --force` keeps local ignores and overrides that differ from current defaults, and lists each setting it removes.
+- `init` suggests `analyse . --generate-baseline` and then a plain `analyse .`, which finds `gruff-baseline.json` on its own.
+- Text reports show scan status and reviewed counts, with security findings first. Selected documentation rules show at most ten examples each. Use `analyse --format json` for the complete list.
+- When no script can be parsed, the composite grade is now `n/a` and the JSON score is `null`. The scan still exits `2` on parse failures.
+- `hook --diff -` now reports whole-file findings, such as `size.file-length`, for files the patch adds, renames or copies, so `--fail-on` can stop on them. They stay hidden for files it only edits.
+- `sensitive-data.private-key` also reports password-protected and OpenPGP private keys.
+- `docs.missing-why-for-complex-code` is now off by default. To keep it, set `rules.docs.missing-why-for-complex-code.enabled` to `true`. It reads only the leading comment, and now advises keeping useful explanations beside the branch.
+- `docs.todo-without-tracking` and `docs.fixture-purpose-missing` now give advice that clears the finding, such as adding a tracking URL, issue id, owner or date to a TODO.
+
+### Fixed
+
 - `analyse` and `hook` no longer skip a file with merge conflicts or stop with an unrelated error. `--diff unstaged` checks the whole file, and `--diff staged` exits `2` and names the file.
 - `hook --report-size-crossings` now compares functions that share a name in the order they appear, and only if both versions have the same number of them.
+- The error for another Gruff tool's baseline now names that tool and suggests a separate filename, whichever format the file uses. A newer format used to be reported only as unsupported.
+- Scans no longer hang or run out of memory when a config file, `tsconfig.json` or default baseline is a pipe or a link to a device. They treat it as missing, and `init --force` does not overwrite it.
+- Gruff no longer loads its own code with the scanned project's `tsconfig.json` settings. If you ran Gruff from a checkout of its repository, a `paths` entry in that file could make it run one of the project's files. The installed package was not affected.
+- A `.gitignore` class with a reversed range, such as `[z-a]`, or with a dash after `!`, such as `[!-.]`, no longer stops the scan. Gruff now reads dashes in a class as Git does, including the escaped dash in `[a\-z]`.
+- Findings on a class method now point at the method. A decorated field directly above it, such as `@Input() data = [];`, used to pull the line up. Line-based fingerprints of these findings change.
+- Comment checks no longer judge a function by the comment on a test, class, outer function or variable that starts just above it. This mostly caused wrong `docs.missing-error-behavior-doc` findings. A comment above the function's own decorator, modifier or overload signature still counts.
+- Missing-comment checks now find a comment above a multi-line decorator, or above a block that holds only tags, such as `/** @internal */`.
+- `docs.missing-error-behavior-doc` no longer asks for `@throws` on a commented `test(...)` or `it(...)` call. Helper functions in test files still need it.
+- `docs.missing-side-effect-doc` accepts a comment that names the change in ordinary words, such as "Saves the report" or "Runs the build". It skips type declarations, and functions where only the name looks like a change.
+- `docs.missing-invariant-doc` reports only functions that return a sorted list or use a `schemaVersion` or `fingerprint` field, and interfaces that declare one. Everyday words such as `baseline` and `finding` no longer trigger it, and a comment that mentions the order passes.
+- `docs.suppression-without-rationale` accepts a reason after a colon, as Biome and Istanbul write it, or in a comment above the directive that mentions the tool, such as "Prettier would drop these parentheses". It no longer treats prose that only mentions a directive as one.
+- `docs.todo-without-tracking` accepts an owner or ticket in the marker, such as `TODO(alex)`, or a link on another line of the same comment.
+- `docs.stale-param-tag` accepts a tag for another overload's parameter, a destructured key or TypeScript's `this`. `docs.missing-param-tag` no longer asks for a tag on `this`.
+- `docs.fixture-purpose-missing` no longer mistakes Angular's `ComponentFixture` for test data.
+- `design.circular-import` now follows imports without names, such as `import "./register"`. It no longer reports a cycle that exists only in type annotations, or between ORM entities that name each other in decorator callbacks such as `@ManyToOne(() => User)`. It still reports entity pairs that can crash when they load: a class that extends the other, or a plain `user: User` property in an ES module.
+- `naming.class-file-mismatch` accepts a path that already names the class, such as `photo.entity.ts` for `Photo` or `db2/src/query.ts` for `Db2Query`. It skips `index`, `main` and test files.
+- `modernisation.ts-comment-without-rationale` now reports a bare `// @ts-nocheck`, and a bare `/* @ts-ignore */` that shares its line with code. It accepts a short reason such as `-- untyped`. It skips directives inside strings, and any that is not on the last line of its comment, because TypeScript ignores it there.
+- `modernisation.tsconfig-strict-disabled` knows that TypeScript 6 turns `strict` on by default. The three `tsconfig` checks skip solution files, which only list other projects.
+- `modernisation.var-declaration` accepts `var` inside `declare global`.
+- `security.inner-html` no longer reports a plain read such as `props.dangerouslySetInnerHTML`, or HTML that is fixed text or cleaned by `dompurify`, `isomorphic-dompurify` or `sanitize-html`. It still reports a sanitizer whose options let scripts through, such as `allowedTags: false`.
+- `security.eval-call` no longer reports `page.$eval`, or a method named `eval` on another object, such as `redis.eval(script)`. It still reports the `eval` of a browser window, such as `frame.contentWindow.eval(code)`.
+- `security.new-function` no longer reports fixed text.
+- `security.javascript-url` no longer reports a check such as `url.startsWith("javascript:")` or a list of blocked schemes.
+- `security.sql-concatenation` accepts a statement that inserts only names quoted by a helper such as `escapeId(table)`, unless one is inside a SQL string.
+- `security.github-actions-unpinned-action` accepts a container image pinned by digest, and skips actions from the project's own GitHub owner, read from `repository` in `package.json`.
+- `security.url-dependency` no longer reports a `file:` folder inside the project. It still reports archives, and folders outside the project.
+- `sensitive-data.private-key` no longer reports a block that is empty or holds only a mask, such as `...` or `****`, or a placeholder such as `<your key here>`.
+- `test-quality.loop-in-test` accepts a failure message that names a value taken from the loop variable, such as a destructured field, a second `const` or an item from a nested list. It also reads messages in loops without braces.
+- `test-quality.global-state-mutation` accepts a value that the test restores in a covering `finally`, or in a registered `afterEach` in its suite or file.
+- `test-quality.unused-mock` counts the uses of a mock whose name starts with `$`.
+- `waste.useless-return` no longer asks you to delete a `return;` that the code needs. It reports only the last statement of a function that returns nothing, not an early exit from a loop, condition or `try`.
+- `waste.unreachable-code` now reads whole statements. It no longer reports code after an `if` without braces, code after `process.exit = value`, or a function declared below a `return`. It also finds code after `break`, `continue`, an empty line, or an `if` whose two branches both leave.
+- `waste.unused-import` no longer reports `h`, `Fragment` or an `@jsx` function that JSX in the file uses.
+- `waste.exported-any` ignores an export that is only named `any`.
 
 ## v0.8.0 - 2026-12-24
 
 ### Added
 
-- `hook --report-size-crossings` reports oversized functions that reach the upper size band. Use a single diff selector. Revision ranges and repeated `--diff` options exit with code `2`.
+- `hook --report-size-crossings` reports an oversized function when it reaches 1.5 times its length limit. Use a single diff selector. Revision ranges and repeated `--diff` options exit with code `2`.
 - `analyse` and `report` accept `--profile security` to run and score only security and sensitive-data rules. `--profile default` preserves the configured selection. Use a path such as `./default.json` or `./security.yaml` to load a profile file.
 - JSON analysis reports list the files counted in `paths.analysedFiles` under `paths.extensions.ts.paths.scanned`.
 
@@ -80,12 +101,12 @@
 ### Fixed
 
 - Diff scans now check source files that Git marks as binary. If a file contains a NUL byte, `analyse` and `hook` report it and exit with code `2`.
-- When a diff selects files, hooks can flag an unchanged module whose share grows as another file shrinks or disappears. A deletion-only diff that selects no files returns no findings.
-- Selective scans leave reviews for skipped rules unresolved. Generating a baseline with a diff saves the full review and reports only the files selected by the diff.
+- Hooks can flag a module you did not edit if another file shrinks or disappears and leaves it with a bigger share of the code. Deleted production files count even outside the paths you pass. A diff that only deletes files returns no findings.
+- Scans that skip some rules no longer count those rules' baseline entries as resolved. Generating a baseline with a diff saves the full review and reports only the files selected by the diff.
 - Plain comments can describe the return value directly. A `@returns` tag outside JSDoc still gets a warning. When plain prose needs both parameter and return tags, Gruff now requests both together.
 - Internal function documentation checks skip method signatures in types. The `@throws` check and missing-comment advice ignore locally caught errors.
 - A parameter with the same name as an import no longer counts as a use of that import. The advice now explains how to preserve module side effects.
-- `analyse --diff -` and `hook --diff -` now resolve nested `--relative` and `--no-relative` patches (including from intermediate subdirectories and with per-root ignore checks), analyse pure rename-only destinations whole-file, reject invalid octal modes and malformed binary blocks, skip unrelated broken files on zero-match runs, and report diff-scoped `analysedFiles`.
+- `analyse --diff -` and `hook --diff -` now accept Git patches made in a subdirectory, with `--relative` or `--no-relative`. They reject invalid file modes and broken binary sections, and `analysedFiles` counts only the patch's files. If a patch selects no files, broken files elsewhere no longer stop the run.
 - `--diff -` now waits for a patch that arrives slowly. Before, `hook` exited with code `2` and `analyse` crashed.
 - Diff scans no longer exit with code `2` when Git's diff is larger than 1 MiB. Hooks also compare earlier versions of files over that size.
 - `analyse --format json` no longer crashes when an ignored file or a missing path starts with a drive prefix such as `C:`.
@@ -94,8 +115,7 @@
 - `analyse --diff -` and `hook --diff -` now exit with code `2` for a reversed Git patch (`git diff -R`). Its line numbers may not match your files. Pipe the patch without `-R`, or swap the two revisions.
 - `analyse --diff -` and `hook --diff -` now exit with code `2` if the patch names an added or deleted file without its content, as `git diff -D` does for deletions. Pipe the patch without `-D`. Empty files still pass.
 - `analyse --diff -` and `hook --diff -` now exit with code `2` for a patch made with Git's `diff.mnemonicPrefix` setting. It used to pass without reporting anything. Pipe `git diff --src-prefix=a/ --dst-prefix=b/` instead.
-- `hook --report-size-crossings` now rejects `^!`, `^@`, and `^-` range shorthands as `usage-error` and fails closed when `bounded-deep-scan` skips structural analysis.
-- Diff-narrowed concentration analysis now accounts for deleted production files outside explicit target paths.
+- `hook --report-size-crossings` now rejects the range shorthands `^!`, `^@` and `^-` with a `usage-error`. It exits with code `2` if a scanned file is over the deep-scan limit, because it cannot compare function sizes there.
 
 ## v0.7.0 - 2026-12-12
 

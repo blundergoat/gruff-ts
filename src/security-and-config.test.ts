@@ -479,7 +479,8 @@ export function local(): void {
 });
 
 test("sql-concatenation flags query execute and raw attack shapes", () => {
-  // This fixture covers SQL sink variants, unknown runtime prefix interpolation, and safe parameterized counterparts.
+  // This fixture covers SQL sink variants, unknown runtime prefix interpolation, SQL that quotes the joined value, and safe counterparts.
+  // The plus sign in the last query belongs to the SQL.
   const report = analyseFixture(`function unsafe(db: any, client: any, knex: any, name: string, prefix: string, userPrefix: string, id: string): void {
   db.query(\`SELECT * FROM users WHERE name = \${name}\`);
   db.query(\`SELECT * FROM \${prefix}users WHERE name = \${name}\`);
@@ -487,15 +488,18 @@ test("sql-concatenation flags query execute and raw attack shapes", () => {
   db.query("SELECT * FROM t WHERE id = " + id);
   client.execute("DELETE FROM t WHERE id = " + id);
   knex.raw("UPDATE t SET name = " + name);
+  db.query("SELECT * FROM users WHERE id = '" + id + "'");
+  db.query('SELECT * FROM users WHERE id = "' + id + '"');
 }
 
 function safe(db: any, xpath: any, id: string): void {
   db.query("SELECT * FROM users WHERE id = ?", [id]);
   xpath.query("//item[@id='" + id + "']");
+  db.query("SELECT 'a' + 'b'");
 }
 `);
 
-  const expectedSqlFindingLines = [2, 3, 4, 5, 6, 7];
+  const expectedSqlFindingLines = [2, 3, 4, 5, 6, 7, 8, 9];
   const sqlFindings = report.findings.filter((finding) => finding.ruleId === "security.sql-concatenation");
 
   assert.deepEqual(

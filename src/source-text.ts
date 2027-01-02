@@ -384,6 +384,9 @@ function isRegexLiteralStart(previousCode: string, beforeSlash: string): boolean
  * @returns Copy of `source` with comment, string, template, and regex bodies replaced by spaces.
  */
 function maskNonCode(source: string): string {
+  if (lastMasked?.source === source) {
+    return lastMasked.masked;
+  }
   let result = "";
   const state = defaultMaskState();
   for (let index = 0; index < source.length; index += 1) {
@@ -391,8 +394,12 @@ function maskNonCode(source: string): string {
     result += step.text;
     index += step.skip;
   }
+  lastMasked = { source, masked: result };
   return result;
 }
+
+// The declaration spans and the rule pass mask the same file in turn, so the latest file's result is kept.
+let lastMasked: { source: string; masked: string } | undefined;
 
 /**
  * Masks template-literal bodies in `source` with spaces while preserving offsets and line-feed characters.
@@ -402,6 +409,10 @@ function maskNonCode(source: string): string {
  * @returns Copy of `source` with backtick template contents replaced by spaces.
  */
 function maskTemplateLiteralBodies(source: string): string {
+  // Only backtick templates are masked, so a file without one is returned as it is.
+  if (!source.includes("`")) {
+    return source;
+  }
   let result = "";
   const state = templateMaskState();
   for (let index = 0; index < source.length; index += 1) {

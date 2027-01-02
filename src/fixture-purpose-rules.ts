@@ -31,7 +31,7 @@ export interface FixturePurposeInput {
   source: string;
   codeSource: string;
   lines: string[];
-  comments: CommentRecord[];
+  comments: readonly CommentRecord[];
   blocks: FunctionBlock[];
   findings: Finding[];
 }
@@ -442,7 +442,7 @@ function closingTemplateLiteralIndex(source: string, startIndex: number): number
  * @param line - One-based candidate anchor line number.
  * @returns `true` if a same-line comment or contiguous preceding comment header qualifies, otherwise `false`.
  */
-function hasFixturePurposeComment(lines: string[], comments: CommentRecord[], line: number): boolean {
+function hasFixturePurposeComment(lines: string[], comments: readonly CommentRecord[], line: number): boolean {
   const sameLine = comments.find((comment) => comment.line <= line && comment.endLine >= line);
   if (sameLine && isFixturePurposeComment(sameLine.text)) {
     return true;
@@ -485,7 +485,7 @@ function fixtureCommentWordCount(text: string): number {
  * @param line - One-based anchor line of the fixture or test declaration.
  * @returns Nearest preceding `CommentRecord` across a blank-only gap, or `undefined` if none qualifies.
  */
-function leadingFixturePurposeComment(lines: string[], comments: CommentRecord[], line: number): CommentRecord | undefined {
+function leadingFixturePurposeComment(lines: string[], comments: readonly CommentRecord[], line: number): CommentRecord | undefined {
   for (let index = comments.length - 1; index >= 0; index -= 1) {
     const comment = comments[index];
     if (!comment || comment.endLine >= line) {

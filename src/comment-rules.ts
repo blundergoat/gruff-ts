@@ -17,7 +17,7 @@ type CommentQualityRuleInput = {
   source: string;
   codeSource: string;
   blocks: FunctionBlock[];
-  comments: CommentRecord[];
+  comments: readonly CommentRecord[];
   config: Config;
   findings: Finding[];
 };
@@ -25,7 +25,7 @@ type CommentQualityRuleInput = {
 type FunctionContextCommentQualityInput = {
   file: SourceFile;
   lines: string[];
-  comments: CommentRecord[];
+  comments: readonly CommentRecord[];
   blocks: FunctionBlock[];
   config: Config;
   findings: Finding[];
@@ -59,7 +59,7 @@ export function analyseCommentQualityRules(input: CommentQualityRuleInput): void
  * @param trackingTokens - patterns for accepted tracking references. Testing a global or sticky pattern can change its lastIndex.
  * @returns nothing. Appends violations to findings.
  */
-function analyseStandaloneCommentQuality(file: SourceFile, source: string, comments: CommentRecord[], findings: Finding[], trackingTokens: readonly RegExp[]): void {
+function analyseStandaloneCommentQuality(file: SourceFile, source: string, comments: readonly CommentRecord[], findings: Finding[], trackingTokens: readonly RegExp[]): void {
   const attachedRationale = directivesWithAttachedRationale(source, comments, trackingTokens);
   comments.forEach((comment, index) => {
     pushTodoWithoutTrackingFinding(file, { source, comments, index }, findings, trackingTokens);
@@ -78,7 +78,7 @@ function analyseStandaloneCommentQuality(file: SourceFile, source: string, comme
  * @param findings - Collector that receives context findings.
  * @returns Nothing. Appends findings for declarations with a leading comment that supplies context.
  */
-function analyseCommentedDeclarationQuality(file: SourceFile, text: { lines: string[]; codeLines: string[] }, comments: CommentRecord[], declarations: CommentedDeclaration[], findings: Finding[]): void {
+function analyseCommentedDeclarationQuality(file: SourceFile, text: { lines: string[]; codeLines: string[] }, comments: readonly CommentRecord[], declarations: CommentedDeclaration[], findings: Finding[]): void {
   for (const declaration of declarations) {
     const comment = declaration.kind === "function" ? functionLeadingComment(text.lines, comments, declaration.line) : leadingCommentForLine(text.lines, comments, declaration.line);
     if (!comment) {
@@ -513,7 +513,7 @@ function hasUsefulCommentContext(text: string): boolean {
  * @param line - One-based line number of the declaration.
  * @returns Closest preceding comment separated only by blank lines, or `undefined` if none can attach.
  */
-function leadingCommentForLine(lines: string[], comments: CommentRecord[], line: number): CommentRecord | undefined {
+function leadingCommentForLine(lines: string[], comments: readonly CommentRecord[], line: number): CommentRecord | undefined {
   for (let index = comments.length - 1; index >= 0; index -= 1) {
     const comment = comments[index];
     if (!comment || comment.endLine >= line) {
@@ -535,7 +535,7 @@ function leadingCommentForLine(lines: string[], comments: CommentRecord[], line:
  * @param callableNode - Shared syntax node that tells whether the line above belongs to the function.
  * @returns Attached comment record, or `undefined` if none precedes the function or it is a divider or file overview.
  */
-function functionLeadingComment(lines: string[], comments: CommentRecord[], line: number, callableNode?: FunctionBlock["callableNode"]): CommentRecord | undefined {
+function functionLeadingComment(lines: string[], comments: readonly CommentRecord[], line: number, callableNode?: FunctionBlock["callableNode"]): CommentRecord | undefined {
   const comment = leadingCommentForLine(lines, comments, line) ?? (isOwnDeclarationLine(callableNode, line - 1) ? leadingCommentForLine(lines, comments, line - 1) : undefined);
   return comment && !isOverviewOrDividerCommentAt(lines, comment.line - 1, comment.endLine - 1, line - 1) ? comment : undefined;
 }

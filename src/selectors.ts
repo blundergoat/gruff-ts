@@ -50,6 +50,7 @@ export function isDisplayRequested(selectors: DisplaySelectors): boolean {
 /**
  * Apply execution flags before scanning because the findings, exit gate and score must use the same rule set.
  * The security profile replaces configured enablement. Explicit includes can then narrow it to a subset of its two pillars.
+ * Without a profile, a rule named in `--include-rule` runs for this command even if the project or the catalogue leaves it off.
  *
  * @param config - analysis settings whose rule map is updated in place
  * @param selectors - execution filters for rules and pillars. Missing or inactive selectors leave the config unchanged.
@@ -81,8 +82,7 @@ export function applyExecutionSelectors(config: Config, selectors: ExecutionSele
       throw new ConfigLoadError(`${flag} is outside --profile security.`, "Remove the profile or include only security and sensitive-data rules.", false);
     }
     const enabled = allowed && executionAllows(selectors, ruleId, pillar);
-    // A profile replaces configured enablement. Ordinary selectors only narrow it.
-    if (selectors.securityProfile || !enabled) {
+    if (!enabled || overridesProjectChoice(selectors, ruleId)) {
       const existing = config.rules.get(ruleId);
       config.rules.set(ruleId, { ...existing, options: existing?.options ?? new Map(), enabled });
     }
@@ -91,6 +91,17 @@ export function applyExecutionSelectors(config: Config, selectors: ExecutionSele
   if (!descriptors.some((descriptor) => config.rules.get(descriptor.ruleId)?.enabled ?? descriptor.isEnabledByDefault !== false)) {
     throw new ConfigLoadError("Execution selectors leave no rules enabled.", "Select an enabled rule or enable a rule in your configuration.", false);
   }
+}
+
+/**
+ * Decides whether the command line replaces the project's own choice to run a rule. Other selectors only narrow that choice.
+ *
+ * @param selectors - execution filters typed by the user
+ * @param ruleId - identifier of the rule whose configured enablement may be replaced
+ * @returns True under the security profile, or when the user named the rule and expects it to run even where the project turned it off.
+ */
+function overridesProjectChoice(selectors: ExecutionSelectors, ruleId: string): boolean {
+  return selectors.securityProfile === true || selectors.includeRules.includes(ruleId);
 }
 
 /**
