@@ -1,7 +1,7 @@
 {
   "name": "@blundergoat/gruff-ts",
   "version": "0.9.0",
-  "description": "Governs AI-generated code so a human can verify it: a TypeScript/JavaScript static analyzer - 86 rules across 11 quality pillars, SARIF output, baselines, and a local dashboard.",
+  "description": "Static analyzer for reviewing AI-assisted TypeScript and JavaScript: tests that skip their own checks, security risks and hard-to-read code. 86 rules across 11 quality pillars, SARIF, baselines and a local dashboard.",
   "license": "MIT",
   "author": "Matthew Hansen (https://www.blundergoat.com/about)",
   "homepage": "https://github.com/blundergoat/gruff-ts#readme",
@@ -17,6 +17,9 @@
     "javascript",
     "static-analysis",
     "code-quality",
+    "code-review",
+    "test-quality",
+    "vitest",
     "linter",
     "analyzer",
     "cli",

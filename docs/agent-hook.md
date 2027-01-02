@@ -4,7 +4,7 @@
 
 ## The model
 
-A coding agent will keep iterating until the checks pass. Running `gruff-ts` on the agent's diff turns that loop into leverage: the agent has to resolve findings - add the missing doc comment, simplify tangled branching, drop the unsafe call, replace the tautological test - before handing the change to you.
+A coding agent can keep iterating until the checks pass. Making `gruff-ts` one of those checks turns that loop into leverage: the agent has to resolve findings - add the missing doc comment, simplify tangled branching, drop the unsafe call, replace the tautological test - before handing the change to you.
 
 For CI-style gates, `analyse` owns the exit code:
 
@@ -12,7 +12,7 @@ For CI-style gates, `analyse` owns the exit code:
 - `1` - at least one finding met `--fail-on`; the agent must fix it and re-run.
 - `2` - fatal error (missing input, parse failure, or bad config); stop and surface it.
 
-For editor or PostToolUse feedback, use the `hook` subcommand instead:
+For editor or PostToolUse feedback, use the `hook` subcommand instead. That feedback arrives after the file is saved. It tells the agent what to fix and does not undo the edit:
 
 ```bash
 gruff-ts hook --format json --changed-ranges "12-40,88-90" src/foo.ts
@@ -38,6 +38,76 @@ this warning. With no baseline the schema is null.
 Pair `--fail-on-new` with `--baseline <path>`. A missing baseline, or an input file that is missing or unreadable, exits `2` with a fatal diagnostic.
 
 Parse diagnostics appear in-band in `diagnostics` (`{ type, message, file, line }`). Full scans include diagnostics from every analysed file, `--diff`/`--since` runs include only changed files, and `--changed-ranges` includes every diagnostic for each requested file (a syntax error breaks parsing for the whole file, so line ranges never hide it). By default `hook` still exits `0` when parse diagnostics are present; pass `--fail-on-diagnostics` to exit `1` instead. The capabilities payload advertises this through `supports.diagnostics` and `flags.failOnDiagnostics` (advertisement only - it never changes behavior on its own).
+
+### Check that edits are scanned
+
+These steps are for the GOAT Flow edit hook, checked with version 1.22.0 and
+gruff-ts `0.9.0`. Install GOAT Flow in the project first. Without it,
+`hooks enable` exits with code 0 but only saves the setting, so no edit is
+scanned.
+
+The hook also needs a `.gruff-ts.yaml` and an executable. From the project root,
+run:
+
+```bash
+npm install --save-dev @blundergoat/gruff-ts
+npx gruff-ts init
+npx @blundergoat/goat-flow@1.22.0 hooks enable gruff-code-quality
+```
+
+`init` stops if `.gruff-ts.yaml` already exists. `hooks enable` also updates the
+agent settings that GOAT Flow manages, so review that change before you commit
+it. The hook finds `node_modules/.bin/gruff-ts` without further setup. To use
+another copy, set `GRUFF_TS_BIN` to its full path before you start the agent. The
+hook does not fall back to `node_modules/.bin` if that path is wrong.
+
+To test the setup, use the first version of `bounds.test.ts` from the
+[README example](../README.md#try-it-on-a-passing-test). Version `0.9.0` leaves
+that check off. Switch it on in `.gruff-ts.yaml`. If you already have a `rules`
+block, add only the entry inside it:
+
+```yaml
+rules:
+  test-quality.discarded-check:
+    enabled: true
+```
+
+First, scan the test without the hook:
+
+```bash
+npx gruff-ts hook bounds.test.ts --fail-on warning --min-confidence medium
+```
+
+The JSON shows `"analysedFiles": 1` and a `test-quality.discarded-check` warning
+on line 6. The exit code is 1 because a warning reaches the threshold. Without
+`--fail-on`, the command reports the same finding and exits with code 0. Exit
+code 2 means the scan failed, and `diagnostics` says why.
+
+Then have the agent save the same file. GOAT Flow sends Claude Code a message
+that includes:
+
+```text
+- [test-quality.discarded-check] bounds.test.ts:6 [warning] Test `number has no minimum` reads Vitest matcher toBeNull without calling it.
+```
+
+Keep the check on and call `toBeNull()`. That line disappears, and other advice
+about the file can remain. Vitest still fails until you fix the calculation. The
+hook never runs the test.
+
+The GOAT Flow hook exits with code 0 in every case below, so read the message:
+
+| What the agent receives | What happened |
+| --- | --- |
+| Lines that start with a rule in brackets | The edit was scanned and has findings. |
+| `UNAVAILABLE` with `analyzer-config-missing` | No `.gruff-ts.yaml` covers the file. Run `init`. |
+| `UNAVAILABLE` with `analyzer-binary-missing` | No executable was found, or `GRUFF_TS_BIN` is wrong. |
+| Other advice, but not the line above | The edit was scanned with the check off, or the test is repaired. |
+| Nothing | The scan was clean, or the hook did not run. Save the weak test to find out which. |
+
+These messages come from replaying edits through the hook's Claude Code adapter.
+They show what the hook sends, not that an agent read it. To check your own
+agent, have it save the weak test in a new session and ask what feedback it
+received.
 
 ## Scan the change, not the repo
 
@@ -113,7 +183,15 @@ gruff-ts check-ignore $CHANGED_FILES --format json
 | `warning` | Recommended default. Blocks security, sensitive-data, correctness, and key verifiability checks (missing exported-API docs, weak tests) while leaving advisories as nudges. |
 | `advisory` | Strictest. Every finding blocks until resolved. Best when you want full legibility pressure and can accept extra agent turns. |
 
-You can pin per-command levels in `.gruff-ts.yaml` under `failOn:` (see [Configuration](configuration.md)); precedence is CLI flag > config > built-in default.
+For `analyse`, `summary` and `report`, you can set the level in `.gruff-ts.yaml` under `failOn:` (see [Configuration](configuration.md)). A `--fail-on` flag takes precedence over it.
+
+`hook` takes its level only from the command line. A `hook:` key under `failOn:` is a config error, so every scan that reads the file exits `2`. Pass the level each time:
+
+```bash
+npx gruff-ts hook --diff working-tree --fail-on warning --min-confidence medium .
+```
+
+With `--min-confidence medium`, low-confidence findings cannot fail the gate. They still appear in the output, so read them. `security.sql-concatenation` is one of these.
 
 ## Fix, do not suppress
 

@@ -8,6 +8,8 @@
 
 ### Changed
 
+- **BREAKING:** `analyse --include-rule` now runs the rule you name even if it is off by default or your project turned it off. Before, it exited `2` for that rule alone and skipped it without a message in a longer list.
+  A script that names a disabled rule can get new findings and fail its gate. To keep the rule off, remove it from `--include-rule`.
 - Single-file checks follow imports without listing the whole project. Full scans also run faster on projects with many findings.
 - Installed commands start faster because the package ships compiled JavaScript. Checkouts still run the TypeScript source. The npm package no longer includes `src/` or needs `tsx` at runtime.
 - **BREAKING:** `test-quality.discarded-check` now warns by default about Vitest matchers that a test reads without calling.
@@ -15,6 +17,8 @@
 
 ### Fixed
 
+- `security.sql-concatenation` no longer misses a value joined inside SQL quotes, such as `db.query("SELECT * FROM users WHERE id = '" + id + "'")`, or the same query with the two kinds of quote swapped.
+  These are still low-confidence warnings. `--fail-on warning` can now exit `1` on them unless you also set `--min-confidence medium`.
 - `test-quality.loop-in-test` now accepts subtests that name the case in their title, such as `await t.test(row.name, () => { assert.ok(valid(row)); })`.
 
 ## v0.9.0 - 2026-12-30

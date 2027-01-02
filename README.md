@@ -16,7 +16,7 @@ That breaks into three goals:
 
 Documentation rules are strict on purpose, even on a private one-liner. Coding agents often write code that looks plausible while misunderstanding the requirement. Requiring a doc comment stating intent, parameters, return behavior, and error conditions gives the reviewer an independent claim to check against the implementation - a mismatch between the comment and the code is an immediate warning sign.
 
-Run as a hook on agent edits, `gruff-ts` acts as a forcing function rather than passive advice: findings stay in the agent's way until it fixes them, so what reaches a human is already shaped for review. See [Philosophy](docs/philosophy.md) for more background.
+Run as a hook on agent edits, `gruff-ts` gives the agent its findings right after each edit, while they are easy to fix. That feedback is advice, and an agent can ignore it. To stop a change, [set a gate](docs/agent-hook.md#picking-the-gate-level). To connect the hook, follow [Check that edits are scanned](docs/agent-hook.md#check-that-edits-are-scanned). See [Philosophy](docs/philosophy.md) for more background.
 
 ## Status At A Glance
 
@@ -93,6 +93,69 @@ npx gruff-ts dashboard
 
 Open `http://127.0.0.1:8767/` for the dashboard.
 
+### Try It On A Passing Test
+
+[Two Zod tests](https://github.com/colinhacks/zod/blob/e516c3baf22615e20934116abebfed6c000222c2/packages/zod/src/v4/classic/tests/number.test.ts#L240-L276) write `toBeNull` without calling it, so those lines check nothing. This small test makes the same slip. Its expected value is our own and says nothing about what Zod should return.
+
+Use an empty folder, so nothing in your own project changes. This example was checked with gruff-ts `0.9.0` and Vitest `5.1.2`. If you try it inside an existing project, keep the Vitest version you have and install only `@blundergoat/gruff-ts`.
+
+```bash
+npm init -y
+npm install --save-dev @blundergoat/gruff-ts vitest
+```
+
+Save this as `bounds.test.ts`. A list with no lower bounds should have no minimum:
+
+```ts
+import { expect, test } from "vitest";
+
+test("number has no minimum", () => {
+  const lowerBounds: number[] = [];
+  const minimum = Math.max(...lowerBounds);
+  expect(minimum).toBeNull;
+});
+```
+
+Version `0.9.0` leaves this check off, and `--include-rule` alone exits with code `2` there. Switch the check on in `.gruff-ts.yaml`. If you already have that file, add only the entry under `rules`.
+
+```yaml
+schemaVersion: gruff-ts.config.v0.1
+rules:
+  test-quality.discarded-check:
+    enabled: true
+```
+
+Run the test, then scan it:
+
+```bash
+npx vitest run bounds.test.ts
+npx gruff-ts analyse bounds.test.ts --include-rule test-quality.discarded-check --no-baseline --fail-on none
+```
+
+Vitest passes the test. The scan reports line 6:
+
+```text
+- [warning] bounds.test.ts:6 test-quality.discarded-check - Test `number has no minimum` reads Vitest matcher toBeNull without calling it.
+```
+
+The exit code is `0` because of `--fail-on none`, so read the findings. Check that the scan also says `Status: complete` and `1 checked`.
+
+Now call the matcher:
+
+```diff
+-  expect(minimum).toBeNull;
++  expect(minimum).toBeNull();
+```
+
+Run both commands again. The warning is gone and the test fails with `expected -Infinity to be null`, because `Math.max()` of nothing is `-Infinity`. `gruff-ts` reads the code and never runs the test, so a clean scan does not mean the test passes. Decide which value is right before you change anything. Here it is `null`, so fix the calculation:
+
+```diff
+-  const minimum = Math.max(...lowerBounds);
++  const minimum = lowerBounds.length ? Math.max(...lowerBounds) : null;
+```
+
+Now the test passes and the scan stays clean. In a longer test, ask the same about every matcher that you start to call: which bound does it read, and which value should it expect?
+
 ## Commands
 
 | Command | Purpose |
@@ -140,7 +203,7 @@ Both `analyse` and `summary` use the project’s `gruff-baseline.json`. To see r
 | `1` | At least one finding met `--fail-on`. |
 | `2` | Fatal diagnostic such as missing input, parse error, config error, diff failure, baseline failure, or invalid input. |
 
-`analyse` defaults to `--fail-on advisory`, while `summary`, `report`, and `hook` default to `--fail-on none` so an initial `summary` prints findings and exits `0`. The table above covers `analyse`, `summary`, and `report`; `hook` gates only when the caller asks and has [its own exit codes](docs/agent-hook.md#the-model). You can override defaults per project with `failOn:` in `.gruff-ts.yaml` (precedence: CLI flag > config > binary default; see ADR-004 and [Configuration](docs/configuration.md)).
+`analyse` defaults to `--fail-on advisory`, while `summary`, `report`, and `hook` default to `--fail-on none` so an initial `summary` prints findings and exits `0`. The table above covers `analyse`, `summary`, and `report`; `hook` gates only when the caller asks and has [its own exit codes](docs/agent-hook.md#the-model). You can override the `analyse`, `summary`, and `report` defaults per project with `failOn:` in `.gruff-ts.yaml` (precedence: CLI flag > config > binary default; see ADR-004 and [Configuration](docs/configuration.md)).
 
 ## CI Usage
 
